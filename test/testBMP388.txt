@@ -1,0 +1,225 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_BMP3XX.h>
+#include <math.h>
+
+// =====================================================
+// PIN
+// =====================================================
+#define BMP_SDA    PB11
+#define BMP_SCL    PB10
+#define LED_BLUE   PB2
+
+// SDA, SCL
+TwoWire WireBMP(BMP_SDA, BMP_SCL);
+
+Adafruit_BMP3XX bmp;
+
+
+// =====================================================
+// BIẾN
+// =====================================================
+uint8_t bmpAddress = 0;
+
+float pressureGround_hPa = 0.0f;
+float pressure_hPa = 0.0f;
+float altitude_cm = 0.0f;
+float temperature_C = 0.0f;
+
+
+// =====================================================
+// KHỞI TẠO BMP388
+// Thử cả 0x77 và 0x76 vì SDO đang để trống
+// =====================================================
+bool initBMP388() {
+
+    if (bmp.begin_I2C(0x77, &WireBMP)) {
+        bmpAddress = 0x77;
+    }
+    else if (bmp.begin_I2C(0x76, &WireBMP)) {
+        bmpAddress = 0x76;
+    }
+    else {
+        return false;
+    }
+
+    // Pressure oversampling x8
+    bmp.setPressureOversampling(BMP3_OVERSAMPLING_8X);
+
+    // Temperature oversampling x2
+    bmp.setTemperatureOversampling(BMP3_OVERSAMPLING_2X);
+
+    // IIR filter
+    bmp.setIIRFilterCoeff(BMP3_IIR_FILTER_COEFF_3);
+
+    // Output data rate 50 Hz
+    bmp.setOutputDataRate(BMP3_ODR_50_HZ);
+
+    return true;
+}
+
+
+// =====================================================
+// CALIB ÁP SUẤT BAN ĐẦU
+// =====================================================
+void calibrateBMP388() {
+
+    const int warmupSamples = 100;  // bỏ 100 mẫu đầu
+    const int calibSamples = 200;   // lấy trung bình 200 mẫu
+
+    double sumPressure = 0.0;
+    int validSamples = 0;
+
+    Serial.println("BMP388 WARMUP...");
+
+    // ==========================================
+    // BỎ CÁC MẪU ĐẦU
+    // ==========================================
+    for (int i = 0; i < warmupSamples; i++) {
+
+        bmp.performReading();
+
+        digitalWrite(
+            LED_BLUE,
+            (i / 10) % 2
+        );
+
+        delay(20);
+    }
+
+    Serial.println("BAT DAU CALIB...");
+
+    // ==========================================
+    // LẤY MẪU CALIB
+    // ==========================================
+    for (int i = 0; i < calibSamples; i++) {
+
+        if (bmp.performReading()) {
+
+            float p =
+                bmp.pressure / 100.0f;
+
+            sumPressure += p;
+            validSamples++;
+
+            // Debug để biết chính xác lúc calib
+            // sensor đang đọc bao nhiêu
+            if (i % 20 == 0) {
+                Serial.print("CAL P = ");
+                Serial.println(p, 3);
+            }
+        }
+
+        delay(20);
+    }
+
+    if (validSamples > 0) {
+
+        pressureGround_hPa =
+            sumPressure / validSamples;
+    }
+
+    digitalWrite(LED_BLUE, HIGH);
+
+    Serial.println("CALIB XONG");
+
+    Serial.print("P0 = ");
+    Serial.print(pressureGround_hPa, 3);
+    Serial.println(" hPa");
+}
+
+
+// =====================================================
+// SETUP
+// =====================================================
+void setup() {
+
+    pinMode(LED_BLUE, OUTPUT);
+    digitalWrite(LED_BLUE, LOW);
+
+    Serial.begin(115200);
+
+    delay(1500);
+
+    WireBMP.begin();
+    WireBMP.setClock(100000);
+
+    Serial.println("STM32F405 + BMP388 TEST");
+
+    if (!initBMP388()) {
+
+        Serial.println("KHONG TIM THAY BMP388!");
+
+        while (1) {
+
+            digitalWrite(
+                LED_BLUE,
+                !digitalRead(LED_BLUE)
+            );
+
+            delay(100);
+        }
+    }
+
+    Serial.print("BMP388 OK - Address: 0x");
+    Serial.println(bmpAddress, HEX);
+
+    calibrateBMP388();
+}
+
+
+// =====================================================
+// LOOP
+// =====================================================
+void loop() {
+
+    static uint32_t lastRead = 0;
+
+    // 50 Hz
+    if (millis() - lastRead < 20) {
+        return;
+    }
+
+    lastRead = millis();
+
+    if (!bmp.performReading()) {
+        return;
+    }
+
+    // Pa -> hPa
+    pressure_hPa =
+        bmp.pressure / 100.0f;
+
+    temperature_C =
+        bmp.temperature;
+
+    // Độ cao tương đối so với lúc calib
+    float altitude_m =
+        44330.0f *
+        (
+            1.0f -
+            powf(
+                pressure_hPa / pressureGround_hPa,
+                0.1903f
+            )
+        );
+
+    altitude_cm =
+        altitude_m * 100.0f;
+
+
+    // =================================================
+    // TELEPLOT
+    // =================================================
+
+    Serial.print(">Pressure_hPa:");
+    Serial.println(pressure_hPa, 3);
+
+    Serial.print(">Altitude_cm:");
+    Serial.println(altitude_cm, 1);
+
+    Serial.print(">Temperature_C:");
+    Serial.println(temperature_C, 2);
+    Serial.print(">PressureGround_hPa:");
+    Serial.println(pressureGround_hPa, 3);
+}

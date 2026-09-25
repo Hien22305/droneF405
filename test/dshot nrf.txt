@@ -1,0 +1,814 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <RF24.h>
+
+#include <vector>
+#include <dshot_stm32f4.h>
+
+// ============================================================
+// NRF24L01 - STM32F405
+// ============================================================
+
+#define NRF_CE_PIN    PC4
+#define NRF_CSN_PIN   PA4
+
+#define NRF_SCK_PIN   PA5
+#define NRF_MISO_PIN  PA6
+#define NRF_MOSI_PIN  PA7
+
+constexpr uint8_t RADIO_CHANNEL = 76;
+
+const uint8_t RADIO_ADDRESS[6] = "DRN01";
+
+RF24 radio(
+    NRF_CE_PIN,
+    NRF_CSN_PIN
+);
+
+
+// ============================================================
+// PACKET NRF
+//
+// PHẢI GIỐNG HỆT CODE ESP32-S3
+//
+// throttleCommand:
+//   -1000 ... 0 ... +1000
+//
+// yawRateDps10:
+//   Đơn vị 0.1 độ/giây
+//   1200 = 120.0 độ/giây
+//
+// pitchAngleCd:
+//   Đơn vị 0.01 độ
+//   2500 = 25.00 độ
+//
+// rollAngleCd:
+//   Đơn vị 0.01 độ
+// ============================================================
+
+constexpr uint32_t PACKET_MAGIC = 0x44524F4EUL;
+
+struct RcPacket
+{
+    uint32_t magic;
+
+    int16_t throttleCommand;
+
+    int16_t yawRateDps10;
+
+    int16_t pitchAngleCd;
+    int16_t rollAngleCd;
+
+    uint32_t sequence;
+};
+
+static_assert(
+    sizeof(RcPacket) == 16,
+    "RcPacket size must be 16 bytes"
+);
+
+RcPacket rxPacket {};
+
+
+// ============================================================
+// DỮ LIỆU NHẬN TỪ TAY ĐIỀU KHIỂN
+// ============================================================
+
+// Ga giữ nguyên thang:
+// -1000 ... 0 ... +1000
+int16_t receivedThrottleCommand = 0;
+
+
+// Yaw rate dạng fixed-point:
+// 1200 = 120.0 độ/giây
+int16_t receivedYawRateDps10 = 0;
+
+
+// Pitch, roll dạng centidegree:
+// 2500 = 25.00 độ
+int16_t receivedPitchAngleCd = 0;
+int16_t receivedRollAngleCd  = 0;
+
+
+// Giá trị float sau khi đổi đơn vị.
+// Sau này đưa trực tiếp vào PID.
+float yawRateTargetDps = 0.0f;
+
+float pitchAngleTargetDeg = 0.0f;
+float rollAngleTargetDeg  = 0.0f;
+
+
+// ============================================================
+// TRẠNG THÁI SÓNG
+// ============================================================
+
+constexpr uint32_t LINK_TIMEOUT_MS = 300;
+
+bool linkActive = false;
+
+uint32_t lastPacketTime = 0;
+
+
+// ============================================================
+// THỐNG KÊ PACKET
+// ============================================================
+
+bool haveSequence = false;
+
+uint32_t lastSequence = 0;
+
+uint32_t lostPacketsTotal = 0;
+
+uint32_t packetsThisSecond = 0;
+uint32_t packetsPerSecond  = 0;
+
+
+// ============================================================
+// DSHOT300 - 4 MOTOR
+//
+// Giữ nguyên:
+//
+// M1 -> PB9
+// M2 -> PB7
+// M3 -> PB8
+// M4 -> PB6
+// ============================================================
+
+static Stm32F4Dshot dshot(
+    Stm32Dshot::DSHOT300
+);
+
+static std::vector<uint8_t> motorPins =
+{
+    PB9,  // M1
+    PB7,  // M2
+    PB8,  // M3
+    PB6   // M4
+};
+
+static float motorValues[4] =
+{
+    0.0f,
+    0.0f,
+    0.0f,
+    0.0f
+};
+
+
+// Giữ nguyên cấu hình DShot
+constexpr uint32_t DSHOT_UPDATE_HZ = 8000;
+
+constexpr uint32_t DSHOT_PERIOD_US =
+    1000000UL / DSHOT_UPDATE_HZ;
+
+uint32_t lastDshotUs = 0;
+
+
+// ============================================================
+// GIÁ TRỊ GA DEBUG
+// ============================================================
+
+// Sau khi chỉ lấy nửa dương
+int throttleGimbal = 0;
+
+// Thang logic ESC
+int escThrottle = 1000;
+
+// Giá trị đưa vào thư viện DShot
+float normalizedThrottle = 0.0f;
+
+
+// ============================================================
+// DMA INTERRUPT DSHOT
+// ============================================================
+
+extern "C" void DMA2_Stream1_IRQHandler(void)
+{
+    dshot.handleDmaIrqStream1();
+}
+
+extern "C" void DMA2_Stream2_IRQHandler(void)
+{
+    dshot.handleDmaIrqStream2();
+}
+
+
+// ============================================================
+// ĐẶT CÙNG GA CHO 4 MOTOR
+// ============================================================
+
+void setAllMotors(
+    float normalizedValue
+)
+{
+    normalizedValue = constrain(
+        normalizedValue,
+        0.0f,
+        1.0f
+    );
+
+    motorValues[0] = normalizedValue;
+    motorValues[1] = normalizedValue;
+    motorValues[2] = normalizedValue;
+    motorValues[3] = normalizedValue;
+}
+
+
+// ============================================================
+// STOP TẤT CẢ MOTOR
+// ============================================================
+
+void stopAllMotors()
+{
+    throttleGimbal = 0;
+
+    escThrottle = 1000;
+
+    normalizedThrottle = 0.0f;
+
+    setAllMotors(0.0f);
+}
+
+
+// ============================================================
+// ĐƯA LỆNH BAY VỀ 0
+// ============================================================
+
+void resetReceivedCommands()
+{
+    receivedThrottleCommand = 0;
+
+    receivedYawRateDps10 = 0;
+
+    receivedPitchAngleCd = 0;
+    receivedRollAngleCd  = 0;
+
+
+    yawRateTargetDps = 0.0f;
+
+    pitchAngleTargetDeg = 0.0f;
+    rollAngleTargetDeg  = 0.0f;
+}
+
+
+// ============================================================
+// KHỞI TẠO NRF
+// ============================================================
+
+bool initRadio()
+{
+    SPI.setMOSI(
+        NRF_MOSI_PIN
+    );
+
+    SPI.setMISO(
+        NRF_MISO_PIN
+    );
+
+    SPI.setSCLK(
+        NRF_SCK_PIN
+    );
+
+    SPI.begin();
+
+
+    if (!radio.begin(&SPI))
+    {
+        return false;
+    }
+
+
+    radio.setChannel(
+        RADIO_CHANNEL
+    );
+
+    radio.setDataRate(
+        RF24_1MBPS
+    );
+
+    radio.setPALevel(
+        RF24_PA_MAX
+    );
+
+    radio.setCRCLength(
+        RF24_CRC_16
+    );
+
+    radio.setAutoAck(
+        true
+    );
+
+    radio.setRetries(
+        3,
+        5
+    );
+
+    radio.setPayloadSize(
+        sizeof(RcPacket)
+    );
+
+    radio.openReadingPipe(
+        1,
+        RADIO_ADDRESS
+    );
+
+    radio.startListening();
+
+    return true;
+}
+
+
+// ============================================================
+// THỐNG KÊ PACKET
+// ============================================================
+
+void updatePacketStatistics(
+    uint32_t newSequence
+)
+{
+    packetsThisSecond++;
+
+
+    if (!haveSequence)
+    {
+        lastSequence = newSequence;
+
+        haveSequence = true;
+
+        return;
+    }
+
+
+    const uint32_t difference =
+        newSequence - lastSequence;
+
+
+    if (
+        difference > 1 &&
+        difference < 0x80000000UL
+    )
+    {
+        lostPacketsTotal +=
+            difference - 1;
+    }
+
+
+    lastSequence = newSequence;
+}
+
+
+// ============================================================
+// CHUYỂN FIXED-POINT SANG ĐƠN VỊ THẬT
+// ============================================================
+
+void updateReceivedTargets()
+{
+    // 1200 -> 120.0 độ/giây
+    yawRateTargetDps =
+        static_cast<float>(
+            receivedYawRateDps10
+        ) / 10.0f;
+
+
+    // 2500 -> 25.00 độ
+    pitchAngleTargetDeg =
+        static_cast<float>(
+            receivedPitchAngleCd
+        ) / 100.0f;
+
+
+    // 2500 -> 25.00 độ
+    rollAngleTargetDeg =
+        static_cast<float>(
+            receivedRollAngleCd
+        ) / 100.0f;
+}
+
+
+// ============================================================
+// NHẬN NRF
+//
+// Đọc hết FIFO và giữ packet mới nhất.
+// ============================================================
+
+void receiveRadio()
+{
+    bool gotValidPacket = false;
+
+
+    while (radio.available())
+    {
+        RcPacket newPacket {};
+
+
+        radio.read(
+            &newPacket,
+            sizeof(newPacket)
+        );
+
+
+        if (
+            newPacket.magic !=
+            PACKET_MAGIC
+        )
+        {
+            continue;
+        }
+
+
+        rxPacket = newPacket;
+
+
+        // ====================================================
+        // NHẬN GA
+        //
+        // Giữ nguyên giá trị tay điều khiển gửi sang.
+        // Không map lại ở đây.
+        // ====================================================
+
+        receivedThrottleCommand =
+            rxPacket.throttleCommand;
+
+
+        // ====================================================
+        // NHẬN YAW / PITCH / ROLL
+        // ====================================================
+
+        receivedYawRateDps10 =
+            rxPacket.yawRateDps10;
+
+        receivedPitchAngleCd =
+            rxPacket.pitchAngleCd;
+
+        receivedRollAngleCd =
+            rxPacket.rollAngleCd;
+
+
+        // Đổi sang float để sau này đưa vào PID
+        updateReceivedTargets();
+
+
+        updatePacketStatistics(
+            rxPacket.sequence
+        );
+
+
+        gotValidPacket = true;
+    }
+
+
+    if (gotValidPacket)
+    {
+        lastPacketTime = millis();
+
+        linkActive = true;
+    }
+}
+
+
+// ============================================================
+// FAILSAFE NRF
+//
+// Mất sóng quá 300 ms:
+//
+// - Ga về 0
+// - Yaw rate về 0
+// - Pitch target về 0
+// - Roll target về 0
+// - Stop cả 4 motor
+// ============================================================
+
+void updateLinkStatus()
+{
+    const uint32_t now = millis();
+
+
+    if (
+        now - lastPacketTime >
+        LINK_TIMEOUT_MS
+    )
+    {
+        linkActive = false;
+
+
+        resetReceivedCommands();
+
+        stopAllMotors();
+    }
+}
+
+
+// ============================================================
+// PACKET RATE
+// ============================================================
+
+void updatePacketRate()
+{
+    static uint32_t lastRateUpdate = 0;
+
+    const uint32_t now = millis();
+
+
+    if (
+        now - lastRateUpdate >=
+        1000
+    )
+    {
+        lastRateUpdate = now;
+
+
+        packetsPerSecond =
+            packetsThisSecond;
+
+        packetsThisSecond = 0;
+    }
+}
+
+
+// ============================================================
+// MAP GA TRỰC TIẾP
+//
+// receivedThrottleCommand:
+// -1000 ... 0 ... +1000
+//
+// Chỉ dùng nửa dương:
+//
+// <= 0  -> motor STOP
+// +500  -> ESC logic 1500
+// +1000 -> ESC logic 2000
+//
+// ĐÂY LÀ LOGIC GA CŨ ĐANG CHẠY ỔN.
+// KHÔNG THAY ĐỔI.
+// ============================================================
+
+void updateThrottleFromCommand()
+{
+    if (!linkActive)
+    {
+        stopAllMotors();
+
+        return;
+    }
+
+
+    // Giữ đúng logic cũ:
+    // Chỉ lấy 0...1000
+
+    throttleGimbal = constrain(
+        static_cast<int>(
+            receivedThrottleCommand
+        ),
+        0,
+        1000
+    );
+
+
+    // 0    -> 1000
+    // 1000 -> 2000
+
+    escThrottle = map(
+        throttleGimbal,
+        0,
+        1000,
+        1000,
+        2000
+    );
+
+
+    // Tâm hoặc nửa âm:
+    // DShot bằng 0 để motor STOP
+
+    if (throttleGimbal <= 0)
+    {
+        normalizedThrottle = 0.0f;
+    }
+    else
+    {
+        normalizedThrottle =
+            static_cast<float>(
+                escThrottle - 1000
+            ) /
+            1000.0f;
+    }
+
+
+    setAllMotors(
+        normalizedThrottle
+    );
+}
+
+
+// ============================================================
+// GỬI DSHOT LIÊN TỤC
+// ============================================================
+
+void updateDshot()
+{
+    const uint32_t nowUs = micros();
+
+
+    if (
+        static_cast<uint32_t>(
+            nowUs - lastDshotUs
+        ) >= DSHOT_PERIOD_US
+    )
+    {
+        lastDshotUs +=
+            DSHOT_PERIOD_US;
+
+
+        dshot.write(
+            motorValues
+        );
+    }
+}
+
+
+// ============================================================
+// DEBUG 10 HZ
+// ============================================================
+
+void printDebug()
+{
+    static uint32_t lastDebugTime = 0;
+
+    const uint32_t now = millis();
+
+
+    if (
+        now - lastDebugTime <
+        100
+    )
+    {
+        return;
+    }
+
+
+    lastDebugTime = now;
+
+
+    // ========================================================
+    // GA
+    // ========================================================
+
+    Serial.print(">Throttle_Command:");
+    Serial.println(
+        receivedThrottleCommand
+    );
+
+    Serial.print(">Throttle_0_1000:");
+    Serial.println(
+        throttleGimbal
+    );
+
+    Serial.print(">ESC_1000_2000:");
+    Serial.println(
+        escThrottle
+    );
+
+    Serial.print(">DShot_Normalized:");
+    Serial.println(
+        normalizedThrottle,
+        4
+    );
+
+
+    // ========================================================
+    // YAW / PITCH / ROLL
+    // ========================================================
+
+    Serial.print(">Yaw_Rate_Target_Dps:");
+    Serial.println(
+        yawRateTargetDps,
+        1
+    );
+
+    Serial.print(">Pitch_Target_Deg:");
+    Serial.println(
+        pitchAngleTargetDeg,
+        2
+    );
+
+    Serial.print(">Roll_Target_Deg:");
+    Serial.println(
+        rollAngleTargetDeg,
+        2
+    );
+
+
+    // ========================================================
+    // LINK
+    // ========================================================
+
+    Serial.print(">Link:");
+    Serial.println(
+        linkActive ? 1 : 0
+    );
+
+    Serial.print(">Packet_Hz:");
+    Serial.println(
+        packetsPerSecond
+    );
+
+    Serial.print(">Lost_Total:");
+    Serial.println(
+        lostPacketsTotal
+    );
+
+    Serial.print(">Sequence:");
+    Serial.println(
+        rxPacket.sequence
+    );
+}
+
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup()
+{
+    Serial.begin(115200);
+
+    delay(1000);
+
+
+    Serial.println();
+
+    Serial.println(
+        "STM32F405 NRF + DSHOT300 + FLIGHT COMMAND TEST"
+    );
+
+    Serial.println(
+        "M1 PB9 | M2 PB7 | M3 PB8 | M4 PB6"
+    );
+
+
+    // Khởi động DShot trước
+    dshot.begin(
+        motorPins
+    );
+
+    resetReceivedCommands();
+
+    stopAllMotors();
+
+    lastDshotUs = micros();
+
+
+    // Khởi động NRF
+    if (!initRadio())
+    {
+        Serial.println(
+            "ERROR: NRF24 NOT FOUND"
+        );
+
+
+        while (true)
+        {
+            stopAllMotors();
+
+            updateDshot();
+        }
+    }
+
+
+    Serial.println(
+        "NRF24 OK"
+    );
+
+    Serial.println(
+        "WAITING FOR THROTTLE, YAW, PITCH, ROLL..."
+    );
+}
+
+
+// ============================================================
+// LOOP
+// ============================================================
+
+void loop()
+{
+    // 1. Nhận dữ liệu tay điều khiển
+    receiveRadio();
+
+
+    // 2. Kiểm tra mất sóng
+    updateLinkStatus();
+
+
+    // 3. Thống kê packet
+    updatePacketRate();
+
+
+    // 4. Ga giữ nguyên logic cũ
+    updateThrottleFromCommand();
+
+
+    // 5. Phát DShot liên tục
+    updateDshot();
+
+
+    // 6. Quan sát dữ liệu nhận
+    printDebug();
+}
