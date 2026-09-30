@@ -614,7 +614,8 @@ void AltitudeKalman::reset(
     // baro bias 0.5 m.
     filter.p[0][0] = 100.0f * 100.0f;
     filter.p[1][1] = 100.0f * 100.0f;
-    filter.p[2][2] = 100.0f * 100.0f;
+    // Bias Z sau hiệu chuẩn, động cơ tắt: sigma ≈ 0.20 cm/s²
+    filter.p[2][2] = 0.20f * 0.20f;  // P = 0.04
     filter.p[3][3] = 50.0f * 50.0f;
 
     filter.initialized = true;

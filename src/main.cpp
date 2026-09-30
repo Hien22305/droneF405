@@ -1,137 +1,111 @@
 #include <Arduino.h>
-#include "Dshot4F405.h"
 
-// ============================================================
-// TEST 4 MOTOR - STM32F405 - DSHOT300
-//
-// M1 -> PB9
-// M2 -> PB7
-// M3 -> PB8
-// M4 -> PB6
-//
-// Driver KHÔNG dùng dshot_stm32 library.
-// Dùng TIM1 + DMA2 Stream5 Ch6 + GPIOB->BSRR.
-//
-// Tất cả 4 motor phát frame DShot đồng thời trên cùng GPIOB.
-// ============================================================
+#include "Pins.h"
+#include "DroneState.h"
+#include "ImuICM20602.h"
+#include "BarometerBMP388.h"
+#include "OpticalFlowMTF.h"
+#include "RadioLink.h"
+#include "EscDshot.h"
+#include "AltitudeController.h"
+#include "PositionController.h"
+#include "FlightController.h"
+#include "PowerMonitor.h"
+#include "Debug.h"
 
-static char inputBuffer[16];
-static uint8_t inputIndex = 0;
-static uint16_t currentDshot = 0;
-
-static void printHelp()
-{
-    Serial.println();
-    Serial.println("==============================");
-    Serial.println("STM32F405 - 4 MOTOR DSHOT300");
-    Serial.println("M1 = PB9");
-    Serial.println("M2 = PB7");
-    Serial.println("M3 = PB8");
-    Serial.println("M4 = PB6");
-    Serial.println("==============================");
-    Serial.print("TIM1 clock = ");
-    Serial.println(dshot4.timerClockHz());
-    Serial.print("DMA tick    = ");
-    Serial.println(dshot4.tickHz());
-    Serial.print("DShot bit   = ");
-    Serial.println(dshot4.actualDshotBitRate());
-    Serial.print("Frame rate  = ");
-    Serial.println(dshot4.actualUpdateRate());
-    Serial.println();
-    Serial.println("Nhap:");
-    Serial.println("0       -> STOP ca 4 motor");
-    Serial.println("1000    -> STOP");
-    Serial.println("1120    -> ga thap");
-    Serial.println("1200...");
-    Serial.println("2000    -> maximum");
-    Serial.println();
-    Serial.println("Nhap xong an ENTER.");
-    Serial.println();
-}
-
-static void processCommand()
-{
-    inputBuffer[inputIndex] = '\0';
-
-    if (inputIndex == 0)
-    {
-        return;
-    }
-
-    const int throttle = atoi(inputBuffer);
-
-    if (throttle == 0)
-    {
-        currentDshot = 0;
-        dshot4.writeAll(0);
-        Serial.println("ALL 4 MOTOR -> STOP");
-        Serial.println();
-        return;
-    }
-
-    if (throttle < 1000 || throttle > 2000)
-    {
-        Serial.println("Gia tri khong hop le. Nhap 0 hoac 1000...2000.");
-        return;
-    }
-
-    currentDshot = Dshot4F405::throttleToDshot(throttle);
-    dshot4.writeAll(currentDshot);
-
-    Serial.print("Throttle = ");
-    Serial.print(throttle);
-    Serial.print(" -> DShot = ");
-    Serial.println(currentDshot);
-    Serial.println("M1 M2 M3 M4 chay dong thoi.");
-    Serial.println();
-}
-
-static void handleSerial()
-{
-    while (Serial.available())
-    {
-        const char c = (char)Serial.read();
-
-        if (c == '\r' || c == '\n')
-        {
-            if (inputIndex > 0)
-            {
-                processCommand();
-                inputIndex = 0;
-            }
-            continue;
-        }
-
-        if (c >= '0' && c <= '9')
-        {
-            if (inputIndex < sizeof(inputBuffer) - 1)
-            {
-                inputBuffer[inputIndex++] = c;
-            }
-        }
-    }
-}
+DroneState droneState;
 
 void setup()
 {
+    pinMode(Pins::LED_BLUE, OUTPUT);
+    digitalWrite(Pins::LED_BLUE, LOW);
+
     Serial.begin(115200);
+    delay(1000);
 
-    const uint32_t startWait = millis();
-    while (!Serial && (uint32_t)(millis() - startWait) < 3000UL)
-    {
-        delay(10);
-    }
+    EscDshot::begin(droneState.esc);
+    PowerMonitor::begin(droneState.power);
 
-    dshot4.begin();
+    const bool imuOk = ImuICM20602::begin(droneState.imu);
 
-    // Gửi STOP liên tục 3 giây giống testdc.cpp đã chứng minh ESC nhận được.
-    dshot4.writeAll(0);
-    delay(3000);
+    AltitudeController::begin(droneState.altitude);
+    PositionController::begin(droneState.position);
+    FlightController::begin(droneState.flight);
 
-    printHelp();
+    const bool bmpOk = BarometerBMP388::begin(droneState.barometer);
+
+    OpticalFlowMTF::begin(droneState.mtf);
+    const bool radioOk = RadioLink::begin(droneState.radio);
 }
 
 void loop()
 {
-    handleSerial();
+    // 1. Nhận Vz, yaw, pitch, roll và offset; chuẩn bị ACK telemetry.
+    RadioLink::update(
+        droneState.control,
+        droneState.imuTuning,
+        droneState.pidTuning,
+        droneState.radio,
+        droneState.power,
+        droneState.imu,
+        droneState.mtf,
+        droneState.altitude,
+        droneState.position,
+        droneState.esc
+    );
+
+    // 2. IMU 500 Hz.
+    ImuICM20602::update(droneState.imu);
+
+    // Offset web chỉ được áp dụng khi DISARM.
+    if (!droneState.altitude.armed && droneState.imuTuning.received)
+    {
+        ImuICM20602::setMountOffsets(
+            droneState.imu,
+            droneState.imuTuning.rollMountOffsetDeg,
+            droneState.imuTuning.pitchMountOffsetDeg
+        );
+    }
+
+    // 3. Nhận range laser mới trước khi chạy estimator Z.
+    OpticalFlowMTF::update(droneState.mtf);
+
+    // 4. ARM / ga thô / estimator Laser+AccZ / PID giữ độ cao.
+    AltitudeController::update(
+        droneState.control,
+        droneState.radio,
+        droneState.imu,
+        droneState.mtf,
+        droneState.barometer, // <--- ĐÃ THÊM BIẾN BAROMETER VÀO ĐÂY
+        droneState.altitude
+    );
+
+    // 5. Optical flow -> vận tốc/vị trí XY -> góc Pitch/Roll mục tiêu.
+    PositionController::update(
+    droneState.control,
+    droneState.imu,
+    droneState.mtf,
+    droneState.altitude,
+    droneState.position
+    );
+
+    // 6. PID góc + mixer dùng ga nền Z và góc mục tiêu XY.
+    FlightController::update(
+        droneState.control,
+        droneState.radio,
+        droneState.imu,
+        droneState.altitude,
+        droneState.position,
+        droneState.pidTuning,
+        droneState.flight,
+        droneState.esc
+    );
+
+    EscDshot::updateOutput(droneState.esc);
+    PowerMonitor::update(droneState.power);
+
+    // BMP388 chạy 50 Hz ở cuối vòng loop
+    BarometerBMP388::update(droneState.barometer);
+
+    Debug::print(droneState);
 }

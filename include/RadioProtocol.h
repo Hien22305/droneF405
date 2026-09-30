@@ -10,7 +10,7 @@ namespace RadioProtocol
     // ACK tách thành hai loại:
     // UI   -> TFT: pin, dòng, độ cao và góc.
     // TUNE -> ESP32: debug Position Hold để phát UDP sang Serial Studio.
-    constexpr uint32_t UI_TELEMETRY_MAGIC   = 0x5549544DUL; // "UITM"
+    constexpr uint32_t UI_TELEMETRY_MAGIC   = 0x55495432UL; // "UIT2": UI v2 includes measured VZ
     constexpr uint32_t TUNE_TELEMETRY_MAGIC = 0x54554E45UL; // "TUNE"
 
     constexpr uint16_t CONTROL_FLAG_ARM_ENABLE = 1U << 0;
@@ -71,6 +71,9 @@ namespace RadioProtocol
         // 1 count = 0.01 degree
         int16_t yawAngleCd;
 
+        // Estimated vertical velocity: 0.1 cm/s/count, positive up.
+        int16_t verticalVelocityCms10;
+
         uint8_t sequence;
     };
 
@@ -84,11 +87,10 @@ namespace RadioProtocol
     //   * height: 0.1 cm/count
     //   * raw flow @1m: 0.1 cm/s/count
     //   * fused velocity: 0.1 cm/s/count
-    //   * position error: 0.1 cm/count
+    //   * current/target position: 0.1 cm/count
+    //   * target velocity: 1 cm/s/count
     //   * commanded/actual pitch-roll: 0.5 degree/count
-    //   * gyro pitch-roll: 2 degree/s/count
-    //   * motorValues: 0..255 <=> normalized 0.0..1.0
-    //
+    //   * quality: 0..255
     // statusFlags:
     //   bit0 = rangeHealthy
     //   bit1 = altitudeHoldActive
@@ -102,42 +104,44 @@ namespace RadioProtocol
     {
         uint32_t magic;
 
-        // 1: Độ cao MTF hiện tại.
+        // 1: Độ cao MTF hiện tại. 0.1 cm/count.
         int16_t heightCm10;
 
         // 2-3: Flow RAW trực tiếp từ MTF, chuẩn hóa @1m.
-        // Chưa nhân độ cao và chưa bù gyro.
+        // 0.1 cm/s/count; chưa nhân độ cao và chưa bù gyro.
         int16_t rawFlowXAt1mCms10;
         int16_t rawFlowYAt1mCms10;
 
-        // 4-5: Vận tốc fused Position Controller đang dùng.
+        // 4-5: Vận tốc fused Position Controller đang sử dụng.
+        // 0.1 cm/s/count.
         int16_t velocityXCms10;
         int16_t velocityYCms10;
 
-        // 6-7: Sai số vị trí target - current.
-        int16_t positionErrorXCm10;
-        int16_t positionErrorYCm10;
+        // 6-7: Vị trí hiện tại của estimator, trong frame local của Position Hold.
+        // 0.1 cm/count.
+        int16_t positionXCm10;
+        int16_t positionYCm10;
 
-        // 8-9: Góc lệnh Position Controller -> vòng attitude.
+        // 8-9: Vị trí target đang được giữ.
+        // 0.1 cm/count.
+        int16_t targetPositionXCm10;
+        int16_t targetPositionYCm10;
+
+        // 10-11: Target velocity đang đưa vào vòng velocity.
+        // 1 cm/s/count.
+        int8_t targetVelocityXCms;
+        int8_t targetVelocityYCms;
+
+        // 12-13: Góc lệnh Position Controller -> vòng attitude.
         // 0.5 degree/count.
         int8_t commandedPitchDeg05;
         int8_t commandedRollDeg05;
 
-        // 10-11: Góc thực tế từ IMU.
+        // 14-15: Góc thực tế từ IMU.
         int8_t actualPitchDeg05;
         int8_t actualRollDeg05;
 
-        // 12-13: Gyro pitch/roll, 2 degree/s/count.
-        int8_t gyroPitchDps2;
-        int8_t gyroRollDps2;
-
-        // 14-17: Đầu ra sau mixer, normalized 0..255.
-        uint8_t motor1;
-        uint8_t motor2;
-        uint8_t motor3;
-        uint8_t motor4;
-
-        // 18-19: Chất lượng MTF.
+        // 16-17: Chất lượng MTF.
         uint8_t flowQuality;
         uint8_t rangeQuality;
 

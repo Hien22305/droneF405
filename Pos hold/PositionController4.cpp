@@ -496,16 +496,15 @@ namespace
             );
         }
 
-        constexpr float MTF_VELOCITY_SIGMA_CMS = 10.0f;
-        constexpr float MTF_VELOCITY_VARIANCE_CM2 =
-            MTF_VELOCITY_SIGMA_CMS * MTF_VELOCITY_SIGMA_CMS;
+        constexpr float MTF_VELOCITY_VARIANCE_X_CM2 = 75.0f;
+        constexpr float MTF_VELOCITY_VARIANCE_Y_CM2 = 110.0f;
 
         PositionKalman::updateVelocity(
             positionKalman,
             state.velocityXRawCms,
             state.velocityYRawCms,
-            MTF_VELOCITY_VARIANCE_CM2,
-            MTF_VELOCITY_VARIANCE_CM2,
+            MTF_VELOCITY_VARIANCE_X_CM2,
+            MTF_VELOCITY_VARIANCE_Y_CM2,
             3.0f
         );
 

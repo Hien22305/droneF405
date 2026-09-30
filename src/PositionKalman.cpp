@@ -8,19 +8,28 @@ namespace
     // -------------------------------------------------------------------------
     // Kalman tuning.
     // -------------------------------------------------------------------------
-    // Horizontal acceleration is noisier than the vertical acceleration path
-    // because it depends on roll/pitch gravity compensation and motor vibration.
-    // The value is deliberately not used as a direct LPF coefficient.
-    constexpr float ACC_NOISE_SIGMA_CMS2 = 250.0f;
+    // -------------------------------------------------------------------------
+    // Process/measurement model inspired by the estimator structure used by
+    // ArduPilot, adapted to this 6-state MTF + ICM20602 estimator.
+    //
+    // The acceleration input is already gravity-compensated and its sign/frame
+    // have been experimentally validated on this vehicle.
+    //
+    // 4 cm/s^2 is used as a conservative starting process-noise level. It is
+    // in the same order as ArduPilot's EK3_ACC_P_NSE default (0.04 m/s^2), but
+    // this is a project-specific starting value, not a copied parameter.
+    constexpr float ACC_NOISE_SIGMA_CMS2 = 4.0f;
 
-    // Random walk of the accelerometer bias state.
-    constexpr float ACC_BIAS_RW_SIGMA_CMS2 = 3.0f;
+    // Keep the bias state slowly varying. The static bias itself is measured
+    // experimentally; this term only allows small residual bias drift.
+    constexpr float ACC_BIAS_RW_SIGMA_CMS2 = 0.3f;
 
     constexpr float MIN_DT_S = 0.001f;
     constexpr float MAX_DT_S = 0.010f;
 
     constexpr float MIN_VARIANCE = 1.0e-6f;
-    constexpr float DEFAULT_GATE_SIGMA = 3.0f;
+    constexpr float MIN_VELOCITY_VARIANCE = 0.25f;
+    constexpr float DEFAULT_GATE_SIGMA = 5.0f;
 
     constexpr float MAX_POSITION_CM = 100000.0f;
     constexpr float MAX_VELOCITY_CMS = 200.0f;
@@ -30,9 +39,16 @@ namespace
     {
         for (int i = 0; i < STATE_SIZE; ++i)
         {
-            if (!isfinite(p[i][i]) || p[i][i] < MIN_VARIANCE)
+            float floor = MIN_VARIANCE;
+
+            if (i == 2 || i == 3)
             {
-                p[i][i] = MIN_VARIANCE;
+                floor = MIN_VELOCITY_VARIANCE;
+            }
+
+            if (!isfinite(p[i][i]) || p[i][i] < floor)
+            {
+                p[i][i] = floor;
             }
 
             for (int j = i + 1; j < STATE_SIZE; ++j)
@@ -86,6 +102,9 @@ namespace
     }
 
     // Scalar-measurement Joseph update.
+    // Measurement is horizontal velocity from MTF after gyro compensation,
+    // height scaling and filtering. The controller supplies an R that reflects
+    // the current range/quality of that measurement.
     // measurementStateIndex:
     //   2 -> vx
     //   3 -> vy
