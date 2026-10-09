@@ -14,6 +14,12 @@ namespace AppConfig
     constexpr uint32_t BMP_INTERVAL_MS = 20;     // 50 Hz
     constexpr uint32_t DEBUG_INTERVAL_MS = 100;  // 10 Hz
 
+    constexpr uint32_t GPS_BAUD = 38400;
+    constexpr uint32_t GPS_FRESH_MS = 2000;
+    constexpr uint8_t MAG_ADDRESS = 0x2C;
+    constexpr uint32_t MAG_POLL_MS = 10;
+    constexpr uint32_t MAG_FRESH_MS = 200;
+
     // DShot
     constexpr uint32_t DSHOT_UPDATE_HZ = 1000;
     constexpr uint32_t DSHOT_PERIOD_US =

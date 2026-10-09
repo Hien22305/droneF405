@@ -283,31 +283,22 @@ bool BarometerBMP388::begin(BarometerState& state)
         state.healthy = false;
         return false;
     }
-
-    // ======================================================
-    // 🔥 CẤU HÌNH BMP388 CHUẨN "DRONE MODE" (Oversampling x32)
-    // ======================================================
-    
-    // ========================================================
-    // TRẢ LẠI CẤU HÌNH BARO NGUYÊN BẢN (CHẠY NHANH 50HZ)
-    // ========================================================
-    
     // OSR: Pressure x4 (010), Temp x1 (000) -> Mã Hex là 0x10
     // Cấu hình này cực nhẹ, chip dư sức tính toán trong 20ms
     //writeRegister(REG_OSR, 0x10); //x4
-    writeRegister(REG_OSR, 0x30); //x16
+    writeRegister(REG_OSR, 0x04); //x16
+    //writeRegister(REG_OSR, 0x05); //x32
     // Pressure OSR ×8, Temperature ×1
     //writeRegister(REG_OSR, 0x20);
 
     // ODR 40 Hz
-    //writeRegister(REG_ODR, 0x03);
-    writeRegister(REG_ODR, 0x04);//35hz
-
-    // ODR: Output Data Rate 50Hz (Trút dữ liệu 20ms/lần y như cũ)
-    //writeRegister(REG_ODR, 0x02);
-
+    //writeRegister(REG_ODR, 0x02); //50hz
+    //writeRegister(REG_ODR, 0x03); // 25Hz
+    writeRegister(REG_ODR, 0x04); // 12.5Hz 
+    
     // CONFIG: IIR Filter coefficient = 3 (Mã Hex 0x04) 
-    writeRegister(REG_CONFIG, 0x04);
+    // writeRegister(REG_CONFIG, 0x04);
+    writeRegister(REG_CONFIG, 0x06); // IIR filter coefficient = 7
 
     // PWR_CTRL: Enable Press, Temp, Normal Mode (Đo liên tục)
     writeRegister(REG_PWR_CTRL, 0x33);
@@ -462,8 +453,10 @@ void BarometerBMP388::update(BarometerState& state)
 
     compensate(rawPress, rawTemp, state.pressureRawHpa, state.temperatureC);
 
-    state.pressureHampelHpa = applyHampel(state.pressureRawHpa);
-    state.pressureFilteredHpa = state.pressureHampelHpa;
+    // XÓA BỎ HÀM TÍNH TOÁN applyHampel() GÂY TRỄ 400ms
+    // Truyền thẳng dữ liệu thô (Raw) vào hệ thống
+    state.pressureHampelHpa = state.pressureRawHpa; 
+    state.pressureFilteredHpa = state.pressureRawHpa; 
 
     state.altitudeRawCm = pressureToAltitudeCm(state.pressureRawHpa, state.pressureGroundHpa);
     state.altitudeFilteredCm = pressureToAltitudeCm(state.pressureFilteredHpa, state.pressureGroundHpa);

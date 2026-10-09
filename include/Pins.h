@@ -24,6 +24,12 @@ namespace Pins
     constexpr uint32_t BMP_SDA = PB11;
     constexpr uint32_t BMP_SCL = PB10;
 
+    // BZ251: UART directions from MCU side; compass shares I2C2 with BMP388.
+    constexpr uint32_t GPS_RX = PA3;
+    constexpr uint32_t GPS_TX = PA2;
+    constexpr uint32_t MAG_SDA = BMP_SDA;
+    constexpr uint32_t MAG_SCL = BMP_SCL;
+
     // MTF-02P
     constexpr uint32_t MTF_RX = PC11;
     constexpr uint32_t MTF_TX = PC10;

@@ -4,6 +4,7 @@
 
 #include "AltitudeController.h"
 #include "AltitudeKalman.h" // [1] THÊM THƯ VIỆN KALMAN CỦA MÀY
+#include "BarometerBMP388.h"
 
 namespace
 {
@@ -53,17 +54,33 @@ namespace
     constexpr float LASER_MAX_CM = 600.0f;
 
     // PID Z cũ.
-    constexpr float KP_POS_Z = 3.5f;
+    constexpr float KP_POS_Z = 4.5f;
     constexpr float KP_VEL_Z = 3.5f;
-    constexpr float KI_VEL_Z = 15.0f;
-    constexpr float KD_VEL_Z = 0.01f;
-    constexpr float Z_I_LIMIT_US = 130.0f;
+    constexpr float KI_VEL_Z = 7.0f;
+    constexpr float KD_VEL_Z = 0.6f;
+    constexpr float Z_I_LIMIT_US = 200.0f;
     constexpr float Z_THRUST_CORR_LIMIT_US = 400.0f;
 
     constexpr float NOMINAL_DT_S = 0.002f;
     constexpr float MIN_DT_S = 0.001f;
     constexpr float MAX_DT_S = 0.010f;
     constexpr uint32_t IMU_TIMEOUT_US = 10000;
+
+    constexpr float LASER_MAX_DESCENT_RATE_CMS = 250.0f;
+    constexpr float LASER_MAX_ASCENT_RATE_CMS  = 250.0f;
+
+    constexpr uint8_t LASER_VALID_RECOVERY_COUNT = 5;
+
+    float lastLaserVerticalCm = 0.0f;
+    uint32_t lastLaserSampleMs = 0;
+    bool lastLaserSampleValid = false;
+
+    bool laserMeasurementValid = false;
+    uint8_t laserValidRecoveryCount = 0;
+
+    float laserRecoveryPreviousCm = 0.0f;
+    bool laserRecoveryPreviousValid = false;
+    uint8_t laserRecoveryValidCount = 0;
 
     float laserSamples[5] = {0};
     uint8_t laserIndex = 0;
@@ -78,6 +95,8 @@ namespace
 
     // [2] KHAI BÁO BỘ KALMAN NGẦM Ở ĐÂY
     AltitudeKalman::Filter shadowKalman;
+   bool armBaroCalibrationActive = false;
+    bool armBaroCalibrationDone = false;
 
     void resetRejectedLaserRecovery()
     {
@@ -195,7 +214,20 @@ namespace
         state.degradedThrottleUs = RAW_THROTTLE_MIN_US;
 
         resetRejectedLaserRecovery();
+        lastLaserVerticalCm = 0.0f;
+        lastLaserSampleMs = 0;
+        lastLaserSampleValid = false;
+
+        laserMeasurementValid = false;
+        laserValidRecoveryCount = 0;
+
+        laserWindowReady = false;
+        laserIndex = 0;
         resetPid(state);
+        armBaroCalibrationActive = true;
+        armBaroCalibrationDone = false;
+
+        BarometerBMP388::startRecalibration();
     }
 
     void updateLaser(
@@ -222,7 +254,9 @@ namespace
             mtf.heightCm >= LASER_MIN_CM &&
             mtf.heightCm <= LASER_MAX_CM;
 
-        state.laserHealthy = valid;
+        state.laserHealthy =
+        valid &&
+        laserMeasurementValid;
 
         if (!valid || mtf.lastRangeUpdateMs == state.lastLaserProcessedMs)
         {
@@ -244,18 +278,92 @@ namespace
         const float verticalCm = mtf.heightCm * tiltProjection;
         state.laserVerticalRawCm = verticalCm;
 
+        const uint32_t sampleNowMs = nowMs;
+        bool temporalValid = true;
+
+        if (lastLaserSampleValid)
+        {
+            const float dtLaser =
+                static_cast<float>(
+                    static_cast<uint32_t>(
+                        sampleNowMs - lastLaserSampleMs
+                    )
+                ) * 0.001f;
+
+            if (dtLaser > 0.0f)
+            {
+                const float deltaCm =
+                    verticalCm - lastLaserVerticalCm;
+
+                const float rateCms =
+                    fabsf(deltaCm) / dtLaser;
+
+                if (
+                    rateCms > LASER_MAX_DESCENT_RATE_CMS &&
+                    deltaCm < 0.0f
+                )
+                {
+                    temporalValid = false;
+                }
+
+                if (
+                    rateCms > LASER_MAX_ASCENT_RATE_CMS &&
+                    deltaCm > 0.0f
+                )
+                {
+                    temporalValid = false;
+                }
+            }
+        }
+
+        // Lưu mẫu hiện tại để kiểm tra mẫu tiếp theo.
+        lastLaserVerticalCm = verticalCm;
+        lastLaserSampleMs = sampleNowMs;
+        lastLaserSampleValid = true;
+
+
+        if (!temporalValid)
+        {
+            laserMeasurementValid = false;
+            laserValidRecoveryCount = 0;
+            state.laserHealthy = false;
+            newLaserSample = false;
+            return;
+        }
+
+
+        if (laserValidRecoveryCount < LASER_VALID_RECOVERY_COUNT)
+        {
+            laserValidRecoveryCount++;
+        }
+
+        if (laserValidRecoveryCount >= LASER_VALID_RECOVERY_COUNT)
+        {
+            laserMeasurementValid = true;
+        }
+
+        if (!laserMeasurementValid)
+        {
+            state.laserHealthy = false;
+            newLaserSample = false;
+            return;
+        }
+
+
         if (!laserWindowReady)
         {
             for (float& sample : laserSamples)
             {
                 sample = verticalCm;
             }
+
             laserWindowReady = true;
         }
 
         laserSamples[laserIndex] = verticalCm;
         laserIndex = (laserIndex + 1) % 5;
         state.laserFilteredCm = median5(laserSamples);
+
         newLaserSample = true;
     }
 
@@ -330,11 +438,15 @@ namespace
                 previousRejectedLaserCm = state.laserFilteredCm;
                 previousRejectedLaserValid = true;
 
-                if (rejectedLaserStableCount >= LASER_RECOVERY_COUNT)
+                if (
+                    rejectedLaserStableCount >= LASER_RECOVERY_COUNT &&
+                    state.laserFilteredCm < 100.0f
+                )
                 {
                     state.altitudeEstimateCm = state.laserFilteredCm;
                     state.verticalVelocityCms = 0.0f;
-                    state.targetAltitudeCm = state.altitudeEstimateCm;
+
+                    // Không đụng target
                     state.targetVelocityRawCms = 0.0f;
                     state.targetVelocitySmoothedCms = 0.0f;
                     state.velocityIntegralUs = 0.0f;
@@ -390,10 +502,11 @@ namespace
     }
 
     void updateAltitudePid(
-        const ControlState& control,
-        const ImuState& imu,
-        AltitudeControlState& state,
-        float dt
+    const ControlState& control,
+    const ImuState& imu,
+    AltitudeControlState& state,
+    float dt,
+    float verticalCommand
     )
     {
         // ========================================================
@@ -402,19 +515,40 @@ namespace
         float gainScale = 1.0f;
         float gainScaleD = 1.0f;
 
-        if (state.altitudeEstimateCm > 200.0f || !state.laserHealthy)
+        if (!state.laserHealthy)
         {
-            gainScale = 0.60f;  // 🔥 Hãm cả P và I đi 50% để giữ nguyên tỷ lệ vàng!
-            gainScaleD = 0.10f; // Vẫn "tử hình" D để chống rần motor do nhiễu
+            // Mất Laser -> chuyển ngay sang gain dành cho Baro
+            gainScale = 1.00f;
+            gainScaleD = 1.00f;
+        }
+        else
+        {
+            // Fade gain khi chuyển từ Laser sang Baro
+            const float fadeStartCm = 80.0f;   // 0.8 m
+            const float fadeEndCm   = 120.0f;  // 1.2 m
+
+            float t =
+                (state.altitudeEstimateCm - fadeStartCm) /
+                (fadeEndCm - fadeStartCm);
+
+            t = constrain(t, 0.0f, 1.0f);
+
+            // 100% -> 60%
+            gainScale =
+                1.0f + t * (0.80f - 1.0f);
+
+            // 100% -> 10%
+            gainScaleD =
+                1.0f + t * (2.5f - 1.0f);
         }
 
         const float pilotVelocity = constrain(
-            control.verticalVelocityTargetCms,
+            verticalCommand,
             -MAX_PILOT_VELOCITY_CMS,
             MAX_PILOT_VELOCITY_CMS
         );
 
-        if (fabsf(pilotVelocity) > 0.5f)
+        if (fabsf(pilotVelocity) > 5.0f)
         {
             state.targetVelocityRawCms = pilotVelocity;
             state.targetAltitudeCm = state.altitudeEstimateCm;
@@ -568,13 +702,19 @@ void AltitudeController::begin(AltitudeControlState& state)
     laserWindowReady = false;
     laserCorrectionPending = false;
     resetRejectedLaserRecovery();
+    lastLaserVerticalCm = 0.0f;
+    lastLaserSampleMs = 0;
+    lastLaserSampleValid = false;
+
+    laserMeasurementValid = false;
+    laserValidRecoveryCount = 0;
     for (float& sample : laserSamples)
     {
         sample = 0.0f;
     }
     
-    // [3] RESET BỘ KALMAN NGẦM Ở ĐÂY
-    AltitudeKalman::reset(shadowKalman, 0.0f);
+    // RESET PX4-LITE ALTITUDE ESTIMATOR
+    AltitudeKalman::reset(shadowKalman, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 void AltitudeController::forceDisarm(AltitudeControlState& state)
@@ -599,6 +739,15 @@ void AltitudeController::forceDisarm(AltitudeControlState& state)
     state.degradedThrottleUs = RAW_THROTTLE_MIN_US;
 
     resetRejectedLaserRecovery();
+    lastLaserVerticalCm = 0.0f;
+    lastLaserSampleMs = 0;
+    lastLaserSampleValid = false;
+
+    laserMeasurementValid = false;
+    laserValidRecoveryCount = 0;
+
+    laserWindowReady = false;
+    laserIndex = 0;
     resetPid(state);
 }
 
@@ -608,7 +757,7 @@ void AltitudeController::update(
     const RadioState& radio,
     const ImuState& imu,
     const MtfState& mtf,
-    const BarometerState& barometer, 
+    BarometerState& barometer,
     AltitudeControlState& state
 )
 {
@@ -658,76 +807,145 @@ void AltitudeController::update(
         );
         
         // ========================================================
-        // [4] KHỐI KALMAN NGẦM CHẠY SONG SONG
+        // [4] PX4-LITE ALTITUDE ESTIMATOR
         // ========================================================
-        // AltitudeKalman::predict(shadowKalman, imu.accZMps2 * 100.0f, dt);
-        
-        // if (barometer.healthy)
-        // {
-        //     AltitudeKalman::updateBaro(shadowKalman, barometer.altitudeFilteredCm, 300.0f);
-        // }
-        
-        // if (mtf.rangeHealthy)
-        // {
-        //     bool isHole = false;
-        //     if (fabsf(mtf.heightCm - shadowKalman.zCm) > 35.0f && fabsf(imu.accZMps2) < 0.35f)
-        //     {
-        //         isHole = true;
-        //     }
-        //     if (!isHole && mtf.heightCm <= 200.0f)
-        //     {
-        //         AltitudeKalman::updateLaser(shadowKalman, mtf.heightCm, 4.0f, 35.0f);
-        //     }
-        // }
-        // state.shadowAltitudeCm = shadowKalman.zCm;
-        // state.shadowVelocityCms = shadowKalman.vzCms;
-        // [4] KHỐI KALMAN CHÍNH (THUẬT TOÁN FADE MƯỢT TẠI MỐC 2M)
-        // ========================================================
+        //
+        // Giữ nguyên toàn bộ logic điều khiển phía dưới.
+        // Chỉ thay phần estimator:
+        //
+        //   IMU 500 Hz -> prediction
+        //   Baro      -> measurement update + BaroBias + innovation gate
+        //   Laser     -> measurement update + normalized innovation gate
+        //
+        // Baro không còn dùng Laser - Baro làm offset trực tiếp.
+        // Từ khoảng 2 m, Baro được tăng trọng số để trở thành nguồn chính.
+        // Dưới thấp, ground-effect dead-zone làm Baro ít kéo state.
+        //
         static float filteredAccZ_Cms2 = 0.0f;
+
         const float rc = 1.0f / (2.0f * PI * 15.0f);
         const float alpha = dt / (dt + rc);
-        const float rawAccZ_Cms2 = imu.accZMps2 * 100.0f;
-        filteredAccZ_Cms2 = filteredAccZ_Cms2 + alpha * (rawAccZ_Cms2 - filteredAccZ_Cms2);
 
-        AltitudeKalman::predict(shadowKalman, filteredAccZ_Cms2, dt);
-        
-        static float dynamicBaroOffsetCm = 0.0f;
-        static bool offsetInitialized = false;
+        const float rawAccZ_Cms2 =
+            imu.accZMps2 * 100.0f;
 
-        // 1. HỌC OFFSET MƯỢT (Chỉ học khi ở dưới 2m để lấy chuẩn)
-        if (state.laserHealthy && state.laserFilteredCm <= 200.0f)
+        filteredAccZ_Cms2 =
+            filteredAccZ_Cms2 +
+            alpha * (rawAccZ_Cms2 - filteredAccZ_Cms2);
+
+        AltitudeKalman::predict(
+            shadowKalman,
+            filteredAccZ_Cms2,
+            dt
+        );
+
+        // --------------------------------------------------------
+        // BARO: adaptive measurement variance
+        //
+        // 0-1.0m:
+        //   Baro vẫn fusion nhưng rất yếu vì ground effect/prop wash.
+        //
+        // 1.0-2.0m:
+        //   giảm R dần.
+        //
+        // >=2.0m:
+        //   Baro trở thành measurement chính.
+        //
+        // Không hard-switch ON/OFF.
+        // --------------------------------------------------------
+        if (barometer.healthy)
         {
-            float currentOffset = state.laserFilteredCm - barometer.altitudeFilteredCm;
-            if (!offsetInitialized) {
-                dynamicBaroOffsetCm = currentOffset;
-                offsetInitialized = true;
-            } else {
-                dynamicBaroOffsetCm = dynamicBaroOffsetCm * 0.98f + currentOffset * 0.02f;
+            static bool baroMeasurementInitialized = false;
+            static float lastBaroMeasurementCm = 0.0f;
+
+            const float baroCm =
+                barometer.altitudeFilteredCm;
+
+            // Chỉ fuse khi giá trị Baro thực sự thay đổi.
+            // Điều này tránh fuse cùng một sample 500 lần/s trong khi BMP388
+            // chỉ cung cấp measurement mới khoảng 50 Hz.
+            const bool newBaroMeasurement =
+                !baroMeasurementInitialized ||
+                baroCm != lastBaroMeasurementCm;
+
+            if (newBaroMeasurement && isfinite(baroCm))
+            {
+                baroMeasurementInitialized = true;
+                lastBaroMeasurementCm = baroCm;
+
+                const float altitudeForWeight =
+                    max(0.0f, shadowKalman.zCm);
+
+                // Base R của Baro: vẫn giữ mức bảo thủ của code cũ ở vùng
+                // thấp, nhưng giảm đáng kể khi vượt 2m.
+                float baroR = 2500.0f;
+                if (altitudeForWeight < 0.5f)
+                {
+                    baroR = 2500.0f;
+                }
+                else if (altitudeForWeight < 1.0f)
+                {
+                    const float t =
+                        (altitudeForWeight - 0.5f) / 0.5f;
+
+                    baroR =
+                        2500.0f +
+                        t * (450.0f - 2500.0f);
+                }
+                else
+                {
+                    // Từ ~1m: Baro là anchor chính.
+                    baroR = 500.0f;
+                }
+
+                // Ground-effect protection:
+                // dưới ~1.5m, cho phép một vùng innovation nhỏ không kéo
+                // state. Trên 1.5m, tắt dead-zone để Baro làm việc bình thường.
+                float groundEffectDeadzoneCm = 0.0f;
+
+                if (altitudeForWeight < 1.5f)
+                {
+                    const float t =
+                        constrain(altitudeForWeight / 1.5f, 0.0f, 1.0f);
+
+                    // 4cm ở sát đất -> 0cm tại 1.5m.
+                    groundEffectDeadzoneCm =
+                        4.0f * (1.0f - t);
+                }
+
+                AltitudeKalman::updateBaro(
+                    shadowKalman,
+                    baroCm,
+                    baroR,
+                    3.0f,
+                    groundEffectDeadzoneCm
+                );
             }
         }
 
-        // 2. BARO UPDATE (LUÔN CHẠY ĐỂ LÀM NỀN TẢNG)
-        if (barometer.healthy && offsetInitialized)
+                if (
+            state.laserHealthy &&
+            state.laserFilteredCm <= 120.0f
+        )
         {
-            float synchronizedBaroCm = barometer.altitudeFilteredCm + dynamicBaroOffsetCm;
-            // Độ tin cậy Baro giữ ở 1200.0f để không bị giật
-            AltitudeKalman::updateBaro(shadowKalman, synchronizedBaroCm, 1200.0f);
-        }
-        
-        // 3. THUẬT TOÁN FADE LASER (CHUYỂN GIAO MỀM KHÔNG BỊ NHẤP NHÔ)
-        if (state.laserHealthy && state.laserFilteredCm <= 220.0f)
-        {
-            float laserR = 25.0f; // Dưới 180cm, tin tưởng Laser tuyệt đối (R nhỏ)
+            float laserR = 25.0f;
 
-            // Vùng chuyển giao từ 180cm đến 220cm: Bắt đầu làm mờ Laser
-            if (state.laserFilteredCm > 180.0f) {
-                // Tính tỉ lệ mờ dần từ 0.0 đến 1.0
-                float fadeRatio = (state.laserFilteredCm - 180.0f) / 40.0f;
-                // Tăng thông số Nhiễu (R) từ 25 lên tới 2500 để Kalman tự động nhả Laser ra
-                laserR = 25.0f + (fadeRatio * 2475.0f);
+            if (state.laserFilteredCm > 80.0f)
+            {
+                const float fadeRatio =
+                    (state.laserFilteredCm - 80.0f) / 40.0f;
+
+                laserR =
+                    25.0f +
+                    fadeRatio * 2475.0f;
             }
 
-            AltitudeKalman::updateLaser(shadowKalman, state.laserFilteredCm, 4.0f, laserR);
+            AltitudeKalman::updateLaser(
+                shadowKalman,
+                state.laserFilteredCm,
+                laserR,
+                40.0f
+            );
         }
 
         // 👉 ĐÈ DATA KALMAN VÀO MỒM PID
@@ -804,15 +1022,58 @@ void AltitudeController::update(
     state.relativeAltitudeCm = max(0.0f, state.altitudeEstimateCm - state.armReferenceAltitudeCm);
 
     if (!state.pilotControlEnabled)
+{
+    // =========================================================
+    // ARM → motor chạy idle trong khi Baro lấy mốc 0 mới.
+    // Không cho pilot tăng ga trong thời gian calibration.
+    // =========================================================
+
+    state.baseThrottleUs = RAW_THROTTLE_MIN_US;
+    state.rawThrottleUs = RAW_THROTTLE_MIN_US;
+    state.landingStartMs = 0;
+
+    if (armBaroCalibrationActive)
     {
-        state.baseThrottleUs = RAW_THROTTLE_MIN_US;
-        state.landingStartMs = 0;
-        if (!state.armGestureActive && pilotSticksReleasedSafe(control)) state.pilotControlEnabled = true;
-        return;
+        if (BarometerBMP388::updateRecalibration(barometer))
+        {
+            // Baro đã có Ground Pressure mới.
+            // Re-anchor Kalman về mốc ARM mới.
+            AltitudeKalman::reset(
+                shadowKalman,
+                0.0f,
+                0.0f,
+                0.0f,
+                0.0f
+            );
+
+            state.baroAltitudeCm = 0.0f;
+            state.altitudeEstimateCm = 0.0f;
+            state.verticalVelocityCms = 0.0f;
+
+            state.armReferenceAltitudeCm = 0.0f;
+            state.relativeAltitudeCm = 0.0f;
+            state.targetAltitudeCm = 0.0f;
+
+            resetPid(state);
+
+            armBaroCalibrationActive = false;
+            armBaroCalibrationDone = true;
+        }
     }
 
-    // ==========================================================
-    // 🔥 2. ÉP LỆNH HẠ CÁNH 50 CM/S KHI MẤT SÓNG
+    // Calibration xong + người lái đã nhả gesture ARM
+    // → cho phép điều khiển bình thường.
+    if (
+        armBaroCalibrationDone &&
+        !state.armGestureActive &&
+        pilotSticksReleasedSafe(control)
+    )
+    {
+        state.pilotControlEnabled = true;
+    }
+
+    return;
+}
     // ==========================================================
     float verticalCommand = constrain(
         control.verticalVelocityTargetCms,
@@ -915,11 +1176,12 @@ void AltitudeController::update(
         newImuSample
     )
     {
-        updateAltitudePid(
+       updateAltitudePid(
             control,
             imu,
             state,
-            dt
+            dt,
+            verticalCommand
         );
     }
 }

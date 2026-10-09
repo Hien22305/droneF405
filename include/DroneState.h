@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include "PowerMonitor.h"
+#include "GpsParser.h"
+#include "Magnetometer.h"
 
 struct ImuState
 {
@@ -136,21 +138,33 @@ struct EscState
     bool initialized = false;
 };
 
+struct PositionTuningState
+{
+    float Kp_Pos_XY = 0.45f;
+    float Kp_Vel_XY = 0.9f;
+    float Kp_Pilot_Vel_XY = 1.5f;
+    float Ki_Vel_XY = 0.003f;
+    float Kd_Vel_XY = 0.004f;
+    float K_BRAKE_XY = 0.2f;
+
+    uint32_t revision = 0;
+    bool received = false;
+};
 
 struct PidTuningState
 {
     float rollRateKp = 1.6f;
     float rollRateKi = 20.0f;
-    float rollRateKd = 0.039f;
+    float rollRateKd = 0.025f;
     float rollAngleKp = 4.0f;
 
-    float pitchRateKp = 1.6f;
+    float pitchRateKp = 1.7f;
     float pitchRateKi = 20.0f;
-    float pitchRateKd = 0.039f;
+    float pitchRateKd = 0.023f;
     float pitchAngleKp = 4.0f;
 
-    float yawRateKp = 1.5f;
-    float yawRateKi = 7.0f;
+    float yawRateKp = 3.5f;
+    float yawRateKi = 10.0f;
 
     uint32_t revision = 0;
     bool received = false;
@@ -325,10 +339,13 @@ struct DroneState
     ControlState control;
     ImuTuningState imuTuning;
     PidTuningState pidTuning;
+    PositionTuningState positionTuning;
     RadioState radio;
     EscState esc;
     FlightControlState flight;
     PositionControlState position;
     AltitudeControlState altitude;
     PowerState power;
+    GpsData gps;
+    MagData mag;
 };

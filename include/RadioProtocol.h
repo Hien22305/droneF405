@@ -10,7 +10,7 @@ namespace RadioProtocol
     // ACK tách thành hai loại:
     // UI   -> TFT: pin, dòng, độ cao và góc.
     // TUNE -> ESP32: debug Position Hold để phát UDP sang Serial Studio.
-    constexpr uint32_t UI_TELEMETRY_MAGIC   = 0x55495432UL; // "UIT2": UI v2 includes measured VZ
+    constexpr uint32_t UI_TELEMETRY_MAGIC   = 0x55495433UL; // "UIT3": GPS status + satellites
     constexpr uint32_t TUNE_TELEMETRY_MAGIC = 0x54554E45UL; // "TUNE"
 
     constexpr uint16_t CONTROL_FLAG_ARM_ENABLE = 1U << 0;
@@ -58,6 +58,35 @@ namespace RadioProtocol
     };
 
     // ACK dành cho giao diện tay điều khiển.
+
+    constexpr uint32_t POSITION_CONFIG_MAGIC = 0x504F5343UL;
+    constexpr uint32_t POSITION_CONFIG_ACK_MAGIC = 0x504F5341UL;
+
+    struct PositionConfigPacket
+    {
+        uint32_t magic;
+        uint32_t revision;
+        float Kp_Pos_XY;
+        float Kp_Vel_XY;
+        float Kp_Pilot_Vel_XY;
+        float Ki_Vel_XY;
+        float Kd_Vel_XY;
+        float K_BRAKE_XY;
+    };
+    struct PositionConfigAckPacket
+    {
+        uint32_t magic;
+        uint32_t revision;
+        float Kp_Pos_XY;
+        float Kp_Vel_XY;
+        float Kp_Pilot_Vel_XY;
+        float Ki_Vel_XY;
+        float Kd_Vel_XY;
+        float K_BRAKE_XY;
+    };
+    static_assert(sizeof(PositionConfigPacket) == 32, "Position config must be 32 bytes");
+    static_assert(sizeof(PositionConfigAckPacket) == 32, "Position ACK must be 32 bytes");
+
     struct UiTelemetryPacket
     {
         uint32_t magic;
@@ -75,6 +104,10 @@ namespace RadioProtocol
         int16_t verticalVelocityCms10;
 
         uint8_t sequence;
+        uint8_t gpsSatellitesUsed;
+        uint8_t gpsSatellitesView;
+        uint8_t gpsFixType;
+        uint16_t gpsFlags;
     };
 
     // ACK dành riêng cho tune Position Hold.
@@ -104,52 +137,90 @@ namespace RadioProtocol
     {
         uint32_t magic;
 
-        // 1: Độ cao MTF hiện tại. 0.1 cm/count.
+        // 1: MTF height, 0.1 cm/count.
         int16_t heightCm10;
 
-        // 2-3: Flow RAW trực tiếp từ MTF, chuẩn hóa @1m.
-        // 0.1 cm/s/count; chưa nhân độ cao và chưa bù gyro.
+        // 2-3: RAW MTF flow @1m, before height scaling and gyro compensation.
+        // 0.1 cm/s/count.
         int16_t rawFlowXAt1mCms10;
         int16_t rawFlowYAt1mCms10;
 
-        // 4-5: Vận tốc fused Position Controller đang sử dụng.
-        // 0.1 cm/s/count.
+        // 4-5: Calibrated MTF velocity after gyro/yaw compensation,
+        // height scaling and body -> hold-frame conversion.
+        // 1 cm/s/count.
+        int8_t mtfVelocityXCms;
+        int8_t mtfVelocityYCms;
+
+        // 6-7: Fused velocity from PositionKalman, 0.1 cm/s/count.
         int16_t velocityXCms10;
         int16_t velocityYCms10;
 
-        // 6-7: Vị trí hiện tại của estimator, trong frame local của Position Hold.
-        // 0.1 cm/count.
+        // 8-9: Current estimator position, 0.1 cm/count.
         int16_t positionXCm10;
         int16_t positionYCm10;
 
-        // 8-9: Vị trí target đang được giữ.
-        // 0.1 cm/count.
+        // 10-11: Target position, 0.1 cm/count.
         int16_t targetPositionXCm10;
         int16_t targetPositionYCm10;
 
-        // 10-11: Target velocity đang đưa vào vòng velocity.
-        // 1 cm/s/count.
+        // 12-13: Target velocity, 1 cm/s/count.
         int8_t targetVelocityXCms;
         int8_t targetVelocityYCms;
 
-        // 12-13: Góc lệnh Position Controller -> vòng attitude.
-        // 0.5 degree/count.
+        // 14-15: Position Controller command, 0.5 degree/count.
         int8_t commandedPitchDeg05;
         int8_t commandedRollDeg05;
 
-        // 14-15: Góc thực tế từ IMU.
+        // 16-17: Actual IMU pitch/roll, 0.5 degree/count.
         int8_t actualPitchDeg05;
         int8_t actualRollDeg05;
 
-        // 16-17: Chất lượng MTF.
+        // 18: MTF flow quality.
+        // 19: Tune telemetry sequence.
         uint8_t flowQuality;
-        uint8_t rangeQuality;
-
-        uint8_t statusFlags;
         uint8_t sequence;
     };
     static_assert(sizeof(RcPacket) == 24, "RcPacket size must be 24 bytes");
     static_assert(sizeof(PidConfigPacket) == 32, "PidConfigPacket size must be 32 bytes");
-    static_assert(sizeof(UiTelemetryPacket) == 16, "UiTelemetryPacket size must be 16 bytes");
+    static_assert(sizeof(UiTelemetryPacket) == 20, "UiTelemetryPacket size must be 20 bytes");
     static_assert(sizeof(TuneTelemetryPacket) == 32, "TuneTelemetryPacket size must be 32 bytes");
+
+    // GPS validity flags; each field has its own freshness check on the FC.
+    constexpr uint16_t GPS_LINK = 1U << 0;
+    constexpr uint16_t GPS_FIX = 1U << 1;
+    constexpr uint16_t GPS_POSITION = 1U << 2;
+    constexpr uint16_t GPS_ALTITUDE = 1U << 3;
+    constexpr uint16_t GPS_SPEED = 1U << 4;
+    constexpr uint16_t GPS_COURSE = 1U << 5;
+    constexpr uint16_t GPS_HDOP = 1U << 6;
+    constexpr uint16_t GPS_VIEW = 1U << 7;
+    constexpr uint16_t GPS_USED = 1U << 8;
+    constexpr uint32_t GPS_TELEMETRY_MAGIC = 0x47505331UL; // GPS1
+    constexpr uint32_t MAG_TELEMETRY_MAGIC = 0x4D414731UL; // MAG1
+    constexpr uint8_t MAG_CONFIGURED = 1U << 0;
+    constexpr uint8_t MAG_HEALTHY = 1U << 1;
+    constexpr uint8_t MAG_OVERFLOW = 1U << 2;
+
+    struct GpsTelemetryPacket {
+        uint32_t magic;
+        int32_t latE7, lonE7;       // degrees * 1e7
+        int32_t altitudeMm;         // MSL, NOT height above launch
+        int32_t speedMmS;           // ground speed
+        int32_t courseE5;           // direction of motion, NOT compass
+        uint16_t hdop100;
+        uint16_t positionAgeMs;     // 65535 = unavailable/saturated
+        uint16_t sampleSequence;    // GPS measurement epoch, low 16 bits
+        uint16_t flags;
+    };
+    struct MagTelemetryPacket {
+        uint32_t magic;
+        uint32_t sampleSequence;
+        int16_t x, y, z;            // raw sensor counts, uncalibrated
+        uint16_t sampleAgeMs;
+        uint16_t errors;
+        uint8_t status, flags;
+        uint32_t gpsFrames, gpsErrors, gpsBytes;
+    };
+    static_assert(sizeof(GpsTelemetryPacket) == 32, "GPS packet must be 32 bytes");
+    static_assert(sizeof(MagTelemetryPacket) == 32, "MAG packet must be 32 bytes");
 }

@@ -1,9 +1,17 @@
 #include <math.h>
+#include <Arduino.h>
 #include "PositionKalman.h"
 
 namespace
 {
     constexpr int STATE_SIZE = 6;
+
+    // ---------------------------------------------------------
+    // TELEPLOT DEBUG
+    // ---------------------------------------------------------
+    // Debug only: does NOT change the Kalman equations, covariance,
+    // gate, or state update. Set to 0 to disable Serial output.
+    constexpr bool TELEPLOT_DEBUG = true;
 
     // -------------------------------------------------------------------------
     // Kalman tuning.
@@ -30,6 +38,11 @@ namespace
     constexpr float MIN_VARIANCE = 1.0e-6f;
     constexpr float MIN_VELOCITY_VARIANCE = 0.25f;
     constexpr float DEFAULT_GATE_SIGMA = 5.0f;
+
+    // TEST MODE: keep the innovation ratio for telemetry, but do not let the
+    // innovation gate block a finite, physically bounded MTF velocity.
+    // This isolates whether IMU prediction is the source of divergence.
+    constexpr bool ENABLE_MTF_INNOVATION_GATE = false;
 
     constexpr float MAX_POSITION_CM = 100000.0f;
     constexpr float MAX_VELOCITY_CMS = 200.0f;
@@ -71,6 +84,37 @@ namespace
         if (value < minValue) return minValue;
         if (value > maxValue) return maxValue;
         return value;
+    }
+
+    void teleplotDebugY(
+        const PositionKalman::Filter& filter,
+        float measuredVelocityYCms
+    )
+    {
+        if (!TELEPLOT_DEBUG)
+        {
+            return;
+        }
+
+        // Teleplot: one signal per line. This runs at the MTF fusion rate
+        // (~50 Hz), not the 500 Hz IMU prediction rate.
+        Serial.print(">vy_mtf:");
+        Serial.println(measuredVelocityYCms, 3);
+
+        Serial.print(">vy_kalman:");
+        Serial.println(filter.vyCms, 3);
+
+        Serial.print(">vy_innov:");
+        Serial.println(filter.vyInnovationCms, 3);
+
+        Serial.print(">vy_ratio:");
+        Serial.println(filter.vyTestRatio, 5);
+
+        Serial.print(">vy_ok:");
+        Serial.println(filter.vyAccepted ? 1 : 0);
+
+        Serial.print(">pos_y:");
+        Serial.println(filter.yCm, 3);
     }
 
     bool finiteFilter(const PositionKalman::Filter& filter)
@@ -167,7 +211,17 @@ namespace
         innovationVarianceOut = innovationVariance;
         testRatioOut = testRatio;
 
-        if (!isfinite(testRatio) || testRatio > 1.0f)
+        if (!isfinite(testRatio))
+        {
+            return false;
+        }
+
+        // In normal operation, reject measurements outside the innovation gate.
+        // In this diagnostic build the gate is disabled so every valid MTF
+        // measurement reaches the Kalman correction step. testRatio is still
+        // computed and logged, so we can see exactly how inconsistent the IMU
+        // prediction was without allowing the gate to hide it.
+        if (ENABLE_MTF_INNOVATION_GATE && testRatio > 1.0f)
         {
             return false;
         }
@@ -483,5 +537,10 @@ bool PositionKalman::updateVelocity(
     );
 
     anyAccepted = acceptedX || acceptedY;
+
+    // Debug only: expose the Y measurement, fused Kalman Y velocity,
+    // innovation, gate ratio, acceptance flag and integrated Y position.
+    teleplotDebugY(filter, measuredVelocityYCms);
+
     return anyAccepted;
 }

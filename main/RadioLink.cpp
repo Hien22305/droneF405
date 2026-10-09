@@ -8,6 +8,7 @@
 #include "AppConfig.h"
 #include "RadioProtocol.h"
 #include "RadioLink.h"
+#include "PositionController.h"
 
 namespace
 {
@@ -15,6 +16,7 @@ namespace
     uint8_t uiTelemetrySequence = 0;
     uint8_t tuneTelemetrySequence = 0;
     bool queueUiPacketNext = true;
+    bool queuePositionConfigAckNext = false;
 
     int16_t toInt16Scaled(float value, float scale)
     {
@@ -93,19 +95,30 @@ namespace
         pid.received = true;
     }
 
+    void applyPositionPacket(
+        const RadioProtocol::PositionConfigPacket& packet,
+        PositionTuningState& tuning
+    )
+    {
+        tuning.Kp_Pos_XY = constrain(packet.Kp_Pos_XY, 0.0f, 2.0f);
+        tuning.Kp_Vel_XY = constrain(packet.Kp_Vel_XY, 0.0f, 2.0f);
+        tuning.Kp_Pilot_Vel_XY = constrain(packet.Kp_Pilot_Vel_XY, 0.0f, 2.0f);
+        tuning.Ki_Vel_XY = constrain(packet.Ki_Vel_XY, 0.0f, 1.0f);
+        tuning.Kd_Vel_XY = constrain(packet.Kd_Vel_XY, 0.0f, 1.0f);
+        tuning.K_BRAKE_XY = constrain(packet.K_BRAKE_XY, 0.0f, 2.0f);
+
+        tuning.revision = packet.revision;
+        tuning.received = true;
+
+        // PositionController giữ bản copy runtime dùng trực tiếp trong 500 Hz loop.
+        PositionController::setTuning(tuning);
+    }
+
     int8_t toInt8Scaled(float value, float scale)
     {
         if (!isfinite(value)) return 0;
         return static_cast<int8_t>(
             constrain(lroundf(value * scale), -127L, 127L)
-        );
-    }
-
-    uint8_t normalizedToByte(float value)
-    {
-        if (!isfinite(value)) return 0;
-        return static_cast<uint8_t>(
-            constrain(lroundf(value * 255.0f), 0L, 255L)
         );
     }
 
@@ -141,6 +154,7 @@ namespace
         100.0f
     );
 
+    packet.verticalVelocityCms10 = toInt16Scaled(altitude.verticalVelocityCms, 10.0f);
     packet.sequence = uiTelemetrySequence++;
 
         radio.writeAckPayload(1, &packet, sizeof(packet));
@@ -151,7 +165,8 @@ namespace
         const MtfState& mtf,
         const AltitudeControlState& altitude,
         const PositionControlState& position,
-        const EscState& esc
+        const PositionTuningState& positionTuning,
+        const EscState& /*esc*/
     )
     {
         RadioProtocol::TuneTelemetryPacket packet {};
@@ -186,18 +201,40 @@ namespace
             10.0f
         );
 
-        // 6-7: Sai số vị trí target - current.
-        packet.positionErrorXCm10 = toInt16Scaled(
-            position.targetPositionXCm - position.positionXCm,
+        // 6-7: Vị trí hiện tại của estimator.
+        packet.positionXCm10 = toInt16Scaled(
+            position.positionXCm,
             10.0f
         );
 
-        packet.positionErrorYCm10 = toInt16Scaled(
-            position.targetPositionYCm - position.positionYCm,
+        packet.positionYCm10 = toInt16Scaled(
+            position.positionYCm,
             10.0f
         );
 
-        // 8-9: Góc lệnh Position Hold. 0.5 degree/count.
+        // 8-9: Vị trí target đang được giữ.
+        packet.targetPositionXCm10 = toInt16Scaled(
+            position.targetPositionXCm,
+            10.0f
+        );
+
+        packet.targetPositionYCm10 = toInt16Scaled(
+            position.targetPositionYCm,
+            10.0f
+        );
+
+        // 10-11: Target velocity đang đưa vào vòng velocity.
+        packet.targetVelocityXCms = toInt8Scaled(
+            position.targetVelocityXCms,
+            1.0f
+        );
+
+        packet.targetVelocityYCms = toInt8Scaled(
+            position.targetVelocityYCms,
+            1.0f
+        );
+
+        // 12-13: Góc lệnh Position Hold. 0.5 degree/count.
         packet.commandedPitchDeg05 = toInt8Scaled(
             position.commandedPitchDeg,
             2.0f
@@ -208,7 +245,7 @@ namespace
             2.0f
         );
 
-        // 10-11: Góc thực tế từ IMU.
+        // 14-15: Góc thực tế từ IMU.
         packet.actualPitchDeg05 = toInt8Scaled(
             imu.pitchDeg,
             2.0f
@@ -219,47 +256,42 @@ namespace
             2.0f
         );
 
-        // 12-13: Gyro pitch/roll. 2 degree/s/count.
-        packet.gyroPitchDps2 = toInt8Scaled(
-            imu.gyroPitchDps,
-            0.5f
+        // V_MTF calibrated:
+        // sau gyro compensation + height scaling + body -> hold frame.
+        // 1 count = 1 cm/s.
+        packet.mtfVelocityXCms = toInt8Scaled(
+            position.velocityXRawCms,
+            1.0f
         );
 
-        packet.gyroRollDps2 = toInt8Scaled(
-            imu.gyroRollDps,
-            0.5f
+        packet.mtfVelocityYCms = toInt8Scaled(
+            position.velocityYRawCms,
+            1.0f
         );
 
-        // 14-17: Đầu ra sau mixer.
-        packet.motor1 = normalizedToByte(esc.motorValues[0]);
-        packet.motor2 = normalizedToByte(esc.motorValues[1]);
-        packet.motor3 = normalizedToByte(esc.motorValues[2]);
-        packet.motor4 = normalizedToByte(esc.motorValues[3]);
-
-        // 18-19: Chất lượng MTF.
+        // MTF flow quality.
         packet.flowQuality = mtf.flowQuality;
-        packet.rangeQuality = mtf.rangeQuality;
-
-        // Status:
-        // bit0 rangeHealthy
-        // bit1 altitudeHoldActive
-        // bit2 laserHealthy
-        // bit3 flowHealthy
-        // bit4 flowFresh
-        // bit5 positionActive
-        // bit6 yawPaused
-        // bit7 armed
-        packet.statusFlags = 0;
-        if (mtf.rangeHealthy) packet.statusFlags |= 0x01U;
-        if (altitude.altitudeHoldActive) packet.statusFlags |= 0x02U;
-        if (altitude.laserHealthy) packet.statusFlags |= 0x04U;
-        if (mtf.flowHealthy) packet.statusFlags |= 0x08U;
-        if (position.flowFresh) packet.statusFlags |= 0x10U;
-        if (position.active) packet.statusFlags |= 0x20U;
-        if (position.yawPaused) packet.statusFlags |= 0x40U;
-        if (altitude.armed) packet.statusFlags |= 0x80U;
 
         packet.sequence = tuneTelemetrySequence++;
+
+        radio.writeAckPayload(
+            1,
+            &packet,
+            sizeof(packet)
+        );
+    }
+
+    void queuePositionConfigAck(const PositionTuningState& positionTuning)
+    {
+        RadioProtocol::PositionConfigAckPacket packet {};
+        packet.magic = RadioProtocol::POSITION_CONFIG_ACK_MAGIC;
+        packet.revision = positionTuning.revision;
+        packet.Kp_Pos_XY = positionTuning.Kp_Pos_XY;
+        packet.Kp_Vel_XY = positionTuning.Kp_Vel_XY;
+        packet.Kp_Pilot_Vel_XY = positionTuning.Kp_Pilot_Vel_XY;
+        packet.Ki_Vel_XY = positionTuning.Ki_Vel_XY;
+        packet.Kd_Vel_XY = positionTuning.Kd_Vel_XY;
+        packet.K_BRAKE_XY = positionTuning.K_BRAKE_XY;
 
         radio.writeAckPayload(
             1,
@@ -275,25 +307,33 @@ namespace
         const AltitudeControlState& altitude,
         const PositionControlState& position,
         const PidTuningState& pid,
+        const PositionTuningState& positionTuning,
         const EscState& esc
     )
     {
-        if (queueUiPacketNext)
+        if (queuePositionConfigAckNext)
+        {
+            // ACK config có priority một lần để ESP32 xác nhận revision đã apply.
+            queuePositionConfigAck(positionTuning);
+            queuePositionConfigAckNext = false;
+        }
+        else if (queueUiPacketNext)
         {
             queueUiTelemetry(power, imu, mtf, altitude, pid);
+            queueUiPacketNext = false;
         }
         else
         {
             // Bơm MTF và Position vào gói Tune chuyên debug Position Hold
-            queueTuneTelemetry(imu, mtf, altitude, position, esc);
+            queueTuneTelemetry(imu, mtf, altitude, position, positionTuning, esc);
+            queueUiPacketNext = true;
         }
-
-        queueUiPacketNext = !queueUiPacketNext;
     }
     void receivePackets(
         ControlState& control,
         ImuTuningState& imuTuning,
         PidTuningState& pidTuning,
+        PositionTuningState& positionTuning,
         RadioState& state,
         const PowerState& power,
         const ImuState& imu,
@@ -349,6 +389,21 @@ namespace
                 }
                 gotValidPacket = true;
             }
+            else if (payloadSize == sizeof(RadioProtocol::PositionConfigPacket))
+            {
+                RadioProtocol::PositionConfigPacket packet {};
+                radio.read(&packet, sizeof(packet));
+
+                if (packet.magic != RadioProtocol::POSITION_CONFIG_MAGIC) continue;
+
+                // Khóa cứng: STM32 chỉ nhận Position gains mới khi đang DISARM.
+                if (!altitude.armed)
+                {
+                    applyPositionPacket(packet, positionTuning);
+                    queuePositionConfigAckNext = true;
+                }
+                gotValidPacket = true;
+            }
             else
             {
                 uint8_t dump[32] {};
@@ -360,7 +415,7 @@ namespace
         {
             state.lastPacketTimeMs = millis();
             state.linkActive = true;
-            queueTelemetry(power, imu, mtf, altitude, position, pidTuning, esc);
+            queueTelemetry(power, imu, mtf, altitude, position, pidTuning, positionTuning, esc);
         }
     }
 
@@ -424,6 +479,7 @@ void RadioLink::update(
     ControlState& control,
     ImuTuningState& imuTuning,
     PidTuningState& pidTuning,
+    PositionTuningState& positionTuning,
     RadioState& state,
     const PowerState& power,
     const ImuState& imu,
@@ -438,6 +494,7 @@ void RadioLink::update(
         control,
         imuTuning,
         pidTuning,
+        positionTuning,
         state,
         power,
         imu,

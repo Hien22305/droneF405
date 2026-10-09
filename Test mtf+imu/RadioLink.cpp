@@ -13,15 +13,14 @@ namespace
     RF24 radio(Pins::NRF_CE, Pins::NRF_CSN);
     bool radioReady = false;
 
-    int16_t encodeDeciDps(float value)
+    int16_t encodeDeci(float value)
     {
         if (!isfinite(value))
         {
             return 0;
         }
 
-        const long scaled =
-            lroundf(value * 10.0f);
+        const long scaled = lroundf(value * 10.0f);
 
         if (scaled < -32768L)
         {
@@ -36,6 +35,58 @@ namespace
         return static_cast<int16_t>(scaled);
     }
 
+    uint16_t encodeUnsignedDeci(
+        float value,
+        float minimum,
+        float maximum
+    )
+    {
+        if (!isfinite(value))
+        {
+            return 0U;
+        }
+
+        const long scaled = lroundf(
+            constrain(value, minimum, maximum) * 10.0f
+        );
+
+        return static_cast<uint16_t>(
+            constrain(scaled, 0L, 65535L)
+        );
+    }
+
+    int8_t encodeRawFlow(int32_t value)
+    {
+        // Keep the same compact raw-flow representation used by the current
+        // characterization packet. The observed operating region is well
+        // inside this range; transient excess is saturated.
+        const long clipped = constrain(value, -127L, 127L);
+        return static_cast<int8_t>(clipped);
+    }
+
+    uint8_t encodeFlowAgeMs(uint16_t age100us)
+    {
+        if (age100us == 65535U)
+        {
+            return 255U;
+        }
+
+        const uint32_t ageMs =
+            (static_cast<uint32_t>(age100us) + 9UL) / 10UL;
+
+        return static_cast<uint8_t>(min(ageMs, 255UL));
+    }
+
+    int16_t encodePositionDeci(float value, bool valid)
+    {
+        if (!valid || !isfinite(value))
+        {
+            return INT16_MIN;
+        }
+
+        return encodeDeci(value);
+    }
+
     void queueTelemetry(const RadioLink::SensorData& data)
     {
         if (!radioReady || !data.valid)
@@ -43,57 +94,50 @@ namespace
             return;
         }
 
-        RadioProtocol::RotationTelemetryPacket packet {};
+        RadioProtocol::TuneTelemetryPacket packet {};
 
-        packet.magic =
-            RadioProtocol::ROTATION_TELEMETRY_MAGIC;
+        // Use the snapshot values produced in main4. The timestamp is the
+        // sample identity; no separate radio sequence is carried in the 32-byte
+        // telemetry payload.
+        packet.timestampUs = data.timestampUs;
 
-        packet.timestampUs =
-            data.timestampUs;
+        // ---------------- MTF direct ----------------
+        packet.heightCm10 = encodeUnsignedDeci(
+            data.heightCm,
+            0.0f,
+            6553.5f
+        );
+        packet.rawFlowXAt1mCms = encodeRawFlow(data.flowXAt1m);
+        packet.rawFlowYAt1mCms = encodeRawFlow(data.flowYAt1m);
+        packet.flowQuality = data.flowQuality;
+        packet.flowAgeMs = encodeFlowAgeMs(data.flowAge100us);
 
-        packet.sequence =
-            data.sequence;
+        // ---------------- ICM20602 direct ----------------
+        packet.gyroRollDpsX10 = encodeDeci(data.gyroRollDps);
+        packet.gyroPitchDpsX10 = encodeDeci(data.gyroPitchDps);
 
-        packet.flowXAt1m =
-            data.flowXAt1m;
+        packet.rollDegX10 = encodeDeci(data.rollDeg);
+        packet.pitchDegX10 = encodeDeci(data.pitchDeg);
+        packet.gyroYawDpsX10 = encodeDeci(data.gyroYawDps);
 
-        packet.flowYAt1m =
-            data.flowYAt1m;
+        // ---------------- PositionController / Kalman ----------------
+        // MTF velocity: calibrated measurement before Kalman correction.
+        packet.mtfVelocityXCms10 = encodeDeci(data.mtfVelocityXCms);
+        packet.mtfVelocityYCms10 = encodeDeci(data.mtfVelocityYCms);
 
-        packet.mtfDistanceMm =
-            data.mtfDistanceMm;
+        // Kalman velocity: fused estimator state used by the position loop.
+        packet.kalmanVelocityXCms10 = encodeDeci(data.kalmanVelocityXCms);
+        packet.kalmanVelocityYCms10 = encodeDeci(data.kalmanVelocityYCms);
 
-        packet.flowAge100us =
-            data.flowAge100us;
-
-        packet.imuAge100us =
-            data.imuAge100us;
-
-        packet.gyroRollDpsX10 =
-            encodeDeciDps(data.gyroRollDps);
-
-        packet.gyroPitchDpsX10 =
-            encodeDeciDps(data.gyroPitchDps);
-
-        packet.flowQuality =
-            data.flowQuality;
-
-        packet.flags = 0U;
-
-        if (data.rangeFresh)
-        {
-            packet.flags |= 0x01U;
-        }
-
-        if (data.flowFresh)
-        {
-            packet.flags |= 0x02U;
-        }
-
-        if (data.imuHealthy)
-        {
-            packet.flags |= 0x04U;
-        }
+        // Position validity is encoded without a separate flag.
+        packet.positionXCm10 = encodePositionDeci(
+            data.positionXCm,
+            data.positionValid
+        );
+        packet.positionYCm10 = encodePositionDeci(
+            data.positionYCm,
+            data.positionValid
+        );
 
         radio.writeAckPayload(
             1,
@@ -168,8 +212,7 @@ void RadioLink::update(const SensorData& data)
                 continue;
             }
 
-            // ACK payload uses the latest 50 Hz snapshot.
-            // It is returned in the ACK of the next request.
+            // ACK payload contains the newest complete main4 snapshot.
             queueTelemetry(data);
             continue;
         }

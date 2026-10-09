@@ -5,10 +5,11 @@
 #include "Pins.h"
 #include "AppConfig.h"
 #include "BarometerBMP388.h"
+#include "SensorI2c.h"
 
 namespace
 {
-    TwoWire wireBmp(Pins::BMP_SDA, Pins::BMP_SCL);
+    TwoWire& wireBmp = SensorI2c::bus();
 
     uint8_t i2cAddress = 0x77; // Mặc định địa chỉ I2C của BMP388
 
@@ -259,7 +260,7 @@ namespace
 
 bool BarometerBMP388::begin(BarometerState& state)
 {
-    wireBmp.begin();
+    SensorI2c::begin();
     delay(50);
 
     // Tự động tìm địa chỉ I2C 0x77 hoặc 0x76

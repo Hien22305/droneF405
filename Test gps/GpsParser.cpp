@@ -1,0 +1,176 @@
+#include "GpsParser.h"
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <limits.h>
+
+namespace {
+bool number(const char* s, double& value) {
+    if (!s || !*s) return false;
+    char* end; value = strtod(s, &end);
+    return end != s && *end == 0 && isfinite(value);
+}
+int hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+bool coordinate(const char* s, const char* hemi, bool latitude, int32_t& out) {
+    double v; if (!number(s, v) || v < 0 || strlen(hemi) != 1) return false;
+    if (latitude ? (*hemi != 'N' && *hemi != 'S') : (*hemi != 'E' && *hemi != 'W')) return false;
+    const double deg = floor(v / 100.0), minute = v - deg * 100.0;
+    double result = deg + minute / 60.0;
+    if (minute >= 60 || result > (latitude ? 90 : 180)) return false;
+    if (*hemi == 'S' || *hemi == 'W') result = -result;
+    out = int32_t(llround(result * 1e7)); return true;
+}
+bool utc(const char* s, uint32_t& result) {
+    double v; if (!number(s, v) || v < 0) return false;
+    const int hour = int(v / 10000), minute = int(v / 100) % 100;
+    const double sec = v - hour * 10000 - minute * 100;
+    if (hour > 23 || minute > 59 || sec >= 61) return false;
+    result = uint32_t(llround((hour * 3600 + minute * 60 + sec) * 1000)); return true;
+}
+uint32_t u32(const uint8_t* b) { return uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 24; }
+int32_t i32(const uint8_t* b) { int32_t v; uint32_t u = u32(b); memcpy(&v, &u, 4); return v; }
+uint16_t u16(const uint8_t* b) { return uint16_t(b[0]) | uint16_t(b[1]) << 8; }
+bool scaled(const char* s, double scale, int32_t& out) {
+    double v; if (!number(s, v)) return false; v *= scale;
+    if (v < INT32_MIN || v > INT32_MAX) return false;
+    out = int32_t(llround(v)); return true;
+}
+bool dop(const char* s, uint16_t& out) {
+    double v; if (!number(s, v) || v < 0 || v > 655.34) return false;
+    out = uint16_t(lround(v * 100)); return true;
+}
+}
+
+void GpsParser::resetStream() { nmeaActive = false; lineLength = 0; ubxState = 0; }
+void GpsParser::checksum(uint8_t c) { ckA += c; ckB += ckA; }
+void GpsParser::markEpoch(uint32_t epoch, uint8_t protocol) {
+    if (!haveEpoch || epochProtocol != protocol || previousEpoch != epoch) {
+        uint32_t period = protocol == 2 ? 604800000UL : 86400000UL;
+        uint32_t delta = epoch >= previousEpoch ? epoch - previousEpoch : period - previousEpoch + epoch;
+        data.intervalMs = haveEpoch && epochProtocol == protocol && delta < 65535 ? delta : 0;
+        ++data.sequence; previousEpoch = epoch; epochProtocol = protocol; haveEpoch = true;
+    }
+    data.epochMs = epoch; data.epochValid = true;
+}
+void GpsParser::feed(uint8_t c, uint32_t now) {
+    ++data.bytes;
+    if (uint32_t(now - lastByteMs) > 1000) resetStream();
+    lastByteMs = now;
+    if (ubxState) {
+        switch (ubxState) {
+        case 1: if (c == 0x62) { ubxState = 2; ckA = ckB = 0; } else ubxState = (c == 0xB5 ? 1 : 0); break;
+        case 2: ubxClass = c; checksum(c); ubxState = 3; break;
+        case 3: ubxId = c; checksum(c); ubxState = 4; break;
+        case 4: ubxLength = c; checksum(c); ubxState = 5; break;
+        case 5:
+            ubxLength |= uint16_t(c) << 8; checksum(c); ubxOffset = 0;
+            if (ubxLength > 2048) { ++data.checksumErrors; ubxState = 0; }
+            else ubxState = ubxLength ? 6 : 7;
+            break;
+        case 6:
+            if (ubxOffset < sizeof(payload)) payload[ubxOffset] = c;
+            checksum(c); if (++ubxOffset == ubxLength) ubxState = 7; break;
+        case 7: receivedA = c; ubxState = 8; break;
+        case 8:
+            if (receivedA == ckA && c == ckB) {
+                ++data.frames; data.lastFrameMs = now;
+                if (ubxClass == 1 && ubxId == 7 && ubxLength == 92) parsePvt(now);
+            } else ++data.checksumErrors;
+            ubxState = 0; break;
+        }
+        return;
+    }
+    if (c == 0xB5) { nmeaActive = false; ubxState = 1; return; }
+    if (c == '$') { nmeaActive = true; lineLength = 0; return; }
+    if (!nmeaActive) return;
+    if (c == '\r' || c == '\n') {
+        line[lineLength] = 0; nmeaActive = false; parseNmea(now); return;
+    }
+    if (size_t(lineLength) + 1 >= sizeof(line) || c < 32 || c > 126) { nmeaActive = false; ++data.checksumErrors; return; }
+    line[lineLength++] = char(c);
+}
+void GpsParser::parseNmea(uint32_t now) {
+    char* star = strchr(line, '*');
+    if (!star || strlen(star + 1) != 2 || hex(star[1]) < 0 || hex(star[2]) < 0) { ++data.checksumErrors; return; }
+    uint8_t sum = 0; for (char* p = line; p < star; ++p) sum ^= uint8_t(*p);
+    if (sum != uint8_t(hex(star[1]) * 16 + hex(star[2]))) { ++data.checksumErrors; return; }
+    ++data.frames; data.lastFrameMs = now;
+    // Prefer coherent NAV-PVT when it is being emitted. Still count NMEA health.
+    if (havePvt && uint32_t(now - data.lastPvtMs) < 3000) return;
+    *star = 0; char* f[24] = {line}; size_t n = 1;
+    for (char* p = line; *p && n < 24; ++p) if (*p == ',') { *p = 0; f[n++] = p + 1; }
+    if (strlen(f[0]) != 5) return;
+    const char* type = f[0] + 2;
+    if (strcmp(type, "GGA") && strcmp(type, "RMC") && strcmp(type, "GSA")) return;
+    if (data.protocol != 1) {
+        data.positionValid = data.velocityValid = data.altitudeValid = data.fixValid = false;
+        data.hdopValid = data.pdopValid = data.accuracyValid = false;
+        data.velocity3d = data.courseValid = data.epochValid = false;
+        data.fixType = 0; data.protocol = 1;
+    }
+    uint32_t epoch = 0;
+    if (!strcmp(type, "GGA") && n >= 11 && utc(f[1], epoch)) {
+        markEpoch(epoch, 1); data.fixMs = now;
+        double q = 0, sats = 0;
+        bool qualityOk = number(f[6], q) && q >= 1 && q <= 5;
+        data.quality = q >= 0 && q <= 8 ? uint8_t(q) : 0;
+        data.satellites = number(f[7], sats) && sats >= 0 && sats <= 255 ? uint8_t(sats) : 0;
+        data.fixValid = qualityOk;
+        data.positionValid = qualityOk && coordinate(f[2], f[3], true, data.latE7) && coordinate(f[4], f[5], false, data.lonE7);
+        if (data.positionValid) data.positionMs = now;
+        data.altitudeValid = data.positionValid && !strcmp(f[10], "M") && scaled(f[9], 1000, data.altitudeMm);
+        if (data.altitudeValid) data.altitudeMs = now;
+        data.hdopValid = dop(f[8], data.hdop100); data.dopMs = now;
+        if (!qualityOk) { data.velocityValid = data.courseValid = false; data.fixType = 0; }
+    } else if (!strcmp(type, "RMC") && n >= 10 && utc(f[1], epoch)) {
+        markEpoch(epoch, 1); data.fixMs = now;
+        // NMEA mode E (estimated), M (manual), S (simulated), N (invalid) are not a GNSS fix.
+        const bool modeOk = n <= 12 || !*f[12] || strchr("ADFRP", f[12][0]);
+        data.fixValid = !strcmp(f[2], "A") && modeOk;
+        data.positionValid = data.fixValid && coordinate(f[3], f[4], true, data.latE7) && coordinate(f[5], f[6], false, data.lonE7);
+        if (data.positionValid) data.positionMs = now;
+        data.velocityValid = data.fixValid && scaled(f[7], 514.444444444, data.speed) && data.speed >= 0;
+        data.courseValid = data.fixValid && scaled(f[8], 100000, data.courseE5) && data.courseE5 >= 0 && data.courseE5 <= 36000000;
+        if (data.velocityValid) {
+            data.velocityMs = now;
+            if (data.courseValid) {
+                double rad = data.courseE5 * (3.141592653589793 / 18000000.0);
+                data.velN = int32_t(llround(data.speed * cos(rad))); data.velE = int32_t(llround(data.speed * sin(rad)));
+            }
+        }
+        data.velocity3d = false;
+        if (!data.fixValid) { data.altitudeValid = false; data.fixType = 0; }
+    } else if (!strcmp(type, "GSA") && n >= 18) {
+        double fix; if (number(f[2], fix) && fix >= 1 && fix <= 3) data.fixType = uint8_t(fix);
+        data.pdopValid = dop(f[15], data.pdop100);
+        data.hdopValid = dop(f[16], data.hdop100); data.dopMs = now;
+        if (data.fixType == 1) { data.fixValid = data.positionValid = data.altitudeValid = data.velocityValid = false; }
+    }
+}
+void GpsParser::parsePvt(uint32_t now) {
+    havePvt = true; data.lastPvtMs = now; data.protocol = 2;
+    data.fixType = payload[20]; data.satellites = payload[23]; data.quality = 0;
+    data.fixValid = (payload[21] & 1) && (data.fixType == 2 || data.fixType == 3 || data.fixType == 4);
+    data.fixMs = now;
+    const int32_t lat = i32(payload + 28), lon = i32(payload + 24);
+    const bool llhOk = !(payload[78] & 1) && lat >= -900000000 && lat <= 900000000 && lon >= -1800000000 && lon <= 1800000000;
+    data.positionValid = data.fixValid && llhOk;
+    data.altitudeValid = data.positionValid && data.fixType >= 3;
+    data.velocityValid = data.fixValid; data.velocity3d = data.fixValid && data.fixType >= 3;
+    data.courseValid = data.fixValid;
+    data.latE7 = lat; data.lonE7 = lon; data.altitudeMm = i32(payload + 36);
+    data.velN = i32(payload + 48); data.velE = i32(payload + 52); data.velD = i32(payload + 56);
+    data.speed = i32(payload + 60); data.courseE5 = i32(payload + 64);
+    data.hAccMm = u32(payload + 40); data.vAccMm = u32(payload + 44); data.sAccMmS = u32(payload + 68);
+    data.accuracyValid = data.fixValid; data.hdopValid = false;
+    data.pdop100 = u16(payload + 76); data.pdopValid = true; data.dopMs = now;
+    if (data.positionValid) data.positionMs = now;
+    if (data.altitudeValid) data.altitudeMs = now;
+    if (data.velocityValid) data.velocityMs = now;
+    markEpoch(u32(payload), 2);
+}

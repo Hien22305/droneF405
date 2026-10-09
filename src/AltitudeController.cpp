@@ -539,7 +539,7 @@ namespace
 
             // 100% -> 10%
             gainScaleD =
-                1.0f + t * (2.5f - 1.0f);
+                1.0f + t * (2.0f - 1.0f);
         }
 
         const float pilotVelocity = constrain(

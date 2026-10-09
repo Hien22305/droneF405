@@ -13,7 +13,7 @@ namespace
     // Actual horizontal velocity = flowVel@1m * height_m.
     //
     // Architecture:
-    //   ICM gyro  -> compensate optical-flow rotation
+    //   ICM gyro  -> timestamp-aligned compensation of optical-flow rotation
     //   MTF flow  -> filtered velocity measurement
     //   ICM accel -> EKF prediction at IMU rate
     //   MTF      -> EKF velocity correction at flow rate
@@ -24,29 +24,78 @@ namespace
     // quality gating, innovation gating, asynchronous sensors, and
     // separate prediction/correction paths.
 
-    // MTF already reports a normalized velocity at 1 m.
-    // Do NOT use the old PMW3901 pixel scale here.
-    constexpr float FLOW_SCALE_X = 24.0f;
-    constexpr float FLOW_SCALE_Y = 24.0f;
+    // MTF reports a normalized velocity at 1 m through the current firmware
+    // data path. The scale below is calibrated from measured ~60 cm travel
+    // tests on 03/10/2026. Keep the scale outside the gyro compensation sum.
+    constexpr float FLOW_SCALE_X = 21.5f;
+    constexpr float FLOW_SCALE_Y = 21.7f;
 
     // Gyro compensation is calibrated experimentally for this MTF/ICM setup.
-    // Sign is kept as validated by the user's rotation test:
-    //   correctedFlowX = rawFlowX + pitchRate * 100 * gainX
-    //   correctedFlowY = rawFlowY + rollRate  * 100 * gainY
-    constexpr float GYRO_FLOW_COMPENSATION_GAIN_X = 0.060f;
-    constexpr float GYRO_FLOW_COMPENSATION_GAIN_Y = 0.063f;
+    // Sign is kept as validated by the rotation tests:
+    //   correctedFlowX = rawFlowX + 100 * gainX * meanGyroPitchRadS
+    //   correctedFlowY = rawFlowY + 100 * gainY * meanGyroRollRadS
+    // constexpr float GYRO_FLOW_COMPENSATION_GAIN_X = 0.059f;
+    // constexpr float GYRO_FLOW_COMPENSATION_GAIN_Y = 0.056f;
 
-    // MTF is about 47-50 Hz. Flow filtering is applied at the measurement rate.
-    // ArduPilot FlowHold uses 5 Hz as its default flow filter cutoff.
-    constexpr float FLOW_FILTER_CUTOFF_HZ = 5.0f;
+    constexpr float GYRO_FLOW_COMPENSATION_GAIN_X = 0.057f;
+    constexpr float GYRO_FLOW_COMPENSATION_GAIN_Y = 0.054f;
 
-    // Flow quality handling, analogous to ArduPilot's quality gate/filter.
+    // ---------------------------------------------------------
+    // YAW ROTATION COMPENSATION
+    // ---------------------------------------------------------
+    // These two gains are intentionally left at 0.0f until a
+    // yaw-only calibration test is used to identify them.
+    // They have the same units/convention as the pitch/roll
+    // optical-flow compensation gains above:
+    //
+    //   yawCompX = yawRate(rad/s) * 100 * gainYawX
+    //   yawCompY = yawRate(rad/s) * 100 * gainYawY
+    //
+    // Keep the sign determined by the calibration result. Do NOT
+    // copy the pitch/roll gains by assumption. A value of 0.0f
+    // safely disables only this empirical yaw-flow term.
+    constexpr float GYRO_FLOW_COMPENSATION_GAIN_YAW_X = -0.00030f;
+    constexpr float GYRO_FLOW_COMPENSATION_GAIN_YAW_Y = -0.00035f;
+
+    // Physical offset of the MTF optical-flow sensor from the
+    // chosen yaw rotation center, in the BODY frame.
+    // Convention: +X = forward, +Y = right.
+    //
+    // For yawRate > 0 (CCW with the project convention), the
+    // sensor velocity caused by being off-center is:
+    //   vRotX = -omega * offsetY
+    //   vRotY = +omega * offsetX
+    //
+    // Leave both at 0.0f until the actual geometry is measured.
+    // Replace only these values when you know the physical offset.
+    constexpr float MTF_OFFSET_X_CM = 0.0f;
+    constexpr float MTF_OFFSET_Y_CM = 0.0f;
+
+    // The gyro and MTF flow are not time-aligned. Offline calibration found
+    // the best effective alignment when the gyro averaging window is shifted
+    // 24 ms into the past relative to the flow timestamp. MTF is ~47.8 Hz,
+    // so use a ~21 ms integration window ending 24 ms before the flow sample.
+    // Do NOT use delay(); keep timestamped history instead.
+    constexpr uint32_t GYRO_COMPENSATION_DELAY_US = 24000U;
+    constexpr uint32_t GYRO_COMPENSATION_WINDOW_US = 21000U;
+    constexpr uint32_t GYRO_HISTORY_SIZE = 96U;
+
+    // MTF is treated as the direct velocity measurement (~47-50 Hz).
+    // No low-pass filter is applied to velocity here: the IMU already
+    // provides the 500 Hz prediction path, while MTF supplies the correction.
+
+    // Flow quality is used only as a hard MTF-fusion gate.
+    // MIN_FLOW_QUALITY is the existing sensor-validity threshold used by
+    // Position Hold safety checks. MTF_FUSION_MIN_QUALITY is the stricter
+    // threshold that decides whether the current MTF velocity is allowed to
+    // correct the Kalman velocity state.
     constexpr uint8_t MIN_FLOW_QUALITY = 10;
-    constexpr float FLOW_QUALITY_REFERENCE = 140.0f;
+    constexpr uint8_t MTF_FUSION_MIN_QUALITY = 35;
 
     // Initial MTF velocity noise assumption at 1 m.
-    // Actual R scales with height^2 and increases as quality falls.
-    // Keep this conservative until a larger calibrated data set is available.
+    // R scales with height^2 only. It is intentionally independent of flow
+    // quality so that a moderate quality value does not continuously weaken
+    // the MTF correction and allow the IMU prediction to dominate.
     constexpr float FLOW_VELOCITY_SIGMA_AT_1M_CMS = 10.0f;
 
     // EKF innovation gate. ArduPilot EKF flow gating is expressed as a
@@ -57,7 +106,7 @@ namespace
     constexpr float FLOW_DT_MIN_S = 0.005f;
     constexpr float FLOW_DT_MAX_S = 0.100f;
 
-    constexpr float MIN_POSITION_HEIGHT_CM = 15.0f;
+    constexpr float MIN_POSITION_HEIGHT_CM = 8.0f;
     constexpr float MAX_POSITION_HEIGHT_CM = 230.0f;
 
     constexpr float MAX_ESTIMATED_VELOCITY_CMS = 200.0f;
@@ -67,23 +116,27 @@ namespace
     // validated for this vehicle, so keep the IMU prediction path enabled.
     constexpr bool ENABLE_IMU_ACCEL_PREDICTION = true;
 
-    constexpr float VELOCITY_FOR_POSITION_DEADBAND_CMS = 5.0f;
+    constexpr float VELOCITY_FOR_POSITION_DEADBAND_CMS = 3.0f;
     constexpr float VELOCITY_PID_DEADBAND_CMS = 2.0f;
 
     static PositionKalman::Filter positionKalman;
 
-    // Flow low-pass state. This is deliberately kept outside PositionKalman:
-    // it reproduces the practical "condition the measurement first" step.
-    static bool flowFilterInitialized = false;
-    static float filteredVelocityXCms = 0.0f;
-    static float filteredVelocityYCms = 0.0f;
-    static float filteredFlowQuality = 0.0f;
+    // MTF velocity is kept unfiltered for the estimator correction path.
+    // Quality is read directly only for the hard MTF-fusion gate below.
 
-    // Accumulate gyro samples over the same interval represented by the next
-    // MTF measurement, rather than using one instantaneous gyro sample.
-    static float gyroPitchAccumDps = 0.0f;
-    static float gyroRollAccumDps = 0.0f;
-    static uint32_t gyroAccumCount = 0;
+    // Timestamped gyro history. The delayed measurement correction uses
+    // a time-weighted average over [flow_t-45 ms, flow_t-24 ms].
+    struct GyroHistorySample
+    {
+        uint32_t timestampUs = 0;
+        float pitchDps = 0.0f;
+        float rollDps = 0.0f;
+        float yawDps = 0.0f;
+    };
+
+    static GyroHistorySample gyroHistory[GYRO_HISTORY_SIZE];
+    static uint32_t gyroHistoryHead = 0;
+    static uint32_t gyroHistoryCount = 0;
 
     // Fixed XY frame for this Position Hold session.
     // It is aligned with the vehicle yaw at the moment Position Hold
@@ -91,23 +144,37 @@ namespace
     static bool holdFrameYawInitialized = false;
     static float holdFrameYawDeg = 0.0f;
 
-    // Pilot velocity mode.
+    // Pilot inputs retain their velocity mapping for telemetry and stick
+    // detection. An active body axis commands attitude directly below.
     constexpr float PILOT_INPUT_FULL_SCALE_DEG = 25.0f;
     constexpr float MAX_PILOT_VELOCITY_CMS = 100.0f;
     constexpr float PILOT_STICK_DEADBAND_CMS = 3.0f;
 
-    // Match the previously proven-good Position Hold controller.
-    float Kp_Pos_XY = 0.22f;
-    float Kp_Vel_XY = 0.20f;
-    float Kp_Pilot_Vel_XY = 0.30f;
-    float Ki_Vel_XY = 0.002f;
-    float Kd_Vel_XY = 0.001f;
-    float K_BRAKE_XY = 0.8f;
+    // Runtime-tuneable Position Hold controller gains.
+    // Giá trị mặc định trùng với bộ gain đang dùng trước khi thêm web tuning.
+    PositionTuningState positionTuningRuntime {};
+
+    // ---------------------------------------------------------
+    // Velocity PID D-term state — ported from the old PMW3901 controller
+    // ---------------------------------------------------------
+    // The old controller used horizontal IMU acceleration as dV/dt:
+    //   D_X = Kd * a_X
+    //   D_Y = Kd * a_Y
+    // where acceleration is already in cm/s^2.
+    // Keep a small dead-zone + 0.9/0.1 LPF exactly in the same spirit as
+    // the old implementation. This filter is ONLY for the D branch;
+    // the Kalman/IMU prediction path remains unchanged.
+    static float dAccelFilterXCms2 = 0.0f;
+    static float dAccelFilterYCms2 = 0.0f;
+    static bool dAccelFilterInitialized = false;
+
+    constexpr float D_ACCEL_DEADBAND_CMS2 = 20.0f; // 0.20 m/s^2, old code
+    constexpr float D_ACCEL_LPF_ALPHA = 0.10f;     // old: 0.9 old + 0.1 new
 
     constexpr float MAX_HOLD_VELOCITY_CMS  = 80.0f;
     constexpr float MAX_BRAKE_VELOCITY_CMS = 70.0f;
-    constexpr float MAX_POSITION_ANGLE_DEG = 15.0f;
-    constexpr float POSITION_DEADBAND_CM = 3.0f;
+    constexpr float MAX_POSITION_ANGLE_DEG = 25.0f;
+    constexpr float POSITION_DEADBAND_CM = 2.0f;
     constexpr float VELOCITY_I_LIMIT_DEG = 3.0f;
 
     constexpr float BRAKE_COMPLETE_SPEED_CMS = 8.0f;
@@ -183,6 +250,10 @@ namespace
         state.braking = false;
         state.stickWasActive = false;
         state.lowSpeedTimeS = 0.0f;
+
+        dAccelFilterInitialized = false;
+    dAccelFilterXCms2 = 0.0f;
+    dAccelFilterYCms2 = 0.0f;
     }
 
     float wrapAngleDeg(float angleDeg)
@@ -228,6 +299,385 @@ namespace
         bodyY = -s * holdX + c * holdY;
     }
 
+    void clearGyroHistory()
+    {
+        gyroHistoryHead = 0U;
+        gyroHistoryCount = 0U;
+
+        for (uint32_t i = 0U; i < GYRO_HISTORY_SIZE; ++i)
+        {
+            gyroHistory[i] = GyroHistorySample{};
+        }
+    }
+
+    uint32_t gyroHistoryIndex(uint32_t logicalIndex)
+    {
+        const uint32_t oldestIndex =
+            (gyroHistoryHead + GYRO_HISTORY_SIZE - gyroHistoryCount) %
+            GYRO_HISTORY_SIZE;
+
+        return (oldestIndex + logicalIndex) % GYRO_HISTORY_SIZE;
+    }
+
+    const GyroHistorySample& gyroHistoryAt(uint32_t logicalIndex)
+    {
+        return gyroHistory[gyroHistoryIndex(logicalIndex)];
+    }
+
+    void pushGyroHistory(
+        uint32_t timestampUs,
+        float pitchDps,
+        float rollDps,
+        float yawDps
+    )
+    {
+        if (
+            timestampUs == 0U ||
+            !isfinite(pitchDps) ||
+            !isfinite(rollDps) ||
+            !isfinite(yawDps)
+        )
+        {
+            return;
+        }
+
+        // Replace the most recent sample if the caller presents the same
+        // IMU timestamp more than once.
+        if (gyroHistoryCount > 0U)
+        {
+            const uint32_t lastIndex =
+                gyroHistoryIndex(gyroHistoryCount - 1U);
+
+            if (gyroHistory[lastIndex].timestampUs == timestampUs)
+            {
+                gyroHistory[lastIndex].pitchDps = pitchDps;
+                gyroHistory[lastIndex].rollDps = rollDps;
+                gyroHistory[lastIndex].yawDps = yawDps;
+                return;
+            }
+        }
+
+        gyroHistory[gyroHistoryHead].timestampUs = timestampUs;
+        gyroHistory[gyroHistoryHead].pitchDps = pitchDps;
+        gyroHistory[gyroHistoryHead].rollDps = rollDps;
+        gyroHistory[gyroHistoryHead].yawDps = yawDps;
+
+        gyroHistoryHead =
+            (gyroHistoryHead + 1U) % GYRO_HISTORY_SIZE;
+
+        if (gyroHistoryCount < GYRO_HISTORY_SIZE)
+        {
+            ++gyroHistoryCount;
+        }
+    }
+
+    bool interpolateGyroAt(
+        uint32_t timestampUs,
+        float& pitchDps,
+        float& rollDps,
+        float& yawDps
+    )
+    {
+        if (gyroHistoryCount < 2U)
+        {
+            return false;
+        }
+
+        const GyroHistorySample& first = gyroHistoryAt(0U);
+        const GyroHistorySample& last =
+            gyroHistoryAt(gyroHistoryCount - 1U);
+
+        const int32_t beforeFirst =
+            static_cast<int32_t>(timestampUs - first.timestampUs);
+        const int32_t afterLast =
+            static_cast<int32_t>(timestampUs - last.timestampUs);
+
+        if (beforeFirst < 0 || afterLast > 0)
+        {
+            return false;
+        }
+
+        for (uint32_t i = 0U; i + 1U < gyroHistoryCount; ++i)
+        {
+            const GyroHistorySample& a = gyroHistoryAt(i);
+            const GyroHistorySample& b = gyroHistoryAt(i + 1U);
+
+            const int32_t fromA =
+                static_cast<int32_t>(timestampUs - a.timestampUs);
+            const int32_t toB =
+                static_cast<int32_t>(b.timestampUs - timestampUs);
+
+            if (fromA < 0 || toB < 0)
+            {
+                continue;
+            }
+
+            const uint32_t intervalUs =
+                static_cast<uint32_t>(b.timestampUs - a.timestampUs);
+
+            if (intervalUs == 0U)
+            {
+                pitchDps = a.pitchDps;
+                rollDps = a.rollDps;
+                yawDps = a.yawDps;
+                return true;
+            }
+
+            const float alpha =
+                static_cast<float>(timestampUs - a.timestampUs) /
+                static_cast<float>(intervalUs);
+
+            pitchDps =
+                a.pitchDps +
+                (b.pitchDps - a.pitchDps) * alpha;
+
+            rollDps =
+                a.rollDps +
+                (b.rollDps - a.rollDps) * alpha;
+
+            yawDps =
+                a.yawDps +
+                (b.yawDps - a.yawDps) * alpha;
+
+            return
+                isfinite(pitchDps) &&
+                isfinite(rollDps) &&
+                isfinite(yawDps);
+        }
+
+        return false;
+    }
+
+    bool computeDelayedGyroAverage(
+        uint32_t flowTimestampUs,
+        float& pitchDps,
+        float& rollDps,
+        float& yawDps
+    )
+    {
+        if (gyroHistoryCount < 2U)
+        {
+            return false;
+        }
+
+        const uint32_t endUs =
+            flowTimestampUs - GYRO_COMPENSATION_DELAY_US;
+
+        const uint32_t startUs =
+            endUs - GYRO_COMPENSATION_WINDOW_US;
+
+        float startPitch = 0.0f;
+        float startRoll = 0.0f;
+        float startYaw = 0.0f;
+        float endPitch = 0.0f;
+        float endRoll = 0.0f;
+        float endYaw = 0.0f;
+
+        if (
+            !interpolateGyroAt(startUs, startPitch, startRoll, startYaw) ||
+            !interpolateGyroAt(endUs, endPitch, endRoll, endYaw)
+        )
+        {
+            return false;
+        }
+
+        float pitchArea = 0.0f;
+        float rollArea = 0.0f;
+        float yawArea = 0.0f;
+        uint32_t previousTimestampUs = startUs;
+        float previousPitch = startPitch;
+        float previousRoll = startRoll;
+        float previousYaw = startYaw;
+
+        // Integrate the timestamped samples with the trapezoidal rule. This is
+        // a time-weighted average, not a simple sample-count average.
+        for (uint32_t i = 0U; i < gyroHistoryCount; ++i)
+        {
+            const GyroHistorySample& sample = gyroHistoryAt(i);
+
+            const int32_t afterStart =
+                static_cast<int32_t>(sample.timestampUs - startUs);
+            const int32_t beforeEnd =
+                static_cast<int32_t>(endUs - sample.timestampUs);
+
+            if (afterStart <= 0 || beforeEnd <= 0)
+            {
+                continue;
+            }
+
+            const uint32_t segmentUs =
+                static_cast<uint32_t>(sample.timestampUs - previousTimestampUs);
+
+            pitchArea +=
+                0.5f * (previousPitch + sample.pitchDps) *
+                static_cast<float>(segmentUs);
+
+            rollArea +=
+                0.5f * (previousRoll + sample.rollDps) *
+                static_cast<float>(segmentUs);
+
+            yawArea +=
+                0.5f * (previousYaw + sample.yawDps) *
+                static_cast<float>(segmentUs);
+
+            previousTimestampUs = sample.timestampUs;
+            previousPitch = sample.pitchDps;
+            previousRoll = sample.rollDps;
+            previousYaw = sample.yawDps;
+        }
+
+        const uint32_t finalSegmentUs =
+            static_cast<uint32_t>(endUs - previousTimestampUs);
+
+        pitchArea +=
+            0.5f * (previousPitch + endPitch) *
+            static_cast<float>(finalSegmentUs);
+
+        rollArea +=
+            0.5f * (previousRoll + endRoll) *
+            static_cast<float>(finalSegmentUs);
+
+        yawArea +=
+            0.5f * (previousYaw + endYaw) *
+            static_cast<float>(finalSegmentUs);
+
+        if (GYRO_COMPENSATION_WINDOW_US == 0U)
+        {
+            return false;
+        }
+
+        pitchDps =
+            pitchArea / static_cast<float>(GYRO_COMPENSATION_WINDOW_US);
+
+        rollDps =
+            rollArea / static_cast<float>(GYRO_COMPENSATION_WINDOW_US);
+
+        yawDps =
+            yawArea / static_cast<float>(GYRO_COMPENSATION_WINDOW_US);
+
+        return
+            isfinite(pitchDps) &&
+            isfinite(rollDps) &&
+            isfinite(yawDps);
+    }
+
+    bool computeCompensatedFlowVelocityBody(
+        const MtfState& mtf,
+        PositionControlState& state,
+        float& velocityXBodyCms,
+        float& velocityYBodyCms
+    )
+    {
+        state.rawFlowX = static_cast<float>(mtf.flowVelXAt1m);
+        state.rawFlowY = static_cast<float>(mtf.flowVelYAt1m);
+
+        float gyroPitchDps = 0.0f;
+        float gyroRollDps = 0.0f;
+        float gyroYawDps = 0.0f;
+
+        if (
+            !computeDelayedGyroAverage(
+                mtf.lastFlowUpdateUs,
+                gyroPitchDps,
+                gyroRollDps,
+                gyroYawDps
+            )
+        )
+        {
+            // There is not enough timestamped history to apply the calibrated
+            // compensation. Do not fall back to raw flow as if it were a
+            // compensated measurement.
+            return false;
+        }
+
+        const float gyroPitchRadS =
+            gyroPitchDps * PI / 180.0f;
+
+        const float gyroRollRadS =
+            gyroRollDps * PI / 180.0f;
+
+        const float gyroYawRadS =
+            gyroYawDps * PI / 180.0f;
+
+        // Existing calibrated pitch/roll compensation.
+        state.gyroCompensationX =
+            gyroPitchRadS * 100.0f *
+            GYRO_FLOW_COMPENSATION_GAIN_X;
+
+        state.gyroCompensationY =
+            gyroRollRadS * 100.0f *
+            GYRO_FLOW_COMPENSATION_GAIN_Y;
+
+        // Optional empirical optical-flow response to pure yaw rotation.
+        // Gains are zero until the dedicated yaw test identifies them.
+        const float yawFlowCompensationX =
+            gyroYawRadS * 100.0f *
+            GYRO_FLOW_COMPENSATION_GAIN_YAW_X;
+
+        const float yawFlowCompensationY =
+            gyroYawRadS * 100.0f *
+            GYRO_FLOW_COMPENSATION_GAIN_YAW_Y;
+
+        state.correctedFlowX =
+            constrain(
+                state.rawFlowX +
+                state.gyroCompensationX +
+                yawFlowCompensationX,
+                -MAX_FLOW_MEASUREMENT_AT_1M_CMS,
+                MAX_FLOW_MEASUREMENT_AT_1M_CMS
+            );
+
+        state.correctedFlowY =
+            constrain(
+                state.rawFlowY +
+                state.gyroCompensationY +
+                yawFlowCompensationY,
+                -MAX_FLOW_MEASUREMENT_AT_1M_CMS,
+                MAX_FLOW_MEASUREMENT_AT_1M_CMS
+            );
+
+        const float heightM = constrain(
+            mtf.heightCm,
+            MIN_POSITION_HEIGHT_CM,
+            MAX_POSITION_HEIGHT_CM
+        ) * 0.01f;
+
+        // First convert the calibrated optical-flow measurement to physical
+        // velocity at the sensor. Then remove the physical velocity created
+        // by the MTF being offset from the yaw rotation center. This term is
+        // deliberately NOT multiplied by FLOW_SCALE_X/Y because it is already
+        // expressed in physical cm/s.
+        const float flowVelocityXBodyCms =
+            state.correctedFlowX * heightM * FLOW_SCALE_X;
+
+        const float flowVelocityYBodyCms =
+            state.correctedFlowY * heightM * FLOW_SCALE_Y;
+
+        // Body convention: +X forward, +Y right.
+        // For +yaw (CCW), omega x r gives:
+        //   vRotX = -omega * offsetY
+        //   vRotY = +omega * offsetX
+        const float rotationVelocityXBodyCms =
+            -gyroYawRadS * MTF_OFFSET_Y_CM;
+
+        const float rotationVelocityYBodyCms =
+            gyroYawRadS * MTF_OFFSET_X_CM;
+
+        velocityXBodyCms = constrain(
+            flowVelocityXBodyCms - rotationVelocityXBodyCms,
+            -MAX_ESTIMATED_VELOCITY_CMS,
+            MAX_ESTIMATED_VELOCITY_CMS
+        );
+
+        velocityYBodyCms = constrain(
+            flowVelocityYBodyCms - rotationVelocityYBodyCms,
+            -MAX_ESTIMATED_VELOCITY_CMS,
+            MAX_ESTIMATED_VELOCITY_CMS
+        );
+
+        return isfinite(velocityXBodyCms) && isfinite(velocityYBodyCms);
+    }
+
     void resetPositionEstimator(PositionControlState& state)
     {
         PositionKalman::reset(positionKalman);
@@ -235,14 +685,9 @@ namespace
         holdFrameYawInitialized = false;
         holdFrameYawDeg = 0.0f;
 
-        flowFilterInitialized = false;
-        filteredVelocityXCms = 0.0f;
-        filteredVelocityYCms = 0.0f;
-        filteredFlowQuality = 0.0f;
-
-        gyroPitchAccumDps = 0.0f;
-        gyroRollAccumDps = 0.0f;
-        gyroAccumCount = 0;
+        // Keep recent gyro history across a Position Hold OFF/ON transition.
+        // It is timestamped data, so the next activation can still obtain the
+        // calibrated delayed window immediately without waiting 45 ms.
 
         state.velocityXCms = 0.0f;
         state.velocityYCms = 0.0f;
@@ -291,31 +736,39 @@ namespace
             holdFrameYawInitialized = true;
         }
 
-        const float heightM = constrain(
-            mtf.heightCm,
-            MIN_POSITION_HEIGHT_CM,
-            MAX_POSITION_HEIGHT_CM
-        ) * 0.01f;
-
         // Khi vua bat Position Hold:
         //   current position = (0,0)
         //   target position  = (0,0)
         //   velocity          = velocity MTF hien tai
         // Khong gia dinh drone dang dung yen.
-        const float measuredVelocityX = constrain(
-            static_cast<float>(mtf.flowVelXAt1m) *
-                heightM * FLOW_SCALE_X,
-            -MAX_ESTIMATED_VELOCITY_CMS,
-            MAX_ESTIMATED_VELOCITY_CMS
-        );
+        float measuredVelocityX = 0.0f;
+        float measuredVelocityY = 0.0f;
 
-        const float measuredVelocityY = constrain(
-            static_cast<float>(mtf.flowVelYAt1m) *
-                heightM * FLOW_SCALE_Y,
-            -MAX_ESTIMATED_VELOCITY_CMS,
-            MAX_ESTIMATED_VELOCITY_CMS
-        );
+        bool initialFlowCompensated = false;
+        float measuredVelocityXBody = 0.0f;
+        float measuredVelocityYBody = 0.0f;
 
+        initialFlowCompensated =
+            computeCompensatedFlowVelocityBody(
+                mtf,
+                state,
+                measuredVelocityXBody,
+                measuredVelocityYBody
+            );
+
+        if (initialFlowCompensated)
+        {
+            bodyToHoldFrame(
+                measuredVelocityXBody,
+                measuredVelocityYBody,
+                imu.yawDeg,
+                measuredVelocityX,
+                measuredVelocityY
+            );
+        }
+
+        // If the delayed gyro history is not available yet, initialise the
+        // velocity state at zero instead of injecting uncompensated raw flow.
         PositionKalman::reset(
             positionKalman,
             0.0f,
@@ -341,17 +794,6 @@ namespace
         state.lastFlowSequence = mtf.flowSequence;
         state.lastFlowProcessedUs = mtf.lastFlowUpdateUs;
         state.flowDtS = 0.0f;
-
-        // Seed the measurement filter with the current MTF velocity. The next
-        // packet will then be treated as a new sample and fully compensated.
-        filteredVelocityXCms = measuredVelocityX;
-        filteredVelocityYCms = measuredVelocityY;
-        filteredFlowQuality = static_cast<float>(mtf.flowQuality);
-        flowFilterInitialized = true;
-
-        gyroPitchAccumDps = 0.0f;
-        gyroRollAccumDps = 0.0f;
-        gyroAccumCount = 0;
 
         return true;
     }
@@ -399,7 +841,7 @@ namespace
         const float cp = cosf(pitchRad);
 
         // Chiếu specific-force body -> mặt phẳng ngang trong hệ thân.
-        // Yaw không dùng vì Position Hold hiện tại tạm dừng khi quay yaw.
+        // Yaw được xử lý riêng khi đổi body-frame -> fixed hold-frame.
         const float horizontalXg =
             cp * imu.accXg +
             sr * sp * imu.accYg +
@@ -464,19 +906,7 @@ namespace
         syncStateFromKalman(state);
     }
 
-    float computeFlowFilterAlpha(float dtS)
-    {
-        if (!isfinite(dtS) || dtS <= 0.0f)
-        {
-            return 1.0f;
-        }
-
-        const float omega = 2.0f * PI * FLOW_FILTER_CUTOFF_HZ;
-        const float rc = 1.0f / omega;
-        return constrain(dtS / (rc + dtS), 0.0f, 1.0f);
-    }
-
-    float computeFlowMeasurementVariance(float heightM, float quality)
+    float computeFlowMeasurementVariance(float heightM)
     {
         const float safeHeightM = constrain(
             heightM,
@@ -484,21 +914,11 @@ namespace
             MAX_POSITION_HEIGHT_CM * 0.01f
         );
 
-        const float safeQuality =
-            constrain(quality, static_cast<float>(MIN_FLOW_QUALITY), 255.0f);
-
-        // Quality near the measured hover/test region (~140) keeps the base R.
-        // Lower quality increases R rather than abruptly changing the estimator.
-        const float qualityScale = constrain(
-            FLOW_QUALITY_REFERENCE / safeQuality,
-            1.0f,
-            4.0f
-        );
-
+        // MTF measurement variance depends only on the calibrated physical
+        // height scaling. Flow quality is NOT converted into R.
         const float sigma =
             FLOW_VELOCITY_SIGMA_AT_1M_CMS *
-            safeHeightM *
-            qualityScale;
+            safeHeightM;
 
         return fmaxf(sigma * sigma, 1.0e-4f);
     }
@@ -514,7 +934,9 @@ namespace
             return;
         }
 
-        state.lastFlowSequence = mtf.flowSequence;
+        // Do not advance lastFlowSequence until this packet has successfully
+        // passed the calibrated gyro-compensation path. If history is not ready,
+        // the same MTF packet is retried on the next loop instead of being lost.
 
         // =========================================================
         // 1) MTF timing + raw measurement
@@ -522,118 +944,57 @@ namespace
         state.rawFlowX = static_cast<float>(mtf.flowVelXAt1m);
         state.rawFlowY = static_cast<float>(mtf.flowVelYAt1m);
 
-        if (state.lastFlowProcessedUs == 0)
+        float candidateFlowDtS = 0.0f;
+
+        if (state.lastFlowProcessedUs != 0U)
         {
-            state.flowDtS = 0.0f;
-        }
-        else
-        {
-            state.flowDtS = static_cast<float>(
+            candidateFlowDtS = static_cast<float>(
                 static_cast<uint32_t>(
                     mtf.lastFlowUpdateUs - state.lastFlowProcessedUs
                 )
             ) * 0.000001f;
 
             if (
-                state.flowDtS < FLOW_DT_MIN_S ||
-                state.flowDtS > FLOW_DT_MAX_S
+                candidateFlowDtS < FLOW_DT_MIN_S ||
+                candidateFlowDtS > FLOW_DT_MAX_S
             )
             {
-                state.flowDtS = 0.0f;
+                candidateFlowDtS = 0.0f;
             }
         }
 
+        // =========================================================
+        // 2) Timestamp-aligned gyro compensation
+        // =========================================================
+        float velocityXBodyMeasurement = 0.0f;
+        float velocityYBodyMeasurement = 0.0f;
+
+        if (
+            !computeCompensatedFlowVelocityBody(
+                mtf,
+                state,
+                velocityXBodyMeasurement,
+                velocityYBodyMeasurement
+            )
+        )
+        {
+            // Do not inject uncompensated raw flow into the EKF. The next flow
+            // packet will be tried again using the newest history.
+            state.flowDtS = 0.0f;
+            return;
+        }
+
+        // The flow sample is now valid for fusion. Only now mark this MTF packet
+        // as processed and advance the processed timestamp.
+        state.lastFlowSequence = mtf.flowSequence;
+        state.flowDtS = candidateFlowDtS;
         state.lastFlowProcessedUs = mtf.lastFlowUpdateUs;
 
         // =========================================================
-        // 2) Average gyro over the flow measurement interval
+        // 3) Convert current body-frame measurement to fixed hold frame
+        //    Yaw angle here is ONLY a coordinate transform; yaw-rate flow
+        //    compensation has already been applied above.
         // =========================================================
-        float gyroPitchDps = 0.0f;
-        float gyroRollDps = 0.0f;
-
-        if (gyroAccumCount > 0U)
-        {
-            gyroPitchDps = gyroPitchAccumDps /
-                           static_cast<float>(gyroAccumCount);
-            gyroRollDps = gyroRollAccumDps /
-                          static_cast<float>(gyroAccumCount);
-        }
-        else
-        {
-            // Fallback for a first/late sample only.
-            gyroPitchDps = imu.gyroPitchDps;
-            gyroRollDps = imu.gyroRollDps;
-        }
-
-        gyroPitchAccumDps = 0.0f;
-        gyroRollAccumDps = 0.0f;
-        gyroAccumCount = 0U;
-
-        // =========================================================
-        // 3) Motion compensation using calibrated MTF/ICM mapping
-        // =========================================================
-        const float gyroPitchRadS = gyroPitchDps * PI / 180.0f;
-        const float gyroRollRadS = gyroRollDps * PI / 180.0f;
-
-        if (state.flowDtS > 0.0f)
-        {
-            state.gyroCompensationX =
-                gyroPitchRadS * 100.0f *
-                GYRO_FLOW_COMPENSATION_GAIN_X;
-
-            state.gyroCompensationY =
-                gyroRollRadS * 100.0f *
-                GYRO_FLOW_COMPENSATION_GAIN_Y;
-        }
-        else
-        {
-            state.gyroCompensationX = 0.0f;
-            state.gyroCompensationY = 0.0f;
-        }
-
-        state.correctedFlowX =
-            state.rawFlowX + state.gyroCompensationX;
-
-        state.correctedFlowY =
-            state.rawFlowY + state.gyroCompensationY;
-
-        // ArduPilot FlowHold limits flow before filtering to prevent the
-        // controller from reacting to implausible low-altitude spikes.
-        state.correctedFlowX = constrain(
-            state.correctedFlowX,
-            -MAX_FLOW_MEASUREMENT_AT_1M_CMS,
-            MAX_FLOW_MEASUREMENT_AT_1M_CMS
-        );
-
-        state.correctedFlowY = constrain(
-            state.correctedFlowY,
-            -MAX_FLOW_MEASUREMENT_AT_1M_CMS,
-            MAX_FLOW_MEASUREMENT_AT_1M_CMS
-        );
-
-        // =========================================================
-        // 4) Convert normalized MTF flow to actual velocity
-        // =========================================================
-        const float heightM = constrain(
-            mtf.heightCm,
-            MIN_POSITION_HEIGHT_CM,
-            MAX_POSITION_HEIGHT_CM
-        ) * 0.01f;
-
-        const float velocityXBodyMeasurement = constrain(
-            state.correctedFlowX * heightM * FLOW_SCALE_X,
-            -MAX_ESTIMATED_VELOCITY_CMS,
-            MAX_ESTIMATED_VELOCITY_CMS
-        );
-
-        const float velocityYBodyMeasurement = constrain(
-            state.correctedFlowY * heightM * FLOW_SCALE_Y,
-            -MAX_ESTIMATED_VELOCITY_CMS,
-            MAX_ESTIMATED_VELOCITY_CMS
-        );
-
-        // MTF velocity is in the current body frame. Convert it into the
-        // fixed Position Hold frame before filtering and EKF fusion.
         float velocityXMeasurement = 0.0f;
         float velocityYMeasurement = 0.0f;
 
@@ -649,73 +1010,57 @@ namespace
         state.velocityYRawCms = velocityYMeasurement;
 
         // =========================================================
-        // 5) Quality filtering + low-pass flow conditioning
+        // 4) Direct MTF velocity measurement + quality gate
         // =========================================================
+        // No velocity LPF: use the newest calibrated MTF measurement directly.
+        // Quality is NOT used to weight the measurement variance. It only
+        // decides whether this MTF sample is allowed to correct the EKF.
         const float rawQuality = static_cast<float>(mtf.flowQuality);
-
-        if (!flowFilterInitialized)
-        {
-            filteredVelocityXCms = velocityXMeasurement;
-            filteredVelocityYCms = velocityYMeasurement;
-            filteredFlowQuality = rawQuality;
-            flowFilterInitialized = true;
-        }
-        else
-        {
-            if (state.flowDtS <= 0.0f)
-            {
-                // Large timing discontinuity: don't carry stale filter state.
-                filteredVelocityXCms = velocityXMeasurement;
-                filteredVelocityYCms = velocityYMeasurement;
-            }
-            else
-            {
-                const float alpha = computeFlowFilterAlpha(state.flowDtS);
-                filteredVelocityXCms +=
-                    (velocityXMeasurement - filteredVelocityXCms) * alpha;
-                filteredVelocityYCms +=
-                    (velocityYMeasurement - filteredVelocityYCms) * alpha;
-            }
-
-            filteredFlowQuality +=
-                (rawQuality - filteredFlowQuality) * 0.05f;
-        }
-
-        if (!isfinite(filteredFlowQuality))
-        {
-            filteredFlowQuality = rawQuality;
-        }
+        const float measurementQuality =
+            isfinite(rawQuality) ? rawQuality : static_cast<float>(MIN_FLOW_QUALITY);
 
         // =========================================================
-        // 6) MTF velocity measurement -> EKF correction
+        // 5) MTF velocity measurement -> EKF correction
         // =========================================================
         if (!positionKalman.initialized)
         {
+            // This path should normally only be reached after an unusual
+            // estimator reset. Use the newest calibrated MTF measurement.
             PositionKalman::reset(
                 positionKalman,
                 state.positionXCm,
                 state.positionYCm,
-                filteredVelocityXCms,
-                filteredVelocityYCms,
+                velocityXMeasurement,
+                velocityYMeasurement,
                 0.0f,
                 0.0f
             );
         }
 
-        const float measurementVariance =
-            computeFlowMeasurementVariance(
-                heightM,
-                filteredFlowQuality
-            );
+        const float heightM = constrain(
+            mtf.heightCm,
+            MIN_POSITION_HEIGHT_CM,
+            MAX_POSITION_HEIGHT_CM
+        ) * 0.01f;
 
-        PositionKalman::updateVelocity(
-            positionKalman,
-            filteredVelocityXCms,
-            filteredVelocityYCms,
-            measurementVariance,
-            measurementVariance,
-            FLOW_INNOVATION_GATE_SIGMA
-        );
+        // Flow quality is a hard gate only:
+        //   quality >= 35 -> MTF corrects the Kalman velocity normally.
+        //   quality <  35 -> skip the MTF correction; IMU prediction continues.
+        // There is deliberately NO gradual quality->R weighting.
+        if (measurementQuality >= static_cast<float>(MTF_FUSION_MIN_QUALITY))
+        {
+            const float measurementVariance =
+                computeFlowMeasurementVariance(heightM);
+
+            PositionKalman::updateVelocity(
+                positionKalman,
+                velocityXMeasurement,
+                velocityYMeasurement,
+                measurementVariance,
+                measurementVariance,
+                FLOW_INNOVATION_GATE_SIGMA
+            );
+        }
 
         syncStateFromKalman(state);
     }
@@ -728,7 +1073,7 @@ namespace
         }
 
         return constrain(
-            Kp_Pos_XY * positionErrorCm,
+            positionTuningRuntime.Kp_Pos_XY * positionErrorCm,
             -MAX_HOLD_VELOCITY_CMS,
             MAX_HOLD_VELOCITY_CMS
         );
@@ -790,9 +1135,10 @@ namespace
         if (anyStickActive)
         {
             // =========================================================
-            // PHASE 1: PILOT VELOCITY MODE
+            // PHASE 1: PILOT DIRECT ATTITUDE ON ACTIVE BODY AXES
             // =========================================================
-            // Pilot stick commands DESIRED VELOCITY only.
+            // Active stick axes command attitude directly in the output
+            // stage. The velocity mapping is retained for telemetry.
             //
             // The position target must NEVER be integrated from pilot
             // velocity. Pilot velocity is a command, not the vehicle's
@@ -814,8 +1160,10 @@ namespace
             state.targetPositionXCm = state.positionXCm;
             state.targetPositionYCm = state.positionYCm;
 
-            // Stick command goes directly to the velocity loop.
-            // No pilot-position integration and no pilot target smoothing.
+            // Keep the requested velocity for telemetry. On each active
+            // body axis, updateVelocityController overrides the feedback
+            // output with the pilot's angle command. This velocity is NOT
+            // the controlling setpoint for that overridden axis.
             state.targetVelocityXCms = pilotVelocityX;
             state.targetVelocityYCms = pilotVelocityY;
 
@@ -854,13 +1202,13 @@ namespace
                 state.phase = PositionPhase::Brake;
 
                 state.targetVelocityXCms = constrain(
-                    -K_BRAKE_XY * state.velocityXCms,
+                    -positionTuningRuntime.K_BRAKE_XY * state.velocityXCms,
                     -MAX_BRAKE_VELOCITY_CMS,
                     MAX_BRAKE_VELOCITY_CMS
                 );
 
                 state.targetVelocityYCms = constrain(
-                    -K_BRAKE_XY * state.velocityYCms,
+                    -positionTuningRuntime.K_BRAKE_XY * state.velocityYCms,
                     -MAX_BRAKE_VELOCITY_CMS,
                     MAX_BRAKE_VELOCITY_CMS
                 );
@@ -912,15 +1260,14 @@ namespace
             }
         }
 
-        // No command smoothing in Pilot.
-        // The stick command must reach the velocity loop immediately so that
-        // a pilot reversal can overcome an existing drift without waiting for
-        // the target velocity to ramp up.
+        // Preserve the velocity-request telemetry without smoothing.
+        // Pilot authority itself is applied to the body attitude output.
         state.targetVelocityXSmoothedCms = state.targetVelocityXCms;
         state.targetVelocityYSmoothedCms = state.targetVelocityYCms;
     }
 
     void updateVelocityController(
+        const ControlState& control,
         const ImuState& imu,
         PositionControlState& state,
         float dt
@@ -950,10 +1297,10 @@ namespace
         if (allowIntegral)
         {
             state.velocityIntegralXDeg +=
-                Ki_Vel_XY * state.velocityErrorXCms * dt;
+                positionTuningRuntime.Ki_Vel_XY * state.velocityErrorXCms * dt;
 
             state.velocityIntegralYDeg +=
-                Ki_Vel_XY * state.velocityErrorYCms * dt;
+                positionTuningRuntime.Ki_Vel_XY * state.velocityErrorYCms * dt;
 
             state.velocityIntegralXDeg = constrain(
                 state.velocityIntegralXDeg,
@@ -973,27 +1320,65 @@ namespace
             state.velocityIntegralYDeg = 0.0f;
         }
 
-        // No D term here. The experimentally validated IMU acceleration is
-        // used by the estimator prediction, not as a second parallel angle
-        // command path. This avoids double-counting the same acceleration.
-        // Position/velocity control is solved in the fixed Position Hold
-        // frame, then converted to the current body frame for pitch/roll.
-        // Pilot gets a stronger proportional response so the requested
-        // velocity is converted into attitude immediately. HOLD keeps the
-        // previously tuned gain so this change does not alter settled hold
-        // behavior.
+        // ---------------------------------------------------------
+        // D-TERM — GIỐNG KHÂU D CỦA CODE CŨ
+        //
+        // Old controller:
+        //   d_term_vel_x = Kd_Vel_XY * accX_cm
+        //   d_term_vel_y = Kd_Vel_XY * accY_cm
+        //
+        // Since a = dV/dt, this is the derivative branch of the velocity
+        // loop, but it intentionally uses the IMU horizontal acceleration
+        // rather than numerically differentiating the ~50 Hz MTF velocity.
+        // The acceleration is in the SAME fixed Hold frame as the estimator.
+        // IMPORTANT: this does not alter Kalman prediction; it only supplies
+        // the D contribution to the angle command.
+        float dAccelXCms2 = state.imuAccelXCms2;
+        float dAccelYCms2 = state.imuAccelYCms2;
+
+        // Match the old PMW3901 path: 0.20 m/s^2 dead-zone, then LPF
+        // y[k] = 0.9*y[k-1] + 0.1*x[k].
+        if (fabsf(dAccelXCms2) < D_ACCEL_DEADBAND_CMS2)
+        {
+            dAccelXCms2 = 0.0f;
+        }
+
+        if (fabsf(dAccelYCms2) < D_ACCEL_DEADBAND_CMS2)
+        {
+            dAccelYCms2 = 0.0f;
+        }
+
+        if (!dAccelFilterInitialized)
+        {
+            dAccelFilterXCms2 = dAccelXCms2;
+            dAccelFilterYCms2 = dAccelYCms2;
+            dAccelFilterInitialized = true;
+        }
+        else
+        {
+            dAccelFilterXCms2 =
+                (1.0f - D_ACCEL_LPF_ALPHA) * dAccelFilterXCms2 +
+                D_ACCEL_LPF_ALPHA * dAccelXCms2;
+
+            dAccelFilterYCms2 =
+                (1.0f - D_ACCEL_LPF_ALPHA) * dAccelFilterYCms2 +
+                D_ACCEL_LPF_ALPHA * dAccelYCms2;
+        }
+
         const float velocityKp =
             (state.phase == PositionPhase::Pilot)
-                ? Kp_Pilot_Vel_XY
-                : Kp_Vel_XY;
+                ? positionTuningRuntime.Kp_Pilot_Vel_XY
+                : positionTuningRuntime.Kp_Vel_XY;
 
         const float holdCommandX =
             velocityKp * state.velocityErrorXCms +
-            state.velocityIntegralXDeg;
+            state.velocityIntegralXDeg +
+            positionTuningRuntime.Kd_Vel_XY * dAccelFilterXCms2;
 
         const float holdCommandY =
             velocityKp * state.velocityErrorYCms +
-            state.velocityIntegralYDeg;
+            state.velocityIntegralYDeg +
+            positionTuningRuntime.Kd_Vel_XY * dAccelFilterYCms2;
 
         float bodyCommandX = 0.0f;
         float bodyCommandY = 0.0f;
@@ -1005,6 +1390,25 @@ namespace
             bodyCommandX,
             bodyCommandY
         );
+
+        // Pilot authority is applied AFTER hold-frame -> body conversion.
+        // Stick pitch/roll are already body-axis attitude commands: do not
+        // rotate them again or subtract the estimated velocity from them.
+        // Only override an axis whose stick is outside the existing deadband.
+        // The other axis retains its velocity feedback; after release both
+        // axes use the existing Brake/Hold controller again.
+        if (state.phase == PositionPhase::Pilot)
+        {
+            if (fabsf(pilotInputToVelocity(control.pitchAngleTargetDeg)) > 0.1f)
+            {
+                bodyCommandX = control.pitchAngleTargetDeg;
+            }
+
+            if (fabsf(pilotInputToVelocity(control.rollAngleTargetDeg)) > 0.1f)
+            {
+                bodyCommandY = control.rollAngleTargetDeg;
+            }
+        }
 
         state.commandedPitchDeg = constrain(
             bodyCommandX,
@@ -1020,14 +1424,29 @@ namespace
     }
 }
 
+void PositionController::setTuning(const PositionTuningState& tuning)
+{
+    // Web tuning and STM32 runtime use the same 0..10 range.
+    positionTuningRuntime.Kp_Pos_XY = constrain(tuning.Kp_Pos_XY, 0.0f, 10.0f);
+    positionTuningRuntime.Kp_Vel_XY = constrain(tuning.Kp_Vel_XY, 0.0f, 10.0f);
+    positionTuningRuntime.Kp_Pilot_Vel_XY = constrain(tuning.Kp_Pilot_Vel_XY, 0.0f, 10.0f);
+    positionTuningRuntime.Ki_Vel_XY = constrain(tuning.Ki_Vel_XY, 0.0f, 10.0f);
+    positionTuningRuntime.Kd_Vel_XY = constrain(tuning.Kd_Vel_XY, 0.0f, 10.0f);
+    positionTuningRuntime.K_BRAKE_XY = constrain(tuning.K_BRAKE_XY, 0.0f, 10.0f);
+}
+
 void PositionController::begin(PositionControlState& state)
 {
     state = PositionControlState{};
     state.initialized = true;
     state.phase = PositionPhase::Inactive;
     PositionKalman::reset(positionKalman);
+    clearGyroHistory();
     holdFrameYawInitialized = false;
     holdFrameYawDeg = 0.0f;
+    dAccelFilterInitialized = false;
+    dAccelFilterXCms2 = 0.0f;
+    dAccelFilterYCms2 = 0.0f;
 }
 
 void PositionController::reset(PositionControlState& state)
@@ -1037,8 +1456,12 @@ void PositionController::reset(PositionControlState& state)
     state.initialized = initialized;
     state.phase = PositionPhase::Inactive;
     PositionKalman::reset(positionKalman);
+    clearGyroHistory();
     holdFrameYawInitialized = false;
     holdFrameYawDeg = 0.0f;
+    dAccelFilterInitialized = false;
+    dAccelFilterXCms2 = 0.0f;
+    dAccelFilterYCms2 = 0.0f;
 }
 
 void PositionController::update(
@@ -1091,18 +1514,22 @@ void PositionController::update(
         }
     }
 
-    // Accumulate body rates at the IMU rate. When a new MTF packet arrives,
-    // processNewFlowSample() averages these samples to approximate the body
-    // rotation over the flow measurement interval.
+    // Record the filtered gyro continuously at the IMU rate. The flow
+    // compensation later selects a timestamped historical window, so it can
+    // be aligned 24 ms behind each individual MTF sample without blocking the
+    // 500 Hz control loop.
     if (
         newImuSample &&
-        state.active &&
-        !state.yawPaused
+        imu.initialized &&
+        imu.healthy
     )
     {
-        gyroPitchAccumDps += imu.gyroPitchDps;
-        gyroRollAccumDps += imu.gyroRollDps;
-        ++gyroAccumCount;
+        pushGyroHistory(
+            imu.lastUpdateUs,
+            imu.gyroPitchDps,
+            imu.gyroRollDps,
+            imu.gyroYawDps
+        );
     }
 
     // -------------------------------------------------------------
@@ -1211,5 +1638,5 @@ void PositionController::update(
     }
 
     updatePilotBrakeHold(control, imu, state, dt);
-    updateVelocityController(imu, state, dt);
+    updateVelocityController(control, imu, state, dt);
 }

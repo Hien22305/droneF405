@@ -5,7 +5,12 @@
 
 namespace
 {
+    // STM32 core 3.x renamed HardwareSerial to Uart; protocol is unchanged.
+#if defined(STM32_CORE_VERSION_MAJOR) && STM32_CORE_VERSION_MAJOR >= 3
+    Uart serialMtf(
+#else
     HardwareSerial serialMtf(
+#endif
         Pins::MTF_RX,
         Pins::MTF_TX
     );

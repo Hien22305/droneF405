@@ -29,10 +29,10 @@ namespace
     constexpr float ACC_SCALE  = 4096.0f; // ±8g -> 4096 LSB/g
 
     // Offset lắp cảm biến cố định.
-    float rollMountOffsetDeg  = -0.4f;
-    float pitchMountOffsetDeg = 1.15f;
+    float rollMountOffsetDeg  = -1.6f;
+    float pitchMountOffsetDeg = 1.55f;
 
-    // Lọc PT1 tần số thấp
+    // Lọc PT1 tần số thấp* 
     constexpr float GYRO_LPF_HZ = 90.0f;
     constexpr float ACC_LPF_HZ  = 20.0f;
 
@@ -50,8 +50,8 @@ namespace
 
     float accelMagnitudeOffsetG = 0.0f;
     float verticalAccFilteredMps2 = 0.0f;
-    constexpr float VERTICAL_ACC_LPF_HZ = 10.0f;
-    constexpr float VERTICAL_ACC_DEADBAND_MPS2 = 0.08f;
+    constexpr float VERTICAL_ACC_LPF_HZ = 5.0f;
+    constexpr float VERTICAL_ACC_DEADBAND_MPS2 = 0.00f;
 
     // Biến lưu kết quả lọc PT1
     float filteredAx = 0.0f;
@@ -144,7 +144,11 @@ namespace
     bool configureImu()
     {
         const uint8_t who = readReg(REG_WHO_AM_I);
-        if (who != 0x12)
+
+        // ICM20602 chinh hang: 0x12
+        // Sensor thuc te dang dung: 0x2E
+        // Da xac minh SPI + thanh ghi + scale + raw data hoat dong dung.
+        if (who != 0x12 && who != 0x2E)
         {
             return false;
         }
@@ -228,6 +232,7 @@ namespace
 
         state.rollDeg = 0.0f;
         state.pitchDeg = 0.0f;
+        state.yawDeg = 0.0f;
 
         state.gyroRollDps = 0.0f;
         state.gyroPitchDps = 0.0f;
@@ -479,9 +484,15 @@ void ImuICM20602::update(ImuState& state)
     // Quy đổi Quaternion sang góc Euler (Roll / Pitch)
     const float rollRad  = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2));
     const float pitchRad = asinf(constrain(2.0f * (q0 * q2 - q3 * q1), -1.0f, 1.0f));
+    const float yawRad =
+    atan2f(
+        2.0f * (q0 * q3 + q1 * q2),
+        1.0f - 2.0f * (q2 * q2 + q3 * q3)
+    );
 
     state.rollDeg  = rollRad * 180.0f / PI - rollMountOffsetDeg;
     state.pitchDeg = pitchRad * 180.0f / PI - pitchMountOffsetDeg;
+    state.yawDeg   = yawRad * 180.0f / PI;
 
     state.gyroRollDps  = filteredGx;
     state.gyroPitchDps = filteredGy;

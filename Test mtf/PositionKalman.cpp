@@ -1,38 +1,62 @@
 #include <math.h>
+#include <Arduino.h>
 #include "PositionKalman.h"
 
 namespace
 {
     constexpr int STATE_SIZE = 6;
 
+    // ---------------------------------------------------------
+    // TELEPLOT DEBUG
+    // ---------------------------------------------------------
+    // Debug only: does NOT change the Kalman equations, covariance,
+    // gate, or state update. Set to 0 to disable Serial output.
+    constexpr bool TELEPLOT_DEBUG = true;
+
     // -------------------------------------------------------------------------
     // Kalman tuning.
     // -------------------------------------------------------------------------
-    // Horizontal acceleration is noisier than the vertical acceleration path
-    // because it depends on roll/pitch gravity compensation and motor vibration.
-    // The value is deliberately not used as a direct LPF coefficient.
-    constexpr float ACC_NOISE_SIGMA_CMS2 = 250.0f;
+    // -------------------------------------------------------------------------
+    // Process/measurement model inspired by the estimator structure used by
+    // ArduPilot, adapted to this 6-state MTF + ICM20602 estimator.
+    //
+    // The acceleration input is already gravity-compensated and its sign/frame
+    // have been experimentally validated on this vehicle.
+    //
+    // 4 cm/s^2 is used as a conservative starting process-noise level. It is
+    // in the same order as ArduPilot's EK3_ACC_P_NSE default (0.04 m/s^2), but
+    // this is a project-specific starting value, not a copied parameter.
+    constexpr float ACC_NOISE_SIGMA_CMS2 = 4.0f;
 
-    // Random walk of the accelerometer bias state.
-    constexpr float ACC_BIAS_RW_SIGMA_CMS2 = 3.0f;
+    // Keep the bias state slowly varying. The static bias itself is measured
+    // experimentally; this term only allows small residual bias drift.
+    constexpr float ACC_BIAS_RW_SIGMA_CMS2 = 0.3f;
 
     constexpr float MIN_DT_S = 0.001f;
     constexpr float MAX_DT_S = 0.010f;
 
     constexpr float MIN_VARIANCE = 1.0e-6f;
-    constexpr float DEFAULT_GATE_SIGMA = 3.0f;
+    constexpr float MIN_VELOCITY_VARIANCE = 0.25f;
+    constexpr float DEFAULT_GATE_SIGMA = 5.0f;
 
     constexpr float MAX_POSITION_CM = 100000.0f;
-    constexpr float MAX_VELOCITY_CMS = 300.0f;
+    constexpr float MAX_VELOCITY_CMS = 200.0f;
     constexpr float MAX_ACCEL_BIAS_CMS2 = 200.0f;
 
     void symmetrize(float p[STATE_SIZE][STATE_SIZE])
     {
         for (int i = 0; i < STATE_SIZE; ++i)
         {
-            if (!isfinite(p[i][i]) || p[i][i] < MIN_VARIANCE)
+            float floor = MIN_VARIANCE;
+
+            if (i == 2 || i == 3)
             {
-                p[i][i] = MIN_VARIANCE;
+                floor = MIN_VELOCITY_VARIANCE;
+            }
+
+            if (!isfinite(p[i][i]) || p[i][i] < floor)
+            {
+                p[i][i] = floor;
             }
 
             for (int j = i + 1; j < STATE_SIZE; ++j)
@@ -55,6 +79,37 @@ namespace
         if (value < minValue) return minValue;
         if (value > maxValue) return maxValue;
         return value;
+    }
+
+    void teleplotDebugY(
+        const PositionKalman::Filter& filter,
+        float measuredVelocityYCms
+    )
+    {
+        if (!TELEPLOT_DEBUG)
+        {
+            return;
+        }
+
+        // Teleplot: one signal per line. This runs at the MTF fusion rate
+        // (~50 Hz), not the 500 Hz IMU prediction rate.
+        Serial.print(">vy_mtf:");
+        Serial.println(measuredVelocityYCms, 3);
+
+        Serial.print(">vy_kalman:");
+        Serial.println(filter.vyCms, 3);
+
+        Serial.print(">vy_innov:");
+        Serial.println(filter.vyInnovationCms, 3);
+
+        Serial.print(">vy_ratio:");
+        Serial.println(filter.vyTestRatio, 5);
+
+        Serial.print(">vy_ok:");
+        Serial.println(filter.vyAccepted ? 1 : 0);
+
+        Serial.print(">pos_y:");
+        Serial.println(filter.yCm, 3);
     }
 
     bool finiteFilter(const PositionKalman::Filter& filter)
@@ -86,6 +141,9 @@ namespace
     }
 
     // Scalar-measurement Joseph update.
+    // Measurement is horizontal velocity from MTF after gyro compensation,
+    // height scaling and filtering. The controller supplies an R that reflects
+    // the current range/quality of that measurement.
     // measurementStateIndex:
     //   2 -> vx
     //   3 -> vy
@@ -116,6 +174,12 @@ namespace
 
         const float gate =
             gateSigma > 0.0f ? gateSigma : DEFAULT_GATE_SIGMA;
+
+        // Reject impossible measurement before the statistical gate.
+        if (fabsf(measurement) > MAX_VELOCITY_CMS)
+        {
+            return false;
+        }
 
         const float predictedMeasurement =
             (measurementStateIndex == 2)
@@ -165,11 +229,6 @@ namespace
         }
 
         // State update.
-        if (measurementStateIndex == 2)
-        {
-            filter.vxCms += 0.0f; // Keep the state operation explicit below.
-        }
-
         filter.xCm  += k[0] * innovation;
         filter.yCm  += k[1] * innovation;
         filter.vxCms += k[2] * innovation;
@@ -281,12 +340,12 @@ void PositionKalman::reset(
 
     // Initial uncertainty.
     // Position: 1 m sigma.
-    // Velocity: 50 cm/s sigma.
+    // Velocity: 40 cm/s sigma.
     // Accel bias: 30 cm/s^2 sigma.
     filter.p[0][0] = 100.0f * 100.0f;
     filter.p[1][1] = 100.0f * 100.0f;
-    filter.p[2][2] = 50.0f * 50.0f;
-    filter.p[3][3] = 50.0f * 50.0f;
+    filter.p[2][2] = 40.0f * 40.0f;
+    filter.p[3][3] = 40.0f * 40.0f;
     filter.p[4][4] = 30.0f * 30.0f;
     filter.p[5][5] = 30.0f * 30.0f;
 
@@ -463,5 +522,10 @@ bool PositionKalman::updateVelocity(
     );
 
     anyAccepted = acceptedX || acceptedY;
+
+    // Debug only: expose the Y measurement, fused Kalman Y velocity,
+    // innovation, gate ratio, acceptance flag and integrated Y position.
+    teleplotDebugY(filter, measuredVelocityYCms);
+
     return anyAccepted;
 }

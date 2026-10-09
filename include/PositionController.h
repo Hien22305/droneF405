@@ -8,6 +8,9 @@ namespace PositionController
 
     void reset(PositionControlState& state);
 
+    // Update runtime Position Hold gains. Chỉ RadioLink gọi khi DISARM.
+    void setTuning(const PositionTuningState& tuning);
+
     void update(
         const ControlState& control,
         const ImuState& imu,

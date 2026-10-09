@@ -12,6 +12,8 @@
 #include "FlightController.h"
 #include "PowerMonitor.h"
 #include "Debug.h"
+#include "GpsReader.h"
+#include "Magnetometer.h"
 
 DroneState droneState;
 
@@ -34,6 +36,8 @@ void setup()
 
     const bool bmpOk = BarometerBMP388::begin(droneState.barometer);
 
+    GpsReader::begin(droneState.gps);
+    Magnetometer::begin(droneState.mag);
     OpticalFlowMTF::begin(droneState.mtf);
     const bool radioOk = RadioLink::begin(droneState.radio);
 }
@@ -45,13 +49,16 @@ void loop()
         droneState.control,
         droneState.imuTuning,
         droneState.pidTuning,
+        droneState.positionTuning,
         droneState.radio,
         droneState.power,
         droneState.imu,
         droneState.mtf,
         droneState.altitude,
         droneState.position,
-        droneState.esc
+        droneState.esc,
+        droneState.gps,
+        droneState.mag
     );
 
     // 2. IMU 500 Hz.
@@ -107,5 +114,9 @@ void loop()
     // BMP388 chạy 50 Hz ở cuối vòng loop
     BarometerBMP388::update(droneState.barometer);
 
-    Debug::print(droneState);
+    // Bounded UART parsing and scheduled MAG read, after motor output.
+    GpsReader::update(droneState.gps);
+    Magnetometer::update(droneState.mag, !droneState.altitude.armed);
+
+    //Debug::print(droneState);
 }

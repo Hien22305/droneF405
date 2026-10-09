@@ -28,6 +28,8 @@ namespace
     constexpr float MAX_VALID_DT_S = 0.006f;
 
     uint32_t lastProcessedImuUs = 0;
+    float yawReferenceDeg = 0.0f;
+    bool yawReferenceValid = false;
 
     float previousGyroRollDps = 0.0f;
     float previousGyroPitchDps = 0.0f;
@@ -145,6 +147,9 @@ void FlightController::reset(
 {
     clearPidState(state);
     lastProcessedImuUs = 0;
+
+    yawReferenceValid = false;
+
     EscDshot::stopAll(esc);
 }
 
@@ -172,6 +177,11 @@ void FlightController::update(
     {
         reset(state, esc);
         return;
+    }
+    if (!yawReferenceValid)
+    {
+        yawReferenceDeg = imu.yawDeg;
+        yawReferenceValid = true;
     }
 
     // Chỉ tính PID khi ICM có mẫu mới.
@@ -279,10 +289,25 @@ void FlightController::update(
         }
         else
         {
-            // Flow chưa dùng được thì fallback về điều khiển góc thủ công,
-            // tránh mất quyền lái Pitch/Roll.
-            commandedRollDeg = control.rollAngleTargetDeg;
-            commandedPitchDeg = control.pitchAngleTargetDeg;
+            const float relativeYawDeg =
+            imu.yawDeg - yawReferenceDeg;
+
+        const float yawRad =
+            relativeYawDeg * DEG_TO_RAD;
+
+        const float stickForward =
+            control.pitchAngleTargetDeg;
+
+        const float stickRight =
+            control.rollAngleTargetDeg;
+
+        commandedPitchDeg =
+            stickForward * cosf(yawRad) -
+            stickRight * sinf(yawRad);
+
+        commandedRollDeg =
+            stickForward * sinf(yawRad) +
+            stickRight * cosf(yawRad);
         }
     }
 
