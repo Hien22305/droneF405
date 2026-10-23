@@ -11,7 +11,7 @@ namespace EscDshot
     );
 
     // Hàm test cũ: đặt bốn motor bằng nhau.
-    // FlightController không dùng hàm này.
+    // AttitudeController không dùng hàm này.
     void updateThrottle(
         const ControlState& control,
         const RadioState& radio,

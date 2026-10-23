@@ -259,7 +259,8 @@ void OpticalFlowMTF::update(MtfState& state)
         return;
     }
 
-    while (serialMtf.available())
+    unsigned byteBudget = 96;
+    while (byteBudget-- && serialMtf.available())
     {
         parseMsp2Byte(
             static_cast<uint8_t>(serialMtf.read())

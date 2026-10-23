@@ -1,7 +1,11 @@
 #pragma once
 #include "GpsParser.h"
+#include "GpsAutoConfig.h"
 namespace GpsReader {
+using RawSink=void (*)(const GpsData&,uint32_t);
+void setRawSink(RawSink sink);
 void begin(GpsData& state);
-void update(GpsData& state);
+void update(GpsData& state, bool allowConfiguration = false);
+const GpsAutoConfig::Status& configStatus();
 uint16_t flags(const GpsData& state, uint32_t now);
 }

@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// Portable parser: checksummed NMEA GGA/RMC/GSA/GSV and UBX NAV-PVT.
+// Portable parser: checksummed NMEA GGA/RMC/GSA/GSV, UBX NAV-PVT/NAV-DOP.
 // No GPS configuration writes. Position is kept as int32 degrees * 1e7.
 struct GpsData {
     int32_t latE7 = 0, lonE7 = 0, altitudeMm = 0;
@@ -19,11 +19,16 @@ struct GpsData {
     uint8_t satellites = 0, fixType = 0, quality = 0, protocol = 0;
     bool positionValid = false, velocityValid = false, altitudeValid = false;
     bool fixValid = false, hdopValid = false, pdopValid = false;
+    bool epochComplete = false; // matching GGA + RMC, or a complete NAV-PVT
     bool accuracyValid = false, velocity3d = false, courseValid = false, epochValid = false;
 };
 class GpsParser {
 public:
     GpsData data;
+    // Last checksum-validated UBX acknowledgement; independent of navigation.
+    uint32_t ackSequence = 0;
+    uint8_t ackClass = 0, ackId = 0;
+    bool ackAccepted = false;
     void feed(uint8_t c, uint32_t nowMs);
     void resetStream();
     void expire(uint32_t nowMs);
@@ -51,8 +56,15 @@ private:
     uint32_t lastByteMs = 0, previousEpoch = 0;
     uint8_t epochProtocol = 0;
     bool haveEpoch = false, havePvt = false;
+    bool epochGga = false, epochRmc = false;
+    uint32_t lastGgaMs = 0;
+    bool haveGga = false;
     void checksum(uint8_t c);
     void parseNmea(uint32_t nowMs);
     void parsePvt(uint32_t nowMs);
+    void parseDop(uint32_t nowMs);
+    bool haveUbxDop = false;
+    uint16_t ubxHdop100 = 0;
+    uint32_t ubxDopMs = 0;
     void markEpoch(uint32_t epoch, uint8_t protocol);
 };

@@ -155,6 +155,7 @@ void GpsParser::markEpoch(uint32_t epoch, uint8_t protocol) {
         uint32_t period = protocol == 2 ? 604800000UL : 86400000UL;
         uint32_t delta = epoch >= previousEpoch ? epoch - previousEpoch : period - previousEpoch + epoch;
         data.intervalMs = haveEpoch && epochProtocol == protocol && delta < 65535 ? delta : 0;
+        epochGga = epochRmc = data.epochComplete = false;
         ++data.sequence; previousEpoch = epoch; epochProtocol = protocol; haveEpoch = true;
     }
     data.epochMs = epoch; data.epochValid = true;
@@ -181,7 +182,12 @@ void GpsParser::feed(uint8_t c, uint32_t now) {
         case 8:
             if (receivedA == ckA && c == ckB) {
                 ++data.frames; data.lastFrameMs = now;
-                if (ubxClass == 1 && ubxId == 7 && ubxLength == 92) parsePvt(now);
+                if (ubxClass == 1 && ubxId == 7 && (ubxLength == 84 || ubxLength == 92)) parsePvt(now);
+                if (ubxClass == 1 && ubxId == 4 && ubxLength == 18) parseDop(now);
+                if (ubxClass == 5 && (ubxId == 0 || ubxId == 1) && ubxLength == 2) {
+                    ackClass = payload[0]; ackId = payload[1];
+                    ackAccepted = ubxId == 1; ++ackSequence;
+                }
             } else ++data.checksumErrors;
             ubxState = 0; break;
         }
@@ -219,7 +225,10 @@ void GpsParser::parseNmea(uint32_t now) {
     uint32_t epoch = 0;
     if (!strcmp(type, "GGA") && n >= 11) {
         const bool timeOk = utc(f[1], epoch);
-        if (timeOk) markEpoch(epoch, 1);
+        if (timeOk) {
+            markEpoch(epoch, 1); epochGga = true; data.epochComplete = epochRmc;
+        }
+        haveGga = true; lastGgaMs = now;
         data.fixMs = now;
         double q = 0, sats = 0;
         bool qualityOk = number(f[6], q) && q >= 1 && q <= 5 && floor(q) == q;
@@ -234,7 +243,8 @@ void GpsParser::parseNmea(uint32_t now) {
         data.hdopValid = dop(f[8], data.hdop100); data.dopMs = now;
         if (!qualityOk) { data.velocityValid = data.courseValid = false; data.fixType = 0; }
     } else if (!strcmp(type, "RMC") && n >= 10 && utc(f[1], epoch)) {
-        markEpoch(epoch, 1); data.fixMs = now;
+        markEpoch(epoch, 1); epochRmc = true; data.epochComplete = epochGga;
+        data.fixMs = now;
         // NMEA mode E (estimated), M (manual), S (simulated), N (invalid) are not a GNSS fix.
         const bool modeOk = n <= 12 || !*f[12] || strchr("ADFRP", f[12][0]);
         data.fixValid = !strcmp(f[2], "A") && modeOk;
@@ -249,12 +259,17 @@ void GpsParser::parseNmea(uint32_t now) {
                 data.velN = int32_t(llround(data.speed * cos(rad))); data.velE = int32_t(llround(data.speed * sin(rad)));
             }
         }
+        if (!data.courseValid) data.velN = data.velE = 0;
         data.velocity3d = false;
         if (!data.fixValid) { data.altitudeValid = false; data.fixType = 0; }
     } else if (!strcmp(type, "GSA") && n >= 18) {
-        double fix; if (number(f[2], fix) && fix >= 1 && fix <= 3) data.fixType = uint8_t(fix);
+        double fix;
+        if (number(f[2], fix) && fix >= 1 && fix <= 3 &&
+            (fix >= 2 || !data.fixValid)) data.fixType = uint8_t(fix);
         data.pdopValid = dop(f[15], data.pdop100);
-        data.hdopValid = dop(f[16], data.hdop100); data.dopMs = now;
+        if (!haveGga || uint32_t(now-lastGgaMs) >= 1500) {
+            data.hdopValid = dop(f[16], data.hdop100); data.dopMs = now;
+        }
         // A no-fix GSA for ONE constellation must not clear a combined GGA/RMC fix.
     }
 }
@@ -274,10 +289,25 @@ void GpsParser::parsePvt(uint32_t now) {
     data.velN = i32(payload + 48); data.velE = i32(payload + 52); data.velD = i32(payload + 56);
     data.speed = i32(payload + 60); data.courseE5 = i32(payload + 64);
     data.hAccMm = u32(payload + 40); data.vAccMm = u32(payload + 44); data.sAccMmS = u32(payload + 68);
-    data.accuracyValid = data.fixValid; data.hdopValid = false;
-    data.pdop100 = u16(payload + 76); data.pdopValid = true; data.dopMs = now;
+    // Zero accuracy values mean unavailable, never perfect measurements.
+    data.accuracyValid = data.altitudeValid && data.velocity3d && data.hAccMm>0 &&
+        data.vAccMm>0 && data.sAccMmS>0;
+    data.hdopValid = haveUbxDop && uint32_t(now-ubxDopMs)<500;
+    if (data.hdopValid) data.hdop100=ubxHdop100;
+    data.pdop100 = u16(payload + 76); data.pdopValid = data.pdop100>0;
+    data.dopMs = data.hdopValid ? ubxDopMs : now;
     if (data.positionValid) data.positionMs = now;
     if (data.altitudeValid) data.altitudeMs = now;
     if (data.velocityValid) data.velocityMs = now;
-    markEpoch(u32(payload), 2);
+    markEpoch(u32(payload), 2); data.epochComplete = true;
+}
+
+void GpsParser::parseDop(uint32_t now) {
+    const uint16_t hdop=u16(payload+12);
+    haveUbxDop=hdop>0 && hdop<10000;
+    ubxHdop100=hdop;ubxDopMs=now;
+    if (data.protocol==2 && uint32_t(now-data.lastPvtMs)<500) {
+        // DOP is a quality indicator with its own source age, not position.
+        data.hdop100=hdop;data.hdopValid=haveUbxDop;data.dopMs=now;
+    }
 }

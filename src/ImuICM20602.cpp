@@ -5,9 +5,14 @@
 #include "Pins.h"
 #include "AppConfig.h"
 #include "ImuICM20602.h"
+#include "NavigationEstimator.h"
+#include "CalibrationConfig.h"
 
 namespace
 {
+    ImuICM20602::RawSample latest;
+    bool sampleHealthy=false;
+    float calibrationStdRadS[3]={.001f,.001f,.001f};
     SPIClass spiImu(
         Pins::ICM_MOSI,
         Pins::ICM_MISO,
@@ -29,19 +34,16 @@ namespace
     constexpr float ACC_SCALE  = 4096.0f; // ±8g -> 4096 LSB/g
 
     // Offset lắp cảm biến cố định.
-    float rollMountOffsetDeg  = -1.6f;
-    float pitchMountOffsetDeg = 1.55f;
+    float rollMountOffsetDeg=CalibrationConfig::ROLL_MOUNT_OFFSET_DEG;
+    float pitchMountOffsetDeg=CalibrationConfig::PITCH_MOUNT_OFFSET_DEG;
 
     // Lọc PT1 tần số thấp* 
-    constexpr float GYRO_LPF_HZ = 90.0f;
-    constexpr float ACC_LPF_HZ  = 20.0f;
+    constexpr float GYRO_LPF_HZ=CalibrationConfig::GYRO_LPF_HZ;
+    constexpr float ACC_LPF_HZ=CalibrationConfig::ACC_LPF_HZ;
 
     constexpr float NOMINAL_DT_S    = 0.002f;
     constexpr float MAX_VALID_DT_S = 0.010f;
 
-    // Hệ số Beta của Madgwick Filter (độ tin tưởng vào Accel để sửa trôi Gyro)
-    // Beta = 0.04f - 0.06f là giá trị tối ưu cho Quadcopter bay 500Hz
-    constexpr float MADGWICK_BETA = 0.05f;
 
     // Bias Gyro & Accel
     float gyroOffsetX = 0.0f;
@@ -49,9 +51,6 @@ namespace
     float gyroOffsetZ = 0.0f;
 
     float accelMagnitudeOffsetG = 0.0f;
-    float verticalAccFilteredMps2 = 0.0f;
-    constexpr float VERTICAL_ACC_LPF_HZ = 5.0f;
-    constexpr float VERTICAL_ACC_DEADBAND_MPS2 = 0.00f;
 
     // Biến lưu kết quả lọc PT1
     float filteredAx = 0.0f;
@@ -62,22 +61,10 @@ namespace
     float filteredGy = 0.0f;
     float filteredGz = 0.0f;
 
-    // Biến Quaternion đại diện cho tư thế thân drone (Madgwick AHRS)
-    float q0 = 1.0f;
-    float q1 = 0.0f;
-    float q2 = 0.0f;
-    float q3 = 0.0f;
-
-    bool filtersInitialized  = false;
-    bool attitudeInitialized = false;
+    bool filtersInitialized=false;
 
     uint32_t lastLoopUs = 0;
 
-    // Hàm căn bậc 2 nghịch đảo nhanh (sử dụng FPU STM32F4)
-    inline float invSqrt(float x)
-    {
-        return 1.0f / sqrtf(x);
-    }
 
     float applyPt1(
         float input,
@@ -189,14 +176,7 @@ namespace
         filteredGy = 0.0f;
         filteredGz = 0.0f;
 
-        q0 = 1.0f;
-        q1 = 0.0f;
-        q2 = 0.0f;
-        q3 = 0.0f;
-
-        filtersInitialized = false;
-        attitudeInitialized = false;
-        verticalAccFilteredMps2 = 0.0f;
+        filtersInitialized=false;sampleHealthy=false;latest=ImuICM20602::RawSample{};
     }
 
     void calibrateGyro(ImuState& state)
@@ -204,6 +184,7 @@ namespace
         constexpr int SAMPLE_COUNT = 1500;
 
         int64_t sumGX = 0, sumGY = 0, sumGZ = 0;
+        int64_t squareGX=0,squareGY=0,squareGZ=0;
         int64_t sumAX = 0, sumAY = 0, sumAZ = 0;
 
         for (int i = 0; i < SAMPLE_COUNT; i++)
@@ -214,6 +195,7 @@ namespace
             readImuRaw(ax, ay, az, gx, gy, gz);
 
             sumGX += gx; sumGY += gy; sumGZ += gz;
+            squareGX+=int64_t(gx)*gx;squareGY+=int64_t(gy)*gy;squareGZ+=int64_t(gz)*gz;
             sumAX += ax; sumAY += ay; sumAZ += az;
 
             digitalWrite(Pins::LED_BLUE, (i / 100) % 2);
@@ -223,6 +205,17 @@ namespace
         gyroOffsetX = static_cast<float>(sumGX) / SAMPLE_COUNT;
         gyroOffsetY = static_cast<float>(sumGY) / SAMPLE_COUNT;
         gyroOffsetZ = static_cast<float>(sumGZ) / SAMPLE_COUNT;
+
+        const float mean[3]={gyroOffsetX,gyroOffsetY,gyroOffsetZ};
+        const int64_t squares[3]={squareGX,squareGY,squareGZ};
+        for(unsigned axis=0;axis<3;++axis){
+            const float variance=fmaxf(0,float(squares[axis])/SAMPLE_COUNT-mean[axis]*mean[axis]);
+            // Raw calibration is sampled at500Hz with the configured41Hz DLPF.
+            // Account conservatively for correlated samples; not an Allan model.
+            const float effectiveSamples=SAMPLE_COUNT*(2.0f*41.0f/500.0f);
+            calibrationStdRadS[axis]=fmaxf(CalibrationConfig::GYRO_CAL_STD_FLOOR_RAD_S,
+                sqrtf(variance/effectiveSamples)/GYRO_SCALE*PI/180);
+        }
 
         const float avgAxG = static_cast<float>(sumAX) / SAMPLE_COUNT / ACC_SCALE;
         const float avgAyG = static_cast<float>(sumAY) / SAMPLE_COUNT / ACC_SCALE;
@@ -252,87 +245,7 @@ namespace
         digitalWrite(Pins::LED_BLUE, HIGH);
     }
 
-    // =========================================================
-    // THUẬT TOÁN MADGWICK AHRS (6 TRỤC: GYRO + ACCEL)
-    // =========================================================
-    void madgwickAHRSupdateIMU(
-        float gx, float gy, float gz,
-        float ax, float ay, float az,
-        float dt
-    )
-    {
-        // Chuyển Gyro từ deg/s sang rad/s
-        gx *= (PI / 180.0f);
-        gy *= (PI / 180.0f);
-        gz *= (PI / 180.0f);
 
-        float recipNorm;
-        float s0, s1, s2, s3;
-        float qDot1, qDot2, qDot3, qDot4;
-        float _2q0, _2q1, _2q2, _2q3, _4q0, _4q1, _4q2, _8q1, _8q2, q0q0, q1q1, q2q2, q3q3;
-
-        // Vận tốc thay đổi Quaternion từ Gyro
-        qDot1 = 0.5f * (-q1 * gx - q2 * gy - q3 * gz);
-        qDot2 = 0.5f * ( q0 * gx + q2 * gz - q3 * gy);
-        qDot3 = 0.5f * ( q0 * gy - q1 * gz + q3 * gx);
-        qDot4 = 0.5f * ( q0 * gz + q1 * gy - q2 * gx);
-
-        // Chỉ tính toán bù trôi nếu tín hiệu Accel hợp lệ (khác 0)
-        if (!((ax == 0.0f) && (ay == 0.0f) && (az == 0.0f)))
-        {
-            // Chuẩn hóa vector Gia tốc
-            recipNorm = invSqrt(ax * ax + ay * ay + az * az);
-            ax *= recipNorm;
-            ay *= recipNorm;
-            az *= recipNorm;
-
-            // Tính toán trước các hệ số lặp lại để tối ưu tốc độ CPU
-            _2q0 = 2.0f * q0;
-            _2q1 = 2.0f * q1;
-            _2q2 = 2.0f * q2;
-            _2q3 = 2.0f * q3;
-            _4q0 = 4.0f * q0;
-            _4q1 = 4.0f * q1;
-            _4q2 = 4.0f * q2;
-            _8q1 = 8.0f * q1;
-            _8q2 = 8.0f * q2;
-            q0q0 = q0 * q0;
-            q1q1 = q1 * q1;
-            q2q2 = q2 * q2;
-            q3q3 = q3 * q3;
-
-            // Gradient descent step (Hướng giảm sai số gia tốc)
-            s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
-            s1 = _4q1 * q3q3 - _2q3 * ax + 4.0f * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
-            s2 = 4.0f * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
-            s3 = 4.0f * q1q1 * q3 - _2q1 * ax + 4.0f * q2q2 * q3 - _2q2 * ay;
-
-            recipNorm = invSqrt(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3); // Chuẩn hóa step magnitude
-            s0 *= recipNorm;
-            s1 *= recipNorm;
-            s2 *= recipNorm;
-            s3 *= recipNorm;
-
-            // Áp dụng độ bù từ Gradient descent vào tốc độ thay đổi Quaternion
-            qDot1 -= MADGWICK_BETA * s0;
-            qDot2 -= MADGWICK_BETA * s1;
-            qDot3 -= MADGWICK_BETA * s2;
-            qDot4 -= MADGWICK_BETA * s3;
-        }
-
-        // Tích phân tốc độ thay đổi để cập nhật Quaternion
-        q0 += qDot1 * dt;
-        q1 += qDot2 * dt;
-        q2 += qDot3 * dt;
-        q3 += qDot4 * dt;
-
-        // Chuẩn hóa Quaternion
-        recipNorm = invSqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
-        q0 *= recipNorm;
-        q1 *= recipNorm;
-        q2 *= recipNorm;
-        q3 *= recipNorm;
-    }
 }
 
 void ImuICM20602::setMountOffsets(
@@ -360,7 +273,7 @@ void ImuICM20602::setMountOffsets(
     rollMountOffsetDeg  = newRollOffsetDeg;
     pitchMountOffsetDeg = newPitchOffsetDeg;
 
-    if (attitudeInitialized)
+    if (state.initialized)
     {
         state.rollDeg -= rollOffsetChange;
         state.pitchDeg -= pitchOffsetChange;
@@ -399,7 +312,7 @@ bool ImuICM20602::begin(ImuState& state)
     return true;
 }
 
-void ImuICM20602::update(ImuState& state)
+void ImuICM20602::update(ImuState& state, bool scheduled)
 {
     if (!state.initialized)
     {
@@ -408,7 +321,7 @@ void ImuICM20602::update(ImuState& state)
 
     const uint32_t nowUs = micros();
 
-    if (static_cast<uint32_t>(nowUs - lastLoopUs) < AppConfig::IMU_INTERVAL_US)
+    if (!scheduled && static_cast<uint32_t>(nowUs - lastLoopUs) < AppConfig::IMU_INTERVAL_US)
     {
         return;
     }
@@ -451,83 +364,30 @@ void ImuICM20602::update(ImuState& state)
         applyPt1(gz, filteredGz, GYRO_LPF_HZ, dt);
     }
 
-    // Góc gia tốc thô tính từ trọng lực (dùng làm mốc khởi tạo và debug)
-    const float accRoll = atan2f(filteredAy, filteredAz) * 180.0f / PI - rollMountOffsetDeg;
-    const float accPitch = atan2f(-filteredAx, sqrtf(filteredAy * filteredAy + filteredAz * filteredAz)) * 180.0f / PI - pitchMountOffsetDeg;
-
-    // Khởi tạo Quaternion ban đầu theo góc trọng lực ở mẫu đầu tiên
-    if (!attitudeInitialized)
-    {
-        const float rollRad0  = accRoll * PI / 180.0f;
-        const float pitchRad0 = accPitch * PI / 180.0f;
-
-        const float cosR2 = cosf(rollRad0 * 0.5f);
-        const float sinR2 = sinf(rollRad0 * 0.5f);
-        const float cosP2 = cosf(pitchRad0 * 0.5f);
-        const float sinP2 = sinf(pitchRad0 * 0.5f);
-
-        q0 = cosR2 * cosP2;
-        q1 = sinR2 * cosP2;
-        q2 = cosR2 * sinP2;
-        q3 = -sinR2 * sinP2;
-
-        attitudeInitialized = true;
-    }
-
-    // Cập nhật Quaternion bằng Madgwick AHRS
-    madgwickAHRSupdateIMU(
-        filteredGx, filteredGy, filteredGz,
-        filteredAx, filteredAy, filteredAz,
-        dt
-    );
-
-    // Quy đổi Quaternion sang góc Euler (Roll / Pitch)
-    const float rollRad  = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2));
-    const float pitchRad = asinf(constrain(2.0f * (q0 * q2 - q3 * q1), -1.0f, 1.0f));
-    const float yawRad =
-    atan2f(
-        2.0f * (q0 * q3 + q1 * q2),
-        1.0f - 2.0f * (q2 * q2 + q3 * q3)
-    );
-
-    state.rollDeg  = rollRad * 180.0f / PI - rollMountOffsetDeg;
-    state.pitchDeg = pitchRad * 180.0f / PI - pitchMountOffsetDeg;
-    state.yawDeg   = yawRad * 180.0f / PI;
-
-    state.gyroRollDps  = filteredGx;
-    state.gyroPitchDps = filteredGy;
-    state.gyroYawDps   = filteredGz;
-    state.yawRateDps   = state.gyroYawDps;
-
-    state.accRollDeg  = accRoll;
-    state.accPitchDeg = accPitch;
-
-    state.accXg = filteredAx;
-    state.accYg = filteredAy;
-    state.accZg = filteredAz;
-
-    // Chiếu toàn bộ vector gia tốc cảm biến lên phương Z thế giới
-    const float verticalSpecificG =
-        -sinf(pitchRad) * filteredAx +
-        sinf(rollRad) * cosf(pitchRad) * filteredAy +
-        cosf(rollRad) * cosf(pitchRad) * filteredAz;
-
-    const float verticalAccRawMps2 =
-        (verticalSpecificG - (1.0f + accelMagnitudeOffsetG)) * 9.80665f;
-
-    applyPt1(verticalAccRawMps2, verticalAccFilteredMps2, VERTICAL_ACC_LPF_HZ, dt);
-
-    state.accZMps2 =
-        fabsf(verticalAccFilteredMps2) >= VERTICAL_ACC_DEADBAND_MPS2
-            ? verticalAccFilteredMps2
-            : 0.0f;
-
-    state.lastUpdateUs = nowUs;
-
-    state.healthy =
-        isfinite(state.rollDeg) &&
-        isfinite(state.pitchDeg) &&
-        isfinite(state.gyroRollDps) &&
-        isfinite(state.gyroPitchDps) &&
-        isfinite(state.gyroYawDps);
+    // Acquisition only. NavigationEstimator is the sole attitude estimator.
+    state.accRollDeg = atan2f(filteredAy,filteredAz)*180.0f/PI-rollMountOffsetDeg;
+    state.accPitchDeg = atan2f(-filteredAx,hypotf(filteredAy,filteredAz))*180.0f/PI-pitchMountOffsetDeg;
+    state.accXg=filteredAx;state.accYg=filteredAy;state.accZg=filteredAz;
+    state.gyroRollDps=filteredGx;state.gyroPitchDps=filteredGy;state.gyroYawDps=filteredGz;
+    state.lastUpdateUs=nowUs;
+    latest.sampleUs=nowUs;latest.rollOffsetDeg=rollMountOffsetDeg;latest.pitchOffsetDeg=pitchMountOffsetDeg;
+    const float scale=9.80665f/(1.0f+accelMagnitudeOffsetG);
+    latest.forceMps2[0]=filteredAx*scale;latest.forceMps2[1]=filteredAy*scale;latest.forceMps2[2]=filteredAz*scale;
+    for(unsigned axis=0;axis<3;++axis)latest.gyroCalibrationStdRadS[axis]=calibrationStdRadS[axis];
+    latest.gyroRadS[0]=filteredGx*PI/180;latest.gyroRadS[1]=filteredGy*PI/180;latest.gyroRadS[2]=filteredGz*PI/180;
+    state.healthy=isfinite(filteredAx)&&isfinite(filteredAy)&&isfinite(filteredAz)&&
+        isfinite(filteredGx)&&isfinite(filteredGy)&&isfinite(filteredGz)&&
+        fabsf(filteredGx)<499&&fabsf(filteredGy)<499&&fabsf(filteredGz)<499&&
+        fabsf(filteredAx)<7.9f&&fabsf(filteredAy)<7.9f&&fabsf(filteredAz)<7.9f;
+    sampleHealthy=state.healthy;
+}
+bool ImuICM20602::rawSample(RawSample& out){out=latest;return sampleHealthy;}
+// Compatibility observation from the active ESKF only.
+bool ImuICM20602::navigationSample(const ImuState& state,NavigationSample& out){
+    const auto& e=NavigationEstimator::output();
+    if(!e.healthy)return false;
+    float r,p,y;NavigationEskf::Filter::euler(e.nominal,r,p,y);
+    out.forwardMps2=cosf(y)*e.acceleration[0]+sinf(y)*e.acceleration[1];
+    out.rightMps2=sinf(y)*e.acceleration[0]-cosf(y)*e.acceleration[1];
+    out.upMps2=e.acceleration[2];out.yawDeg=state.yawDeg;out.sampleUs=e.sampleUs;return true;
 }

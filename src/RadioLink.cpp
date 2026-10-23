@@ -1,3 +1,4 @@
+// ESKF17 altitude logging profile. Swap this file to select ALT tuning.
 #include <Arduino.h>
 #include <SPI.h>
 #include <RF24.h>
@@ -8,29 +9,269 @@
 #include "AppConfig.h"
 #include "RadioProtocol.h"
 #include "RadioLink.h"
-#include "GpsReader.h"
-#include "PositionController.h"
+#include "Telemetry.h"
+#include "ParameterManager.h"
+#include "NavigationEstimator.h"
+#include "MotionMonitor.h"
 
 namespace
 {
     RF24 radio(Pins::NRF_CE, Pins::NRF_CSN);
-    uint8_t uiTelemetrySequence = 0;
-    uint8_t tuneTelemetrySequence = 0;
-    uint8_t telemetrySlot = 0;
-    bool queuePositionConfigAckNext = false;
 
-    int16_t toInt16Scaled(float value, float scale)
-    {
-        if (!isfinite(value)) return 0;
-        return static_cast<int16_t>(
-            constrain(lroundf(value * scale), -32768L, 32767L)
-        );
+    // Use existing ALT11 and PFD2 wire layouts so the RC radio decoder and
+    // shared headers remain unchanged. PFD2 is ALT-only when this marker is
+    // present; the matching ALT TelemetryUdp.cpp knows the explicit mapping.
+    constexpr bool ALT_LOG_PROFILE=true;
+    constexpr uint8_t ALT_DIAG_MARKER=0xA8;
+    bool commonAckQueued=false,altSent=false,altDiagSent=false;
+    uint32_t lastAltMs=0,lastAltSampleUs=0,lastAltDiagMs=0;
+    bool altGpsSent=false;uint32_t lastAltGpsMs=0;
+    GpsData altGpsHistory[16];uint8_t altGpsHead=0;
+    bool altGpsHaveSample=false;uint32_t altGpsLastSequence=0;
+    void rememberAltitudeGps(const GpsData& gps){
+        if(altGpsHaveSample&&gps.sequence==altGpsLastSequence)return;
+        altGpsHistory[altGpsHead]=gps;altGpsHead=(altGpsHead+1)%16;
+        altGpsLastSequence=gps.sequence;altGpsHaveSample=true;
+    }
+    int16_t altI16(float v,float scale=1.0f){
+        if(!isfinite(v)||v*scale< -32767||v*scale>32767)return INT16_MIN;
+        return int16_t(lroundf(v*scale));
+    }
+    uint16_t altU16(float v,float scale=1.0f){
+        if(!isfinite(v)||v<0||v*scale>65534)return UINT16_MAX;
+        return uint16_t(lroundf(v*scale));
+    }
+    uint8_t altRatio(float v){
+        if(isnan(v)||v<0)return 255;
+        // 2.54 means >=2.54; 2.55 is reserved for unavailable.
+        return uint8_t(fminf(254.0f,isfinite(v)?roundf(v*100):254.0f));
+    }
+    uint16_t altAge(uint32_t now,uint32_t stamp){
+        return stamp?altU16(float(uint32_t(now-stamp))):UINT16_MAX;
+    }
+    bool rawBarometerLive(uint32_t now){
+        const auto& m=MotionMonitor::state();
+        return (m.flags&RadioProtocol::MOTION_BARO_VALID)&&m.baroMs&&
+            uint32_t(now-m.baroMs)<200;
+    }
+    bool writeCommonAck(uint8_t pipe,const void* data,uint8_t len){
+        uint32_t magic=0;if(len>=4)memcpy(&magic,data,4);
+        // The common scheduler still services TFT/IMU/motion/config ACKs.
+        // Its optional POS-only streams have no role in this ALT profile.
+        if(ALT_LOG_PROFILE&&(magic==RadioProtocol::POS_FUSION_FAST_MAGIC||
+           magic==RadioProtocol::POS_FUSION_GPS_MAGIC||
+           magic==RadioProtocol::POS_GPS_COORDINATES_MAGIC||
+           magic==RadioProtocol::POS_FUSION_DIAG_MAGIC))return false;
+        const bool ok=radio.writeAckPayload(pipe,data,len);
+        commonAckQueued=commonAckQueued||ok;return ok;
+    }
+    bool queueAltitude(const ImuState& imu,const MtfState& mtf,
+                       const AltitudeControlState& alt){
+        const uint32_t now=millis(),us=micros();
+        if(altSent&&(uint32_t(now-lastAltMs)<50||lastAltSampleUs==alt.lastUpdateUs))return false;
+        const auto& e=NavigationEstimator::output();
+        const bool est=alt.estimatorReady&&e.healthy&&alt.lastUpdateUs&&
+            uint32_t(us-alt.lastUpdateUs)<100000;
+        const bool im=imu.initialized&&imu.healthy&&imu.lastUpdateUs&&
+            uint32_t(us-imu.lastUpdateUs)<100000;
+        float rotation[3][3];NavigationEskf::Filter::rotation(e.nominal,rotation);
+        const bool laser=mtf.initialized&&mtf.rangeHealthy&&mtf.rangeQuality>=25&&
+            mtf.lastRangeUpdateMs&&uint32_t(now-mtf.lastRangeUpdateMs)<150&&
+            mtf.distanceMm>=20&&mtf.distanceMm<=6000&&rotation[2][2]>=.7f;
+        const bool baro=rawBarometerLive(now);
+        RadioProtocol::AltTunePacket p{};p.magic=RadioProtocol::ALT_TUNE_MAGIC;
+        // millis clock + sample age, safe across the 71.6-minute micros wrap.
+        p.fcMs=alt.lastUpdateUs?now-uint32_t(us-alt.lastUpdateUs)/1000U:now;
+        p.values[0]=altI16(laser?mtf.distanceMm*.1f*rotation[2][2]:NAN,10);
+        p.values[1]=altI16(est?alt.altitudeEstimateCm:NAN,10);
+        p.values[2]=altI16(est?alt.targetAltitudeCm:NAN,10);
+        p.values[3]=altI16(est?alt.verticalVelocityCms:NAN,10);
+        p.values[4]=altI16(est?alt.targetVelocitySmoothedCms:NAN,10);
+        // World Z-up acceleration, gravity/bias removed, existing 5Hz LPF.
+        p.values[5]=altI16(im?imu.accZMps2*100:NAN);
+        p.values[6]=altI16(alt.initialized?alt.baseThrottleUs:NAN);
+        p.values[7]=altI16(alt.initialized?alt.hoverThrottleUs:NAN);
+        p.values[8]=altI16(est?alt.altitudeCorrectionUs:NAN,10);
+        p.values[9]=altI16(est?alt.velocityIntegralUs:NAN,10);
+        p.values[10]=altI16(baro?alt.baroAltitudeCm:NAN,10);
+        p.flags=(alt.armed?1:0)|(alt.altitudeHoldActive?2:0)|(laser?4:0)|(baro?8:0);
+        if(!radio.writeAckPayload(1,&p,sizeof(p)))return false;
+        lastAltMs=now;lastAltSampleUs=alt.lastUpdateUs;altSent=true;return true;
+    }
+    bool queueAltitudeGps(){
+        const uint32_t now=millis(),us=micros();
+        if(altGpsSent&&uint32_t(now-lastAltGpsMs)<100)return false;
+        const auto& e=NavigationEstimator::output();
+        const bool live=e.sampleUs&&e.healthy&&uint32_t(us-e.sampleUs)<100000;
+        const GpsData* gps=nullptr;
+        if(e.consumedGpsSampleUs){
+            for(unsigned i=0;i<16;++i){
+                const auto& g=altGpsHistory[(altGpsHead+15-i)%16];
+                if(g.protocol==2&&g.epochComplete&&g.sequence==e.gpsSequence){gps=&g;break;}
+            }
+        }
+        const uint32_t age=e.consumedGpsSampleUs?uint32_t(us-e.consumedGpsSampleUs):UINT32_MAX;
+        const bool fresh=live&&gps&&age<1200000;
+        RadioProtocol::PosFusionGps p{};
+        p.magic=RadioProtocol::POS_FUSION_GPS_MAGIC;p.sampleMs=now;p.sequence=e.gpsSequence;
+        p.hAccCm=RadioProtocol::ALT_GPS_DIAG_MARKER;
+        p.positionCm[0]=fresh&&gps->altitudeValid?int32_t(lroundf(gps->altitudeMm*.1f)):INT32_MIN;
+        p.positionCm[1]=fresh&&gps->accuracyValid?int32_t(lroundf(gps->vAccMm*.1f)):INT32_MIN;
+        p.velocityCms10[0]=altI16(fresh&&gps->velocityValid&&gps->velocity3d?-float(gps->velD):NAN);
+        p.velocityCms10[1]=altI16(live?e.acceleration[2]*100:NAN,10);
+        p.sAccCms10=fresh&&gps->accuracyValid?altU16(gps->sAccMmS):UINT16_MAX;
+        p.sourceAge8Ms=e.consumedGpsSampleUs?uint8_t(min(uint32_t(199),(age+7999)/8000)):199;
+        p.fixType=fresh?gps->fixType:0;p.satellites=fresh?gps->satellites:0;
+        p.accepted=fresh?(e.gpsVerticalAccepted&3U):0;
+        if(!radio.writeAckPayload(1,&p,sizeof(p)))return false;
+        altGpsSent=true;lastAltGpsMs=now;return true;
     }
 
-    float fromScaled(int16_t value, float scale)
-    {
-        return static_cast<float>(value) / scale;
+    bool queueAltitudeDiag(const MtfState& mtf,const AltitudeControlState& alt){
+        const uint32_t now=millis(),us=micros();
+        if(altDiagSent&&uint32_t(now-lastAltDiagMs)<100)return false;
+        const auto& e=NavigationEstimator::output();
+        const auto d=NavigationEstimator::altitudeDiagnostics(us);
+        const bool live=e.sampleUs&&e.healthy&&uint32_t(us-e.sampleUs)<100000;
+        RadioProtocol::PosFusionDiag p{};p.magic=RadioProtocol::POS_FUSION_DIAG_MAGIC;p.fcMs=now;
+        p.gpsPosRatio100=live&&rawBarometerLive(now)?altRatio(e.baroRatio):255;
+        p.gpsVelRatio100=d.status; // low=input stage, high=last fusion outcome
+        const bool rangeAccepted=e.rangeUs&&uint32_t(us-e.rangeUs)<350000;
+        p.flowRatio100=(e.ready?1:0)|(e.healthy?2:0)|(e.heightValid?4:0)|
+            (rangeAccepted?8:0)|(alt.altitudeDegraded?16:0);
+        p.flowAcquireCount=mtf.rangeQuality;
+        p.accelBiasCms2[0]=altI16(live?e.nominal.ba[2]*100:NAN,10); // body Z, cm/s2 *10
+        p.accelBiasCms2[1]=altI16(live?e.nominal.baroBias*100:NAN,10); // cm *10
+        // The measurement, residual, interval and age refer to one actual fusion event.
+        p.imuAccelCms2[0]=altI16(d.baroSampleUs?d.baroMeasurementM*100:NAN,10);
+        p.imuAccelCms2[1]=altI16(d.baroSampleUs?d.baroInnovationM*100:NAN,10);
+        // Signed int16 bit patterns in the existing uint16 wire slots; INT16_MIN is missing.
+        p.trackingVelocityCms=uint16_t(altI16(live&&d.correctionsValid?d.velocityCorrectionMps2*100:NAN,10));
+        p.trackingPositionCm=uint16_t(altI16(live&&d.correctionsValid?d.positionCorrectionMps*100:NAN,10));
+        p.maxUpdateUs=d.baroSampleUs?d.baroIntervalMs:UINT16_MAX;
+        p.dropped=rawBarometerLive(now)?altAge(now,MotionMonitor::state().baroMs):UINT16_MAX;
+        p.headingAgeMs=d.baroSampleUs?altU16(uint32_t(us-d.baroSampleUs)*.001f):UINT16_MAX;
+        p.flowBlendPercent=ALT_DIAG_MARKER;p.positionSigmaDm=uint8_t(alt.phase);
+        if(!radio.writeAckPayload(1,&p,sizeof(p)))return false;
+        NavigationEstimator::altitudeDiagnosticsQueued(us);
+        altDiagSent=true;lastAltDiagMs=now;return true;
     }
+
+
+    // Must match the controller RadioLink.cpp. Reuse the RC reserved word;
+    // preserve all protocol headers, payload sizes and ACK telemetry slots.
+    constexpr uint16_t POWER_CONTROL_MAGIC = 0xA500U;
+    constexpr uint16_t POWER_CONTROL_MASK = 0xFFF8U;
+    constexpr uint16_t POWER_RESET_FLAG = 0x0004U;
+    constexpr uint8_t POWER_LEVELS[] = {
+        RF24_PA_MIN, RF24_PA_LOW, RF24_PA_HIGH, RF24_PA_MAX
+    };
+    constexpr uint32_t POWER_WINDOW_MS = 200;
+    constexpr uint8_t POWER_MIN_QUALITY = 70;
+    constexpr uint32_t POWER_RC_GAP_MS = 60;
+    constexpr uint32_t POWER_RX_QUIET_US = 2000;
+    uint8_t powerLevel = 0, powerTargetLevel = 0;
+    uint32_t powerLastRcMs = 0, powerWindowMs = 0;
+    uint32_t powerReceived = 0, powerExpected = 0, powerLastSequence = 0;
+    bool powerHaveSequence = false, powerResetPulseSeen = false;
+    bool powerResetApplyPending = false, powerLastArmSwitch = false;
+    uint32_t powerLastReadUs = 0;
+
+    void resetPowerWindow(uint32_t now)
+    {
+        powerWindowMs = now;
+        powerReceived = powerExpected = 0;
+    }
+
+    void setPowerLevel(uint8_t level, uint32_t now)
+    {
+        if (level == powerTargetLevel) return;
+        powerTargetLevel = level;
+        resetPowerWindow(now);
+    }
+
+    void raisePowerLevel(uint8_t level, uint32_t now)
+    {
+        if (level > powerTargetLevel)
+        {
+            powerResetApplyPending = false;
+            setPowerLevel(level, now);
+        }
+    }
+
+    void applyPendingPower(bool armed, uint32_t now)
+    {
+        if (powerResetApplyPending &&
+            (armed || powerLastArmSwitch || uint32_t(now - powerLastRcMs) >= POWER_RC_GAP_MS))
+        {
+            powerResetApplyPending = false;
+            powerTargetLevel = max(powerTargetLevel, powerLevel);
+        }
+        if (powerTargetLevel == powerLevel)
+        {
+            powerResetApplyPending = false;
+            return;
+        }
+        // Let the hardware finish the current automatic ACK first. Polling
+        // this guard never blocks the 500 Hz loop or flushes either FIFO.
+        if (uint32_t(micros() - powerLastReadUs) < POWER_RX_QUIET_US || radio.available()) return;
+        digitalWrite(Pins::NRF_CE, LOW);
+        radio.setPALevel(POWER_LEVELS[powerTargetLevel]);
+        digitalWrite(Pins::NRF_CE, HIGH);
+        powerLevel = powerTargetLevel;
+        powerResetApplyPending = false;
+    }
+
+    void updatePowerSilence(uint32_t now)
+    {
+        // Independent of linkActive/resetCommands(), configuration traffic
+        // and failsafe disarming. Silence NEVER grants a reset to MIN.
+        if (uint32_t(now - powerLastRcMs) >= POWER_RC_GAP_MS)
+            raisePowerLevel(3, now);
+    }
+
+    void acceptPowerControl(const RadioProtocol::RcPacket& packet,
+                            bool armed, uint32_t now)
+    {
+        const uint32_t difference = packet.sequence - powerLastSequence;
+        if (powerHaveSequence && difference == 0) return;
+        const bool forward = powerHaveSequence && difference < 0x80000000UL;
+        powerHaveSequence = true;
+        powerLastSequence = packet.sequence;
+        powerLastRcMs = now;
+        ++powerReceived;
+        // A transmitter reboot is a new sequence baseline, not billions of
+        // missing RC frames. Cap exceptional forward gaps to bound counters.
+        powerExpected += forward ? min(difference, uint32_t(1000)) : 1U;
+
+        const bool valid = (packet.reserved & POWER_CONTROL_MASK) == POWER_CONTROL_MAGIC;
+        const bool reset = valid && (packet.reserved & POWER_RESET_FLAG) != 0;
+        const bool armSwitch = (packet.controlFlags & RadioProtocol::CONTROL_FLAG_ARM_ENABLE) != 0;
+        powerLastArmSwitch = armSwitch;
+        if (!reset || armSwitch) powerResetPulseSeen = false;
+        if (valid)
+        {
+            const uint8_t requested = uint8_t(packet.reserved & 3U);
+            if (reset && requested == 0 && !powerResetPulseSeen && !armed && !armSwitch)
+            {
+                setPowerLevel(0, now);
+                resetPowerWindow(now);
+                powerResetPulseSeen = true;
+                powerResetApplyPending = true;
+            }
+            // Lower requests are ignored unless the explicit, locally
+            // verified disarm reset above was accepted. Armed only rises.
+            raisePowerLevel(requested, now);
+        }
+        if (uint32_t(now - powerWindowMs) >= POWER_WINDOW_MS)
+        {
+            if (powerExpected >= 10 && powerReceived * 100U < powerExpected * POWER_MIN_QUALITY &&
+                powerTargetLevel < 3)
+                raisePowerLevel(uint8_t(powerTargetLevel + 1), now);
+            resetPowerWindow(now);
+        }
+    }
+
 
     void resetCommands(ControlState& state)
     {
@@ -45,7 +286,6 @@ namespace
         state.pitchAngleTargetDeg = 0.0f;
         state.rollAngleTargetDeg = 0.0f;
     }
-
     void updateTargets(ControlState& state)
     {
         state.verticalVelocityTargetCms = constrain(
@@ -55,7 +295,6 @@ namespace
         state.pitchAngleTargetDeg = static_cast<float>(state.pitchAngleCd) / 100.0f;
         state.rollAngleTargetDeg = static_cast<float>(state.rollAngleCd) / 100.0f;
     }
-
     void updatePacketStatistics(uint32_t sequence, RadioState& state)
     {
         state.packetsThisSecond++;
@@ -73,273 +312,6 @@ namespace
         }
         state.lastSequence = sequence;
     }
-
-    void applyPidPacket(
-        const RadioProtocol::PidConfigPacket& packet,
-        PidTuningState& pid
-    )
-    {
-        pid.rollRateKp = constrain(fromScaled(packet.rollRateKp, RadioProtocol::RATE_KP_SCALE), 0.0f, 10.0f);
-        pid.rollRateKi = constrain(fromScaled(packet.rollRateKi, RadioProtocol::RATE_KI_SCALE), 0.0f, 100.0f);
-        pid.rollRateKd = constrain(fromScaled(packet.rollRateKd, RadioProtocol::RATE_KD_SCALE), 0.0f, 0.20f);
-        pid.rollAngleKp = constrain(fromScaled(packet.rollAngleKp, RadioProtocol::ANGLE_KP_SCALE), 0.0f, 15.0f);
-
-        pid.pitchRateKp = constrain(fromScaled(packet.pitchRateKp, RadioProtocol::RATE_KP_SCALE), 0.0f, 10.0f);
-        pid.pitchRateKi = constrain(fromScaled(packet.pitchRateKi, RadioProtocol::RATE_KI_SCALE), 0.0f, 100.0f);
-        pid.pitchRateKd = constrain(fromScaled(packet.pitchRateKd, RadioProtocol::RATE_KD_SCALE), 0.0f, 0.20f);
-        pid.pitchAngleKp = constrain(fromScaled(packet.pitchAngleKp, RadioProtocol::ANGLE_KP_SCALE), 0.0f, 15.0f);
-
-        pid.yawRateKp = constrain(fromScaled(packet.yawRateKp, RadioProtocol::RATE_KP_SCALE), 0.0f, 10.0f);
-        pid.yawRateKi = constrain(fromScaled(packet.yawRateKi, RadioProtocol::RATE_KI_SCALE), 0.0f, 100.0f);
-
-        pid.revision = packet.revision;
-        pid.received = true;
-    }
-
-    int8_t toInt8Scaled(float value, float scale)
-    {
-        if (!isfinite(value)) return 0;
-        return static_cast<int8_t>(
-            constrain(lroundf(value * scale), -127L, 127L)
-        );
-    }
-
-    void queueUiTelemetry(
-        const PowerState& power,
-        const ImuState& imu,
-        const MtfState& mtf,
-        const AltitudeControlState& altitude,
-        const PidTuningState& pid,
-        const GpsData& gps
-    )
-    {
-        RadioProtocol::UiTelemetryPacket packet {};
-        packet.magic = RadioProtocol::UI_TELEMETRY_MAGIC;
-
-        packet.batteryMillivolts = static_cast<uint16_t>(
-            constrain(lroundf(power.batteryVoltage * 1000.0f), 0L, 65535L)
-        );
-        packet.currentMilliamps = static_cast<uint16_t>(
-            constrain(lroundf(power.currentAmp * 1000.0f), 0L, 65535L)
-        );
-
-        // Bắn độ cao của thuật toán ngầm lên màn hình TFT tay cầm
-        // Gửi độ cao ước lượng về tay cầm (Bây giờ nó chính là Kalman)
-        packet.altitudeEstimateCm10 = toInt16Scaled(
-        altitude.altitudeEstimateCm,
-        10.0f
-    );
-
-    // Yaw hiện tại của drone.
-    // 1 count = 0.01 degree.
-    packet.yawAngleCd = toInt16Scaled(
-        imu.yawDeg,
-        100.0f
-    );
-
-    packet.verticalVelocityCms10 = toInt16Scaled(altitude.verticalVelocityCms, 10.0f);
-    packet.sequence = uiTelemetrySequence++;
-    packet.gpsSatellitesUsed = gps.satellites;
-    packet.gpsSatellitesView = gps.satellitesView;
-    packet.gpsFixType = gps.fixType;
-    packet.gpsFlags = GpsReader::flags(gps, millis());
-
-        radio.writeAckPayload(1, &packet, sizeof(packet));
-    }
-
-    void queueTuneTelemetry(
-        const ImuState& imu,
-        const MtfState& mtf,
-        const AltitudeControlState& altitude,
-        const PositionControlState& position,
-        const EscState& /*esc*/
-    )
-    {
-        RadioProtocol::TuneTelemetryPacket packet {};
-        packet.magic = RadioProtocol::TUNE_TELEMETRY_MAGIC;
-
-        // 1: MTF height.
-        packet.heightCm10 = toInt16Scaled(
-            mtf.heightCm,
-            10.0f
-        );
-
-        // 2-3: RAW flow directly from MTF, @1m.
-        packet.rawFlowXAt1mCms10 = toInt16Scaled(
-            static_cast<float>(mtf.flowVelXAt1m),
-            10.0f
-        );
-        packet.rawFlowYAt1mCms10 = toInt16Scaled(
-            static_cast<float>(mtf.flowVelYAt1m),
-            10.0f
-        );
-
-        // 4-5: V_MTF = calibrated MTF velocity after gyro/yaw compensation,
-        // height scaling and body -> hold-frame conversion. This is the exact
-        // measurement that is fed to PositionKalman.
-        packet.mtfVelocityXCms = toInt8Scaled(
-            position.velocityXRawCms,
-            1.0f
-        );
-        packet.mtfVelocityYCms = toInt8Scaled(
-            position.velocityYRawCms,
-            1.0f
-        );
-
-        // 6-7: Fused velocity from PositionKalman.
-        packet.velocityXCms10 = toInt16Scaled(
-            position.velocityXCms,
-            10.0f
-        );
-        packet.velocityYCms10 = toInt16Scaled(
-            position.velocityYCms,
-            10.0f
-        );
-
-        // 8-9: Current estimator position.
-        packet.positionXCm10 = toInt16Scaled(
-            position.positionXCm,
-            10.0f
-        );
-        packet.positionYCm10 = toInt16Scaled(
-            position.positionYCm,
-            10.0f
-        );
-
-        // 10-11: Target position.
-        packet.targetPositionXCm10 = toInt16Scaled(
-            position.targetPositionXCm,
-            10.0f
-        );
-        packet.targetPositionYCm10 = toInt16Scaled(
-            position.targetPositionYCm,
-            10.0f
-        );
-
-        // 12-13: Target velocity.
-        packet.targetVelocityXCms = toInt8Scaled(
-            position.targetVelocityXCms,
-            1.0f
-        );
-        packet.targetVelocityYCms = toInt8Scaled(
-            position.targetVelocityYCms,
-            1.0f
-        );
-
-        // 14-15: Position Controller command.
-        packet.commandedPitchDeg05 = toInt8Scaled(
-            position.commandedPitchDeg,
-            2.0f
-        );
-        packet.commandedRollDeg05 = toInt8Scaled(
-            position.commandedRollDeg,
-            2.0f
-        );
-
-        // 16-17: Actual IMU attitude.
-        packet.actualPitchDeg05 = toInt8Scaled(
-            imu.pitchDeg,
-            2.0f
-        );
-        packet.actualRollDeg05 = toInt8Scaled(
-            imu.rollDeg,
-            2.0f
-        );
-
-        // 18: MTF flow quality.
-        packet.flowQuality = mtf.flowQuality;
-
-        // 19: Tune telemetry sequence.
-        packet.sequence = tuneTelemetrySequence++;
-
-        radio.writeAckPayload(
-            1,
-            &packet,
-            sizeof(packet)
-        );
-    }
-
-    uint16_t sensorAge(uint32_t now, uint32_t sample, bool valid) {
-        if (!valid) return 65535;
-        const uint32_t age = now - sample;
-        return age >= 65535 ? 65535 : uint16_t(age);
-    }
-    void queueGpsTelemetry(const GpsData& gps) {
-        RadioProtocol::GpsTelemetryPacket p{};
-        const uint32_t now = millis();
-        p.magic = RadioProtocol::GPS_TELEMETRY_MAGIC;
-        p.latE7 = gps.latE7; p.lonE7 = gps.lonE7; p.altitudeMm = gps.altitudeMm;
-        p.speedMmS = gps.speed; p.courseE5 = gps.courseE5; p.hdop100 = gps.hdop100;
-        p.positionAgeMs = sensorAge(now, gps.positionMs, gps.positionValid);
-        p.sampleSequence = uint16_t(gps.sequence); p.flags = GpsReader::flags(gps, now);
-        radio.writeAckPayload(1, &p, sizeof(p));
-    }
-    void queueMagTelemetry(const MagData& mag, const GpsData& gps) {
-        RadioProtocol::MagTelemetryPacket p{};
-        p.magic = RadioProtocol::MAG_TELEMETRY_MAGIC;
-        p.sampleSequence = mag.sequence; p.x = mag.x; p.y = mag.y; p.z = mag.z;
-        p.sampleAgeMs = sensorAge(millis(), mag.sampleMs, mag.sequence != 0);
-        p.errors = mag.errors; p.status = mag.status;
-        if (mag.configured) p.flags |= RadioProtocol::MAG_CONFIGURED;
-        if (mag.healthy && p.sampleAgeMs < AppConfig::MAG_FRESH_MS) p.flags |= RadioProtocol::MAG_HEALTHY;
-        if (mag.overflow) p.flags |= RadioProtocol::MAG_OVERFLOW;
-        p.gpsFrames = gps.frames; p.gpsErrors = gps.checksumErrors; p.gpsBytes = gps.bytes;
-        radio.writeAckPayload(1, &p, sizeof(p));
-    }
-    void queueTelemetry(
-        const PowerState& power,
-        const ImuState& imu,
-        const MtfState& mtf,
-        const AltitudeControlState& altitude,
-        const PositionControlState& position,
-        const PidTuningState& pid,
-        const EscState& esc,
-        const GpsData& gps,
-        const MagData& mag
-    )
-    {
-        // At 100Hz RC: Tune 50Hz, UI 10Hz, GPS 20Hz, MAG 20Hz.
-        // RC commands and failsafe are unchanged. No blocking telemetry send.
-        if ((telemetrySlot & 1U) == 0) queueTuneTelemetry(imu, mtf, altitude, position, esc);
-        else if (telemetrySlot == 1) queueUiTelemetry(power, imu, mtf, altitude, pid, gps);
-        else if (telemetrySlot == 3 || telemetrySlot == 7) queueGpsTelemetry(gps);
-        else queueMagTelemetry(mag, gps);
-        telemetrySlot = uint8_t((telemetrySlot + 1) % 10);
-    }
-    bool applyPositionPacket(const RadioProtocol::PositionConfigPacket& p,
-                             PositionTuningState& tuning)
-    {
-        const float values[] = {p.Kp_Pos_XY, p.Kp_Vel_XY, p.Kp_Pilot_Vel_XY,
-                                p.Ki_Vel_XY, p.Kd_Vel_XY, p.K_BRAKE_XY};
-        for (float value : values)
-            if (!isfinite(value) || value < 0.0f || value > 10.0f) return false;
-
-        tuning.Kp_Pos_XY = p.Kp_Pos_XY;
-        tuning.Kp_Vel_XY = p.Kp_Vel_XY;
-        tuning.Kp_Pilot_Vel_XY = p.Kp_Pilot_Vel_XY;
-        tuning.Ki_Vel_XY = p.Ki_Vel_XY;
-        tuning.Kd_Vel_XY = p.Kd_Vel_XY;
-        tuning.K_BRAKE_XY = p.K_BRAKE_XY;
-        tuning.revision = p.revision;
-        tuning.received = true;
-        PositionController::setTuning(tuning);
-        return true;
-    }
-
-    bool queuePositionConfigAck(const PositionTuningState& tuning)
-    {
-        RadioProtocol::PositionConfigAckPacket p {};
-        p.magic = RadioProtocol::POSITION_CONFIG_ACK_MAGIC;
-        p.revision = tuning.revision;
-        p.Kp_Pos_XY = tuning.Kp_Pos_XY;
-        p.Kp_Vel_XY = tuning.Kp_Vel_XY;
-        p.Kp_Pilot_Vel_XY = tuning.Kp_Pilot_Vel_XY;
-        p.Ki_Vel_XY = tuning.Ki_Vel_XY;
-        p.Kd_Vel_XY = tuning.Kd_Vel_XY;
-        p.K_BRAKE_XY = tuning.K_BRAKE_XY;
-        return radio.writeAckPayload(1, &p, sizeof(p));
-    }
-
     void receivePackets(
         ControlState& control,
         ImuTuningState& imuTuning,
@@ -358,15 +330,19 @@ namespace
     {
         bool gotValidPacket = false;
 
-        while (radio.available())
+        uint8_t budget=6;
+        while (budget-- && radio.available())
         {
             const uint8_t payloadSize = radio.getDynamicPayloadSize();
+            powerLastReadUs = micros();
 
             if (payloadSize == sizeof(RadioProtocol::RcPacket))
             {
                 RadioProtocol::RcPacket packet {};
                 radio.read(&packet, sizeof(packet));
                 if (packet.magic != RadioProtocol::PACKET_MAGIC) continue;
+
+                acceptPowerControl(packet, altitude.armed, millis());
 
                 control.throttleCommand = packet.throttleCommand;
                 control.yawRateDps10 = packet.yawRateDps10;
@@ -399,17 +375,26 @@ namespace
                 {
                     RadioProtocol::PidConfigPacket p {};
                     memcpy(&p, raw, sizeof(p));
-                    if (!altitude.armed) applyPidPacket(p, pidTuning);
-                    gotValidPacket = true;
+                    if (!altitude.armed && !control.armSwitchEnabled) {
+                        ParameterManager::applyPidPacket(p,pidTuning);Telemetry::requestPidAck();gotValidPacket=true;
+                    }
+                }
+                else if(magic==RadioProtocol::ALT_CONFIG_MAGIC)
+                {
+                    RadioProtocol::AltitudeConfigPacket p{};
+                    memcpy(&p,raw,sizeof(p));
+                    if(!altitude.armed&&!control.armSwitchEnabled&&ParameterManager::applyAltitudePacket(p)){
+                        Telemetry::requestAltitudeAck();gotValidPacket=true;
+                    }
                 }
                 else if (magic == RadioProtocol::POSITION_CONFIG_MAGIC)
                 {
                     RadioProtocol::PositionConfigPacket p {};
                     memcpy(&p, raw, sizeof(p));
                     if (!altitude.armed && !control.armSwitchEnabled &&
-                        applyPositionPacket(p, positionTuning))
+                        ParameterManager::applyPositionPacket(p, positionTuning))
                     {
-                        queuePositionConfigAckNext = true;
+                        Telemetry::requestPositionAck();
                         gotValidPacket = true;
                     }
                 }
@@ -425,18 +410,12 @@ namespace
         {
             state.lastPacketTimeMs = millis();
             state.linkActive = true;
-            if (queuePositionConfigAckNext)
-            {
-                if (queuePositionConfigAck(positionTuning))
-                    queuePositionConfigAckNext = false;
-            }
-            else
-            {
-                queueTelemetry(power, imu, mtf, altitude, position, pidTuning, esc, gps, mag);
-            }
+            commonAckQueued=false;
+            Telemetry::update(power,imu,mtf,altitude,position,pidTuning,positionTuning,esc,gps,mag);
+            if(ALT_LOG_PROFILE&&!commonAckQueued&&!queueAltitude(imu,mtf,altitude))
+                if(!queueAltitudeDiag(mtf,altitude))queueAltitudeGps();
         }
     }
-
     void updateLinkStatus(ControlState& control, RadioState& state)
     {
         const uint32_t nowMs = millis();
@@ -446,7 +425,6 @@ namespace
             resetCommands(control);
         }
     }
-
     void updatePacketRate(RadioState& state)
     {
         static uint32_t lastRateUpdateMs = 0;
@@ -457,9 +435,9 @@ namespace
         state.packetsThisSecond = 0;
     }
 }
-
 bool RadioLink::begin(RadioState& state)
 {
+
     SPI.setMOSI(Pins::NRF_MOSI);
     SPI.setMISO(Pins::NRF_MISO);
     SPI.setSCLK(Pins::NRF_SCK);
@@ -472,24 +450,31 @@ bool RadioLink::begin(RadioState& state)
     }
 
     radio.setChannel(AppConfig::RADIO_CHANNEL);
-    radio.setDataRate(RF24_1MBPS);
+    radio.setDataRate(RF24_250KBPS);
     radio.setPALevel(RF24_PA_MIN);
     radio.setCRCLength(RF24_CRC_16);
     radio.setAutoAck(true);
     radio.enableDynamicPayloads();
     radio.enableAckPayload();
-    radio.setRetries(3, 5);
+    radio.setRetries(5, 5);
     radio.openReadingPipe(1, AppConfig::RADIO_ADDRESS);
     radio.startListening();
 
-    RadioProtocol::UiTelemetryPacket initialTelemetry {};
-    initialTelemetry.magic = RadioProtocol::UI_TELEMETRY_MAGIC;
-    initialTelemetry.sequence = uiTelemetrySequence++;
-    radio.writeAckPayload(1, &initialTelemetry, sizeof(initialTelemetry));
+    commonAckQueued=false;altSent=altDiagSent=altGpsSent=false;
+    altGpsHaveSample=false;altGpsHead=0;
+    lastAltMs=lastAltSampleUs=lastAltDiagMs=0;
+    Telemetry::begin(writeCommonAck);
 
     state.initialized = true;
     state.linkActive = false;
     state.lastPacketTimeMs = millis();
+    powerLevel = powerTargetLevel = 0;
+    powerLastRcMs = state.lastPacketTimeMs;
+    powerLastSequence = 0;
+    powerHaveSequence = powerResetPulseSeen = false;
+    powerResetApplyPending = powerLastArmSwitch = false;
+    powerLastReadUs = micros();
+    resetPowerWindow(powerLastRcMs);
     return true;
 }
 
@@ -510,6 +495,8 @@ void RadioLink::update(
 )
 {
     if (!state.initialized) return;
+    rememberAltitudeGps(gps);
+    updatePowerSilence(millis());
     receivePackets(
         control,
         imuTuning,
@@ -525,6 +512,8 @@ void RadioLink::update(
         gps,
         mag
     );
+    applyPendingPower(altitude.armed, millis());
     updateLinkStatus(control, state);
     updatePacketRate(state);
 }
+

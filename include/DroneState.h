@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include "PowerMonitor.h"
+#include "RadioProtocol.h"
 #include "GpsParser.h"
 #include "Magnetometer.h"
 
@@ -79,7 +80,7 @@ struct MtfState
     uint32_t lastRangeUpdateMs = 0;
     uint32_t lastFlowUpdateMs = 0;
 
-    // Mốc micro giây và sequence giúp PositionController chỉ xử lý
+    // Mốc micro giây và sequence giúp NavigationMeasurements chỉ xử lý
     // đúng một lần cho mỗi mẫu flow MSP mới.
     uint32_t lastFlowUpdateUs = 0;
     uint32_t flowSequence = 0;
@@ -140,12 +141,12 @@ struct EscState
 
 struct PositionTuningState
 {
-    float Kp_Pos_XY = 0.45f;
-    float Kp_Vel_XY = 0.9f;
-    float Kp_Pilot_Vel_XY = 1.5f;
+    float Kp_Pos_XY = 0.6f;
+    float Kp_Vel_XY = 0.51f;
+    float Kp_Pilot_Vel_XY = 0.35f;
     float Ki_Vel_XY = 0.003f;
-    float Kd_Vel_XY = 0.004f;
-    float K_BRAKE_XY = 0.2f;
+    float Kd_Vel_XY = 0.001f;
+    float K_BRAKE_XY = 0.3f;
 
     uint32_t revision = 0;
     bool received = false;
@@ -153,17 +154,17 @@ struct PositionTuningState
 
 struct PidTuningState
 {
-    float rollRateKp = 1.6f;
+    float rollRateKp = 1.65f;
     float rollRateKi = 20.0f;
-    float rollRateKd = 0.025f;
-    float rollAngleKp = 4.0f;
+    float rollRateKd = 0.023f;
+    float rollAngleKp = 5.0f;
 
-    float pitchRateKp = 1.7f;
+    float pitchRateKp = 1.75f;
     float pitchRateKi = 20.0f;
-    float pitchRateKd = 0.023f;
-    float pitchAngleKp = 4.0f;
+    float pitchRateKd = 0.021f;
+    float pitchAngleKp = 5.0f;
 
-    float yawRateKp = 3.5f;
+    float yawRateKp = 5.5f;
     float yawRateKi = 10.0f;
 
     uint32_t revision = 0;
@@ -220,6 +221,10 @@ struct AltitudeControlState
     bool estimatorReady = false;
     bool altitudeHoldActive = false;
     bool stickWasActive = false;
+    // Centered Z stick: brake velocity first, then capture one altitude target.
+    bool altitudeBraking = false;
+    float altitudeBrakeQuietTimeS = 0.0f;
+    bool autoLandingActive = false; // Latched until DISARM; Z stick ignored.
 
     FlightPhase phase = FlightPhase::Disarmed;
 
@@ -242,10 +247,6 @@ struct AltitudeControlState
     float altitudeCorrectionUs = 0.0f;
     float velocityIntegralUs = 0.0f;
 
-    // Dữ liệu chạy ngầm của Kalman mới (chỉ dùng để test đồ thị)
-    float shadowAltitudeCm = 0.0f;
-    float shadowVelocityCms = 0.0f;
-
     uint32_t armGestureStartMs = 0;
     uint32_t landingStartMs = 0;
     uint32_t lastUpdateUs = 0;
@@ -265,16 +266,39 @@ enum class PositionPhase : uint8_t
 
 struct PositionControlState
 {
+    // Observation only. No debug value feeds flight control.
+    RadioProtocol::PositionDebugSnapshot positionDebug{};
+    bool debugValid = false, debugPending = false;
+    uint32_t debugSequence = 0, debugLastFusionUs = 0;
     bool initialized = false;
     bool requested = false;
     bool active = false;
     bool flowFresh = false;
     bool estimatorReady = false;
+    // Measured motion is independent of the POS enable switch.
+    bool observationValid = false;
+    uint32_t lastObservationUs = 0;
     bool yawPaused = false;
     bool braking = false;
     bool stickWasActive = false;
 
     PositionPhase phase = PositionPhase::Inactive;
+
+    // Shared GPS/MTF/IMU posterior. SI conversion is only at telemetry edges.
+    uint16_t fusionFlags=0,fusionSession=0,fusionMaxUpdateUs=0;
+    uint32_t fusionSampleMs=0,fusionFlowMs=0,fusionGpsMs=0,fusionGpsSequence=0,fusionDropped=0;
+    float fusionPositionSigmaCm=0,fusionVelocitySigmaCms=0;
+    float fusionMtfVX=0,fusionMtfVY=0,fusionGpsX=0,fusionGpsY=0,fusionGpsVX=0,fusionGpsVY=0;
+    float fusionFlowRatio=0,fusionGpsPosRatio=0,fusionGpsVelRatio=0;
+
+    uint16_t fusionReasons=0;
+    uint32_t fusionHeadingMs=0,fusionGpsSampleMs=0;
+    float fusionGpsHAccCm=0,fusionGpsSAccCms=0,fusionTrackVCms=0,fusionTrackPCm=0;
+    uint8_t fusionGpsFix=0,fusionGpsSats=0,fusionGpsAccepted=0;
+    uint8_t fusionFlowAcquire=0,fusionFlowBlend=0;
+    bool holdTargetValid=false,holdNeedsReengage=false,holdSuspended=false;
+    uint16_t holdTargetSession=0;
+    uint32_t holdSuspendedMs=0;
 
     // MSP motion_x/y, đơn vị cm/s@1m.
     float rawFlowX = 0.0f;

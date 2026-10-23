@@ -5,7 +5,6 @@
 namespace RadioLink
 {
     bool begin(RadioState& state);
-
     void update(
         ControlState& control,
         ImuTuningState& imuTuning,

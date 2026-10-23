@@ -22,6 +22,7 @@ namespace
     constexpr uint8_t REG_ODR      = 0x1D;
     constexpr uint8_t REG_CONFIG   = 0x1F;
     constexpr uint8_t REG_CALIB    = 0x31; // 21 bytes NVM Calibration
+    constexpr uint8_t STATUS_DATA_READY = 0x60; // bit 5: pressure, bit 6: temperature
 
     // Hệ số hiệu chuẩn (Calibration Coefficients) đọc từ NVM của chip
     float par_t1, par_t2, par_t3;
@@ -60,7 +61,6 @@ namespace
 
     constexpr uint32_t RECALIB_WAIT_MS = 250;
     constexpr uint16_t RECALIB_SAMPLES = 16;
-    constexpr uint32_t RECALIB_INTERVAL_MS = 25;
 
     void writeRegister(uint8_t reg, uint8_t val)
     {
@@ -260,6 +260,8 @@ namespace
 
 bool BarometerBMP388::begin(BarometerState& state)
 {
+    // No runtime sample has been published after this initialization yet.
+    state.lastUpdateMs = 0;
     SensorI2c::begin();
     delay(50);
 
@@ -352,46 +354,19 @@ bool BarometerBMP388::updateRecalibration(
     }
 
     // ---------------------------------------------------------
-    // 2. Lấy 1 mẫu mỗi 25 ms = 40 Hz
+    // 2. Count distinct DATA_READY samples from update(), not repeated reads.
+    // BMP is configured for 12.5Hz: 16 NEW samples need about 1.28 seconds.
     // ---------------------------------------------------------
-    if (
-        recalibrationLastSampleMs != 0 &&
-        static_cast<uint32_t>(
-            nowMs - recalibrationLastSampleMs
-        ) < RECALIB_INTERVAL_MS
-    )
+    if (!state.healthy || !state.lastUpdateMs ||
+        state.lastUpdateMs == recalibrationLastSampleMs ||
+        uint32_t(nowMs - state.lastUpdateMs) > 200 ||
+        int32_t(state.lastUpdateMs - (recalibrationStartMs + RECALIB_WAIT_MS)) < 0)
     {
         return false;
     }
 
-    recalibrationLastSampleMs = nowMs;
-
-    uint8_t data[6];
-
-    if (!readRegisters(REG_DATA_0, data, 6))
-    {
-        return false;
-    }
-
-    const uint32_t rawPress =
-        (static_cast<uint32_t>(data[2]) << 16) |
-        (static_cast<uint32_t>(data[1]) << 8) |
-        static_cast<uint32_t>(data[0]);
-
-    const uint32_t rawTemp =
-        (static_cast<uint32_t>(data[5]) << 16) |
-        (static_cast<uint32_t>(data[4]) << 8) |
-        static_cast<uint32_t>(data[3]);
-
-    float pressureHpa;
-    float temperatureC;
-
-    compensate(
-        rawPress,
-        rawTemp,
-        pressureHpa,
-        temperatureC
-    );
+    recalibrationLastSampleMs = state.lastUpdateMs;
+    const float pressureHpa = state.pressureRawHpa;
 
     if (
         pressureHpa > 300.0f &&
@@ -434,8 +409,23 @@ void BarometerBMP388::update(BarometerState& state)
     }
     lastReadMs = nowMs;
 
+    uint8_t status = 0;
+    if (!readRegisters(REG_STATUS, &status, 1))
+    {
+        state.healthy = false;
+        state.readFailTotal++;
+        state.readFailStreak++;
+        state.sclLevel = digitalRead(Pins::BMP_SCL);
+        state.sdaLevel = digitalRead(Pins::BMP_SDA);
+        return;
+    }
+
+    // Polling runs faster than the configured 12.5 Hz sensor ODR. Only a new
+    // pressure/temperature pair may advance the sample timestamp. Reading DATA
+    // clears these ready bits; a held register value is not another measurement.
+    if ((status & STATUS_DATA_READY) != STATUS_DATA_READY) return;
+
     uint8_t data[6];
-    // Đọc nhanh 6 byte dữ liệu qua I2C không ngáng đường CPU (Non-blocking)
     if (!readRegisters(REG_DATA_0, data, 6))
     {
         state.healthy = false;
@@ -446,19 +436,35 @@ void BarometerBMP388::update(BarometerState& state)
         return;
     }
 
-    state.readFailStreak = 0;
-    state.healthy = true;
-
     uint32_t rawPress = (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[1]) << 8) | static_cast<uint32_t>(data[0]);
     uint32_t rawTemp  = (static_cast<uint32_t>(data[5]) << 16) | (static_cast<uint32_t>(data[4]) << 8) | static_cast<uint32_t>(data[3]);
 
-    compensate(rawPress, rawTemp, state.pressureRawHpa, state.temperatureC);
+    float pressureHpa;
+    float temperatureC;
+    compensate(rawPress, rawTemp, pressureHpa, temperatureC);
+    const float altitudeCm = pressureToAltitudeCm(pressureHpa, state.pressureGroundHpa);
+    if (!isfinite(pressureHpa) || pressureHpa <= 300.0f || pressureHpa >= 1200.0f ||
+        !isfinite(temperatureC) || !isfinite(state.pressureGroundHpa) ||
+        state.pressureGroundHpa <= 0.0f || !isfinite(altitudeCm))
+    {
+        // Preserve the last good sample and its age on invalid compensation.
+        state.healthy = false;
+        return;
+    }
+
+    state.pressureRawHpa = pressureHpa;
+    state.temperatureC = temperatureC;
 
     // XÓA BỎ HÀM TÍNH TOÁN applyHampel() GÂY TRỄ 400ms
     // Truyền thẳng dữ liệu thô (Raw) vào hệ thống
     state.pressureHampelHpa = state.pressureRawHpa; 
     state.pressureFilteredHpa = state.pressureRawHpa; 
 
-    state.altitudeRawCm = pressureToAltitudeCm(state.pressureRawHpa, state.pressureGroundHpa);
-    state.altitudeFilteredCm = pressureToAltitudeCm(state.pressureFilteredHpa, state.pressureGroundHpa);
+    state.altitudeRawCm = altitudeCm;
+    state.altitudeFilteredCm = altitudeCm;
+    state.readFailStreak = 0;
+    state.healthy = true;
+    // Commit time only after publishing a complete valid new sample. Consumers
+    // use this to reject stale data and avoid fusing the same sample repeatedly.
+    state.lastUpdateMs = millis();
 }

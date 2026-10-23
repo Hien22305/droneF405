@@ -28,7 +28,7 @@ namespace
     // Hiệu chỉnh bằng wattmeter:
     // CURRENT_AMPS_PER_VOLT =
     //     I_thuc_te / (Vcur_khi_tai - Vcur_zero)
-    constexpr float CURRENT_AMPS_PER_VOLT = 100.0f;
+    constexpr float CURRENT_AMPS_PER_VOLT = 40.0f;
 
     constexpr uint16_t ZERO_CALIBRATION_SAMPLES = 300;
 

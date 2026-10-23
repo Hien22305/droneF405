@@ -10,19 +10,37 @@ Uart gpsSerial(Pins::GPS_RX, Pins::GPS_TX);
 HardwareSerial gpsSerial(Pins::GPS_RX, Pins::GPS_TX);
 #endif
 GpsParser parser;
+GpsAutoConfig config;
+GpsReader::RawSink rawSink=nullptr;
 }
+void GpsReader::setRawSink(RawSink sink){rawSink=sink;}
 void GpsReader::begin(GpsData& state) {
     parser = GpsParser{};
     state = parser.data;
     gpsSerial.begin(AppConfig::GPS_BAUD);
+    config.begin(millis());
 }
-void GpsReader::update(GpsData& state) {
+const GpsAutoConfig::Status& GpsReader::configStatus() { return config.status(); }
+void GpsReader::update(GpsData& state, bool allowConfiguration) {
     // Bound work per flight loop. Do not wait for a complete sentence.
     const uint32_t now = millis();
-    unsigned budget = 64;
-    while (budget-- && gpsSerial.available()) parser.feed(uint8_t(gpsSerial.read()), now);
+    unsigned budget = 128;
+    while (budget-- && gpsSerial.available()) {
+        const uint32_t previous=parser.data.sequence;
+        parser.feed(uint8_t(gpsSerial.read()), now);
+        if(rawSink&&parser.data.protocol==2&&parser.data.epochComplete&&parser.data.sequence!=previous)
+            rawSink(parser.data,now);
+    }
     parser.expire(now);
     state = parser.data;
+    config.update(parser, now, allowConfiguration);
+    // At most 16 bytes per loop, and only available UART TX-buffer capacity.
+    // Never flush(), delay(), or wait for an ACK in the flight loop.
+    unsigned sent = 0;
+    while (allowConfiguration && sent < 16 && config.txAvailable() && gpsSerial.availableForWrite() > 0) {
+        if (gpsSerial.write(config.txByte()) != 1) break;
+        config.txConsumed(now); ++sent;
+    }
 }
 uint16_t GpsReader::flags(const GpsData& g, uint32_t now) {
     using namespace RadioProtocol;
@@ -39,6 +57,9 @@ uint16_t GpsReader::flags(const GpsData& g, uint32_t now) {
         if (g.altitudeValid && fresh(g.altitudeMs)) f |= GPS_ALTITUDE;
         if (g.velocityValid && fresh(g.velocityMs)) f |= GPS_SPEED;
         if (g.courseValid && fresh(g.velocityMs)) f |= GPS_COURSE;
+        if (g.protocol==2 && g.velocity3d && fresh(g.velocityMs)) f |= GPS_NED_VELOCITY;
+        if (g.protocol==2 && g.accuracyValid && fresh(g.positionMs) && fresh(g.velocityMs))
+            f |= GPS_ACCURACY;
     }
     return f;
 }
