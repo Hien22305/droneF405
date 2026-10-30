@@ -603,7 +603,7 @@ void PositionController::update(const ControlState& control,const ImuState& imu,
         state.holdTargetValid=false;state.holdSuspended=false;}
     state.requested=control.positionHoldEnabled;
     const bool canControl=altitude.armed&&altitude.pilotControlEnabled&&altitude.altitudeHoldActive&&
-        !altitude.altitudeDegraded&&e.xyValid&&imu.healthy&&uint32_t(micros()-imu.lastUpdateUs)<10000;
+        !altitude.altitudeDegraded&&e.xyValid&&imu.rawHealthy&&imu.attitudeHealthy&&imu.healthy&&uint32_t(micros()-imu.lastUpdateUs)<10000;
     if(!altitude.armed){takeoffHoldPending=true;state.holdTargetValid=false;}
     const bool takeoffStart=takeoffHoldPending&&canControl&&state.requested;
     if(canControl)takeoffHoldPending=false;

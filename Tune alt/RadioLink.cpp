@@ -186,7 +186,7 @@ namespace
         const MagData& mag
     )
     {
-        bool gotValidPacket = false;
+        uint8_t validPackets = 0;
 
         uint8_t budget=6;
         while (budget-- && radio.available())
@@ -220,7 +220,7 @@ namespace
 
                 updateTargets(control);
                 updatePacketStatistics(packet.sequence, state);
-                gotValidPacket = true;
+                ++validPackets;
             }
             else if (payloadSize == sizeof(RadioProtocol::PidConfigPacket))
             {
@@ -234,7 +234,7 @@ namespace
                     RadioProtocol::PidConfigPacket p {};
                     memcpy(&p, raw, sizeof(p));
                     if (!altitude.armed && !control.armSwitchEnabled) {
-                        ParameterManager::applyPidPacket(p,pidTuning);Telemetry::requestPidAck();gotValidPacket=true;
+                        ParameterManager::applyPidPacket(p,pidTuning);Telemetry::requestPidAck();++validPackets;
                     }
                 }
                 else if (magic == RadioProtocol::POSITION_CONFIG_MAGIC)
@@ -245,7 +245,20 @@ namespace
                         ParameterManager::applyPositionPacket(p, positionTuning))
                     {
                         Telemetry::requestPositionAck();
-                        gotValidPacket = true;
+                        ++validPackets;
+                    }
+                }
+                else if (magic == RadioProtocol::ALT_CONFIG_MAGIC)
+                {
+                    RadioProtocol::AltitudeConfigPacket p {};
+                    memcpy(&p, raw, sizeof(p));
+                    // Apply and acknowledge only a validated packet while
+                    // disarmed with the physical arm switch disabled.
+                    if (!altitude.armed && !control.armSwitchEnabled &&
+                        ParameterManager::applyAltitudePacket(p))
+                    {
+                        Telemetry::requestAltitudeAck();
+                        ++validPackets;
                     }
                 }
             }
@@ -256,11 +269,14 @@ namespace
             }
         }
 
-        if (gotValidPacket)
+        if (validPackets)
         {
             state.lastPacketTimeMs = millis();
             state.linkActive = true;
-            Telemetry::update(power,imu,mtf,altitude,position,pidTuning,positionTuning,esc,gps,mag);
+            // One scheduling opportunity per valid packet, not per drain
+            // batch. NRF FIFO is three deep; the receive budget remains six.
+            for(uint8_t n=0;n<validPackets;++n)
+                Telemetry::update(power,imu,mtf,altitude,position,pidTuning,positionTuning,esc,gps,mag);
         }
     }
     void updateLinkStatus(ControlState& control, RadioState& state)
@@ -309,7 +325,7 @@ bool RadioLink::begin(RadioState& state)
 
     Telemetry::begin([](uint8_t pipe,const void* data,uint8_t len)->bool{
         return radio.writeAckPayload(pipe,data,len);
-    });
+    },Telemetry::Profile::Altitude);
 
     state.initialized = true;
     state.linkActive = false;

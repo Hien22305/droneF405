@@ -12,7 +12,7 @@ constexpr unsigned RECOVERY_STABLE_US=1000000;
 constexpr bool USE_COMPASS_HEADING=true;
 constexpr unsigned HEADING_COAST_US=1500000,HEADING_ACQUIRE_US=200000;
 constexpr float HEADING_ACQUIRE_SPREAD_DEG=5,HEADING_GATE_DEG=30,HEADING_STD_DEG=8;
-constexpr unsigned GPS_POS_INTERVAL_US=500000,GPS_POS_VALID_US=1200000,GPS_VEL_VALID_US=600000;
+constexpr unsigned GPS_POS_INTERVAL_US=100000,GPS_POS_VALID_US=1200000,GPS_VEL_VALID_US=1000000;
 // If true, the nose MUST point at INITIAL_TRUE_HEADING_DEG at power-on.
 // Keep the craft still through IMU startup calibration. GPS aiding is disabled
 // while false unless automatic compass alignment is valid; FLOW remains available.
@@ -30,9 +30,17 @@ constexpr unsigned MAX_UPDATE_US=1200;
 constexpr unsigned MAX_SCALAR_UPDATES_PER_TICK=6;
 constexpr unsigned GROUND_INTERVAL_US=100000;
 constexpr float BARO_STD_M=.15f, RANGE_STD_M=.05f;
-// First comparison changes only adaptive R. Keep the existing 5-sigma gate;
-// tuning this independently avoids changing confidence and rejection at once.
-constexpr float BARO_GATE_SIGMA=3.0f;
+// Smooth, sample-time motion scheduling. Gate is a rejection threshold,
+// independent of the adaptive measurement variance below.
+constexpr float BARO_GATE_SIGMA=2.0f; // quiet minimum / robust soft threshold
+constexpr float BARO_GATE_MAX_SIGMA=5.0f;
+constexpr float BARO_GATE_RISE_S=.08f,BARO_GATE_FALL_S=1.0f;
+constexpr float BARO_MOTION_ACCEL_MPS2=2.0f,BARO_MOTION_RATE_RADS=1.0f;
+constexpr float BARO_MOTION_SPEED_MPS=1.5f,BARO_MOTION_VZ_MPS=.8f;
+constexpr float BARO_MAX_Z_CORRECTION_M=.08f,BARO_MAX_VZ_CORRECTION_MPS=.15f;
+// Range discontinuities are handled as terrain candidates, never an in-flight Z reset.
+constexpr float TERRAIN_STEP_M=.12f;
+constexpr unsigned TERRAIN_CONFIRM_MS=200;
 constexpr bool BARO_ADAPTIVE_ENABLED=true;
 // Port of the old 4-state filter's EWMA in SI units. Alpha is per distinct
 // fused barometer sample (~12.5 Hz), never per 500 Hz IMU tick.
@@ -62,7 +70,7 @@ static_assert(FUSION_LAG_US<175000,"Static IMU queue capacity exceeded");
 static_assert(MAX_SCALAR_UPDATES_PER_TICK>=6,"GPS and ground updates require six scalar slots");
 static_assert(INITIAL_TRUE_HEADING_DEG>=0&&INITIAL_TRUE_HEADING_DEG<360,"Initial heading must be in [0,360)");
 static_assert(GYRO_NOISE>0&&ACCEL_NOISE>0&&RANGE_STD_M>0&&BARO_STD_M>0,"Noise standard deviations must be positive");
-static_assert(BARO_GATE_SIGMA>0&&BARO_GATE_SIGMA<100,"Invalid barometer gate");
+static_assert(BARO_GATE_SIGMA>0&&BARO_GATE_MAX_SIGMA>=BARO_GATE_SIGMA&&BARO_GATE_MAX_SIGMA<=5,"Invalid barometer gate range");
 static_assert(BARO_ADAPTIVE_ALPHA>0&&BARO_ADAPTIVE_ALPHA<=1,"Invalid barometer EWMA alpha");
 static_assert(BARO_ADAPTIVE_MIN_SIGMA_M>=0&&BARO_ADAPTIVE_HIGH_SIGMA_M>BARO_ADAPTIVE_MIN_SIGMA_M,"Invalid adaptive barometer thresholds");
 static_assert(BARO_ADAPTIVE_MAX_VARIANCE_SCALE>=1&&BARO_ADAPTIVE_MAX_VARIANCE_SCALE<=100,"Invalid adaptive barometer scale");

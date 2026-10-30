@@ -306,7 +306,7 @@ namespace RadioProtocol
     // accepted bit0=Z accepted, bit1=Vz accepted for this consumed epoch.
     // Missing signed values use INT32_MIN/INT16_MIN; missing accuracy UINT16_MAX.
     constexpr uint16_t ALT_GPS_DIAG_MARKER=0xA917U;
-    constexpr uint8_t ALT_UDP_FIELD_COUNT=48;
+    constexpr uint8_t ALT_UDP_FIELD_COUNT=67;
     struct PosFusionDiag {
         uint32_t magic,fcMs;
         uint8_t gpsPosRatio100,gpsVelRatio100,flowRatio100,flowAcquireCount;
@@ -409,6 +409,26 @@ namespace RadioProtocol
     static_assert(sizeof(GpsTuneTelemetry)==96,"KTF1 compact body size");
     static_assert(sizeof(GpsDebugTelemetry)==72,"KDB1 compact body size");
     static_assert(sizeof(CompactTelemetryFragment)==32,"Compact ACK max size");
+
+    // AFD1: one immutable barometer event in SI units, 4 x 24-byte ACK parts.
+    // Fields 49..67 in ALT UDP. Supporting measurement/innovation/status are
+    // carried too, so they can be logged from this SAME event, not a newer PFD2.
+    constexpr uint32_t ALT_FUSION_DEBUG_MAGIC=0x41464431UL;
+    constexpr uint8_t ALT_FUSION_DEBUG_PARTS=4;
+    constexpr uint32_t ALT_FUSION_DEBUG_TRANSFER_MS=250;
+    constexpr uint32_t ALT_FUSION_DEBUG_FRESH_MS=500;
+    struct AltitudeFusionDebug {
+        float before[3],after[3],delayedOutput[2],gain[3],variance[3];
+        float accelerationZ,accelBiasZ;
+        uint32_t sampleUs,coreUs,sequence,captureMs;
+        float measurementM,innovationM,testRatio;
+        uint16_t intervalMs;
+        uint8_t status,predictionValid;
+    };
+    static_assert(sizeof(AltitudeFusionDebug)==96,"AFD1 snapshot size");
+    static_assert(sizeof(AltitudeFusionDebug)==ALT_FUSION_DEBUG_PARTS*COMPACT_PART_BYTES,
+                  "AFD1 fragment count");
+
     static_assert(sizeof(PidConfigAckPacket)==32,"PID ACK size");
     // POS1 is independent of IMU1: TFT/status consumers retain their old data.
     constexpr uint32_t POSITION_TUNE_MAGIC = 0x504F5331UL; // POS1

@@ -6,7 +6,7 @@ namespace CalibrationConfig {
     constexpr float GYRO_FLOW_COMPENSATION_GAIN_X = 0.057f;
     constexpr float GYRO_FLOW_COMPENSATION_GAIN_Y = 0.054f;
     constexpr float GYRO_FLOW_COMPENSATION_GAIN_YAW_X = -0.00030f;
-    constexpr float GYRO_FLOW_COMPENSATION_GAIN_YAW_Y = -0.00035f;
+    constexpr float GYRO_FLOW_COMPENSATION_GAIN_YAW_Y = -0.00032f;
     constexpr float MTF_OFFSET_X_CM = 0.0f;
     constexpr float MTF_OFFSET_Y_CM = 0.0f;
     constexpr uint32_t GYRO_COMPENSATION_DELAY_US = 24000U;

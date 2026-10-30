@@ -9,12 +9,21 @@
 #include "FusionStatus.h"
 #include "NavigationEstimator.h"
 #include "AppConfig.h"
+// Defined by the existing main.cpp. Read-only telemetry access to the actual
+// received RC command; do not substitute a limited/autoland PID setpoint.
+extern DroneState droneState;
 namespace {
+Telemetry::Profile logProfile=Telemetry::Profile::Position;
 Telemetry::AckWriter send=nullptr;
 uint8_t uiTelemetrySequence=0,tuneTelemetrySequence=0;
 uint32_t lastImuQueuedMs=0,lastUiQueuedMs=0;
 bool haveQueuedImu=false,haveQueuedUi=false,queuePositionConfigAckNext=false,queuePidConfigAckNext=false;
 bool queueAltitudeConfigAckNext=false;
+uint32_t lastAltitudeLogMs=0;
+bool haveQueuedAltitudeLog=false;
+// Bound optional traffic to available RC exchanges. Immutable AFD1 bursts
+// may briefly defer display packets, always within their existing freshness TTL.
+uint16_t exchangeRate=100;
 bool queueAltitudeConfigAck(){
     auto packet=AltitudeController::tuning();
     if(!packet.revision)return false;
@@ -73,6 +82,168 @@ bool queuePidConfigAck(const PidTuningState&);
         p.baroAgeMs=sensorAge(m.fcMs,m.baroMs,(m.flags&MOTION_BARO_VALID)!=0);
         p.headingAgeMs=sensorAge(m.fcMs,m.headingMs,(m.flags&MOTION_HEADING_VALID)!=0);
         return send(1,&p,sizeof(p));
+    }
+    // ALT11 is the controller UDP stream's required anchor packet. Keep the
+    // existing wire layout and scales; unavailable values use INT16_MIN.
+    bool queueAltitudeLog(const ImuState& imu,const MtfState& mtf,
+                          const AltitudeControlState& alt) {
+        using namespace RadioProtocol;
+        const uint32_t now=millis(),us=micros();
+        const uint32_t period=exchangeRate>=70?100U:exchangeRate>=40?150U:250U;
+        if(haveQueuedAltitudeLog&&uint32_t(now-lastAltitudeLogMs)<period)return false;
+        const bool est=altitudeValid(alt,us);
+        const bool im=imuValid(imu,us);
+        const float tiltCos=im?cosf(imu.rollDeg*PI/180.0f)*cosf(imu.pitchDeg*PI/180.0f):NAN;
+        const bool laser=im&&mtf.initialized&&mtf.rangeHealthy&&mtf.rangeQuality>=25&&
+            uint32_t(now-mtf.lastRangeUpdateMs)<150U&&
+            mtf.distanceMm>=20&&mtf.distanceMm<=6000&&
+            tiltCos>=.7f;
+        const auto& motion=MotionMonitor::state();
+        const bool baro=(motion.flags&MOTION_BARO_VALID)&&uint32_t(now-motion.baroMs)<200U;
+        AltTunePacket p{};p.magic=ALT_TUNE_MAGIC;p.fcMs=now;
+        const float values[11]={laser?mtf.distanceMm*.1f*tiltCos:NAN,
+            est?alt.altitudeEstimateCm:NAN,est?alt.targetAltitudeCm:NAN,
+            est?alt.verticalVelocityCms:NAN,est?alt.targetVelocitySmoothedCms:NAN,
+            im?imu.accZMps2*100.0f:NAN,
+            alt.initialized?alt.baseThrottleUs:NAN,alt.initialized?alt.hoverThrottleUs:NAN,
+            est?alt.altitudeCorrectionUs:NAN,est?alt.velocityIntegralUs:NAN,
+            baro?alt.baroAltitudeCm:NAN};
+        const float scales[11]={10,10,10,10,10,1,1,1,10,10,10};
+        for(uint8_t i=0;i<11;++i)
+            p.values[i]=fits16(values[i],scales[i])?
+                int16_t(lroundf(values[i]*scales[i])):INT16_MIN;
+        p.flags=(alt.armed?1:0)|(alt.altitudeHoldActive?2:0)|(laser?4:0)|(baro?8:0);
+        if(!send(1,&p,sizeof(p)))return false;
+        lastAltitudeLogMs=now;haveQueuedAltitudeLog=true;return true;
+    }
+    int16_t altitudeI16(float value,float scale=1.0f) {
+        return fits16(value,scale)?int16_t(lroundf(value*scale)):INT16_MIN;
+    }
+    uint16_t altitudeU16(float value) {
+        return isfinite(value)&&value>=0&&value<=65534?
+            uint16_t(lroundf(value)):UINT16_MAX;
+    }
+    uint16_t altitudeAge(uint32_t us,uint32_t sampleUs) {
+        return sampleUs?altitudeU16(float(uint32_t(us-sampleUs))*.001f):UINT16_MAX;
+    }
+    bool altitudeBaroLive(uint32_t now) {
+        const auto& m=MotionMonitor::state();
+        return (m.flags&RadioProtocol::MOTION_BARO_VALID)&&uint32_t(now-m.baroMs)<200U;
+    }
+    uint32_t lastAltitudeDiagMs=0,lastAltitudeHealthMs=0;
+    bool haveAltitudeDiag=false,haveAltitudeHealth=false;
+    uint8_t altitudeLogTurn=0;
+    bool queueAltitudeDiag(const MtfState& mtf,const AltitudeControlState& alt) {
+        using namespace RadioProtocol;
+        const uint32_t now=millis(),us=micros();
+        const uint32_t period=exchangeRate>=70?150U:exchangeRate>=40?250U:400U;
+        if(haveAltitudeDiag&&uint32_t(now-lastAltitudeDiagMs)<period)return false;
+        const auto& e=NavigationEstimator::output();
+        const auto d=NavigationEstimator::altitudeDiagnostics(us);
+        const bool live=e.sampleUs&&e.healthy&&uint32_t(us-e.sampleUs)<100000U;
+        PosFusionDiag p{};p.magic=POS_FUSION_DIAG_MAGIC;p.fcMs=now;
+        p.gpsPosRatio100=live&&altitudeBaroLive(now)&&!isnan(e.baroRatio)&&e.baroRatio>=0?
+            uint8_t(fminf(254.0f,roundf(e.baroRatio*100.0f))):255;
+        p.gpsVelRatio100=d.status;
+        p.flowRatio100=(e.ready?1:0)|(e.healthy?2:0)|(e.heightValid?4:0)|
+            ((e.rangeUs&&uint32_t(us-e.rangeUs)<350000U)?8:0)|(alt.altitudeDegraded?16:0);
+        p.flowAcquireCount=mtf.rangeQuality;
+        p.accelBiasCms2[0]=altitudeI16(live?e.nominal.ba[2]*100.0f:NAN,10);
+        p.accelBiasCms2[1]=altitudeI16(live?e.nominal.baroBias*100.0f:NAN,10);
+        p.imuAccelCms2[0]=altitudeI16(d.baroSampleUs?d.baroMeasurementM*100.0f:NAN,10);
+        p.imuAccelCms2[1]=altitudeI16(d.baroSampleUs?d.baroInnovationM*100.0f:NAN,10);
+        p.trackingPositionCm=uint16_t(altitudeI16(live&&d.correctionsValid?d.positionCorrectionMps*100.0f:NAN,10));
+        p.trackingVelocityCms=uint16_t(altitudeI16(live&&d.correctionsValid?d.velocityCorrectionMps2*100.0f:NAN,10));
+        p.headingAgeMs=altitudeAge(us,d.baroSampleUs);
+        const auto& m=MotionMonitor::state();
+        p.dropped=altitudeBaroLive(now)?altitudeU16(float(uint32_t(now-m.baroMs))):UINT16_MAX;
+        p.maxUpdateUs=d.baroSampleUs?d.baroIntervalMs:UINT16_MAX;
+        p.flowBlendPercent=0xA8;p.positionSigmaDm=uint8_t(alt.phase);
+        if(!send(1,&p,sizeof(p)))return false;
+        NavigationEstimator::altitudeDiagnosticsQueued(us);
+        haveAltitudeDiag=true;lastAltitudeDiagMs=now;return true;
+    }
+    bool queueAltitudeHealth() {
+        using namespace RadioProtocol;
+        const uint32_t now=millis(),us=micros();
+        const uint32_t period=exchangeRate>=70?150U:exchangeRate>=40?250U:400U;
+        if(haveAltitudeHealth&&uint32_t(now-lastAltitudeHealthMs)<period)return false;
+        const auto& e=NavigationEstimator::output();
+        const auto d=NavigationEstimator::altitudeDiagnostics(us);
+        const bool fresh=e.sampleUs&&uint32_t(us-e.sampleUs)<100000U;
+        PosFusionGps p{};p.magic=POS_FUSION_GPS_MAGIC;p.sampleMs=now;
+        p.hAccCm=ALT_GPS_DIAG_MARKER;p.fixType=5; // ALT health revision, not GPS fix
+        p.sequence=d.baroHeightAcceptedUs?uint32_t(us-d.baroHeightAcceptedUs)/1000U:UINT32_MAX;
+        p.sAccCms10=altitudeAge(us,e.rangeUs);
+        const uint16_t sigmaZ=altitudeU16(fresh?e.heightSigma*1000.0f:NAN);
+        const uint16_t sigmaVz=altitudeU16(fresh?e.verticalVelocitySigma*1000.0f:NAN);
+        const uint32_t packed=uint32_t(sigmaZ)|(uint32_t(sigmaVz)<<16);
+        memcpy(&p.positionCm[0],&packed,sizeof(packed));
+        p.positionCm[1]=e.heightUs?int32_t(uint32_t(us-e.heightUs)/1000U):INT32_MIN;
+        p.satellites=e.heightInvalidReasons|(!fresh?128:0);
+        p.velocityCms10[0]=droneState.control.throttleCommand;
+        p.velocityCms10[1]=altitudeI16(fresh?e.acceleration[2]*100.0f:NAN,10);
+        p.sourceAge8Ms=0;p.accepted=0;
+        if(!send(1,&p,sizeof(p)))return false;
+        haveAltitudeHealth=true;lastAltitudeHealthMs=now;return true;
+    }
+    RadioProtocol::AltitudeFusionDebug altitudeEvent{};
+    uint32_t lastAltitudeEventMs=0,lastAltitudeEventSequence=0;
+    uint16_t altitudeEventId=0;
+    uint8_t altitudeEventPart=RadioProtocol::ALT_FUSION_DEBUG_PARTS;
+    bool haveAltitudeEvent=false;
+    bool queueAltitudeEvent() {
+        using namespace RadioProtocol;
+        const uint32_t now=millis();
+        if(altitudeEventPart<ALT_FUSION_DEBUG_PARTS&&
+           uint32_t(now-altitudeEvent.captureMs)>=ALT_FUSION_DEBUG_TRANSFER_MS)
+            altitudeEventPart=ALT_FUSION_DEBUG_PARTS;
+        if(altitudeEventPart>=ALT_FUSION_DEBUG_PARTS) {
+            if(exchangeRate<25)return false;
+            const uint32_t period=exchangeRate>=70?200U:exchangeRate>=50?350U:
+                exchangeRate>=35?500U:1000U;
+            const auto& d=NavigationEstimator::altitudeFusionDiagnostics();
+            if(!d.sequence||(haveAltitudeEvent&&
+               (d.sequence==lastAltitudeEventSequence||uint32_t(now-lastAltitudeEventMs)<period))||
+               // Start only from a recent event, leaving time for all four fragments.
+               uint32_t(now-d.captureMs)>=60U)return false;
+            // Copy each named field into the wire type; never reinterpret a
+            // potentially different compiler layout of the estimator struct.
+            for(unsigned i=0;i<3;++i){altitudeEvent.before[i]=d.before[i];altitudeEvent.after[i]=d.after[i];
+                altitudeEvent.gain[i]=d.gain[i];altitudeEvent.variance[i]=d.variance[i];}
+            for(unsigned i=0;i<2;++i)altitudeEvent.delayedOutput[i]=d.delayedOutput[i];
+            altitudeEvent.accelerationZ=d.accelerationZ;altitudeEvent.accelBiasZ=d.accelBiasZ;
+            altitudeEvent.sampleUs=d.sampleUs;altitudeEvent.coreUs=d.coreUs;
+            altitudeEvent.sequence=d.sequence;altitudeEvent.captureMs=d.captureMs;
+            altitudeEvent.measurementM=d.measurementM;altitudeEvent.innovationM=d.innovationM;
+            altitudeEvent.testRatio=d.testRatio;altitudeEvent.intervalMs=d.intervalMs;
+            altitudeEvent.status=d.status;altitudeEvent.predictionValid=d.predictionValid;
+            ++altitudeEventId;altitudeEventPart=0;
+        }
+        CompactTelemetryFragment p{};p.magic=ALT_FUSION_DEBUG_MAGIC;
+        p.snapshotId=altitudeEventId;p.part=altitudeEventPart;
+        p.age8Ms=uint8_t((uint32_t(now-altitudeEvent.captureMs)+7U)/8U);
+        memcpy(p.payload,reinterpret_cast<const uint8_t*>(&altitudeEvent)+
+            unsigned(altitudeEventPart)*COMPACT_PART_BYTES,COMPACT_PART_BYTES);
+        if(!send(1,&p,sizeof(p)))return false;
+        if(altitudeEventPart==0){haveAltitudeEvent=true;lastAltitudeEventMs=now;
+            lastAltitudeEventSequence=altitudeEvent.sequence;}
+        ++altitudeEventPart;return true;
+    }
+    bool queueAltitudeProfile(const ImuState& imu,const MtfState& mtf,const AltitudeControlState& alt) {
+        // Finish the immutable event before other ALT packets. UI/IMU and
+        // tuning ACK deadlines are still checked by the caller first.
+        if(altitudeEventPart<RadioProtocol::ALT_FUSION_DEBUG_PARTS&&queueAltitudeEvent())return true;
+        // Round robin prevents the base packet or diagnostics from starving
+        // the four immutable fusion fragments on a constrained ACK link.
+        for(unsigned attempt=0;attempt<4;++attempt) {
+            const uint8_t turn=altitudeLogTurn;
+            altitudeLogTurn=uint8_t((altitudeLogTurn+1)%4);
+            const bool ok=turn==0?queueAltitudeLog(imu,mtf,alt):turn==1?queueAltitudeDiag(mtf,alt):
+                turn==2?queueAltitudeHealth():queueAltitudeEvent();
+            if(ok)return true;
+        }
+        return false;
     }
     bool queueUiTelemetry(const PowerState& power, const ImuState& imu,
         const MtfState& mtf, const AltitudeControlState& altitude,
@@ -242,7 +413,6 @@ bool queuePidConfigAck(const PidTuningState&);
         return uint16_t(lroundf(v*scale));
     }
     uint32_t rateWindowMs=0,rateWindowCount=0;
-    uint16_t exchangeRate=100;
     bool rateWindowActive=false;
 
     void observeExchange(uint32_t now) {
@@ -352,7 +522,7 @@ bool queuePidConfigAck(const PidTuningState&);
     }
     bool queueFusionDiag(const PositionControlState& pos){
         using namespace RadioProtocol;const uint32_t now=millis();
-        const uint32_t period=exchangeRate>=85?500U:exchangeRate>=45?1000U:3000U;
+        const uint32_t period=exchangeRate>=70?200U:exchangeRate>=40?500U:1000U;
         if(diagSent&&uint32_t(now-lastDiagMs)<period)return false;
         PosFusionDiag p{};p.magic=POS_FUSION_DIAG_MAGIC;p.fcMs=now;
         p.gpsPosRatio100=compact8(pos.fusionGpsSampleMs?pos.fusionGpsPosRatio:NAN,100);p.gpsVelRatio100=compact8(pos.fusionGpsSampleMs?pos.fusionGpsVelRatio:NAN,100);
@@ -371,6 +541,25 @@ bool queuePidConfigAck(const PidTuningState&);
         const PositionControlState& position,const PidTuningState& pid,const PositionTuningState& tuning,
         const EscState& /*esc*/,const GpsData& gps,const MagData& /*mag*/) {
         const uint32_t now=millis();observeExchange(now);
+        // Complete an immutable four-part event before it times out. Do not
+        // extend TFT/IMU TTLs: these guards bound the temporary deferral.
+        if(logProfile==Telemetry::Profile::Altitude&&
+           altitudeEventPart<RadioProtocol::ALT_FUSION_DEBUG_PARTS) {
+            if(!haveQueuedUi||uint32_t(now-lastUiQueuedMs)>=140U) {
+                if(queueUiTelemetry(power,imu,mtf,altitude,position,gps)) {
+                    lastUiQueuedMs=now;haveQueuedUi=true;
+                } return;
+            }
+            if(!haveQueuedImu||uint32_t(now-lastImuQueuedMs)>=150U) {
+                if(queueTuneTelemetry(imu,mtf,altitude,position)) {
+                    lastImuQueuedMs=now;haveQueuedImu=true;
+                } return;
+            }
+            if(!haveQueuedMotion||uint32_t(now-lastMotionQueuedMs)>=240U) {
+                if(queueMotionTelemetry()) {lastMotionQueuedMs=now;haveQueuedMotion=true;return;}
+            }
+            if(queueAltitudeEvent())return;
+        }
         // On a slow/lossy link retry ageing IMU before optional telemetry.
         // This only takes priority while UI age still has ample TTL margin.
         const bool imuUrgent=haveQueuedImu&&uint32_t(now-lastImuQueuedMs)>=180U&&
@@ -378,22 +567,36 @@ bool queuePidConfigAck(const PidTuningState&);
         if(imuUrgent) {
             if(queueTuneTelemetry(imu,mtf,altitude,position)) {lastImuQueuedMs=now;haveQueuedImu=true;} return;
         }
+        // Preserve the original common display deadlines before optional
+        // logging AND configuration ACK retries. A pending ACK must never
+        // monopolize the slots needed by UI, IMU or MOT1.
         if(!haveQueuedUi||uint32_t(now-lastUiQueuedMs)>=100U) {
             if(queueUiTelemetry(power,imu,mtf,altitude,position,gps)) {lastUiQueuedMs=now;haveQueuedUi=true;} return;
         }
         if(!haveQueuedImu||uint32_t(now-lastImuQueuedMs)>=100U) {
             if(queueTuneTelemetry(imu,mtf,altitude,position)) {lastImuQueuedMs=now;haveQueuedImu=true;} return;
         }
+        // MOT1 owns TFT horizontal speed, distance and heading. Give its
+        // 200 ms deadline priority over optional ALT/POS diagnostics, even
+        // while a four-part ALT event is pending. Do not advance on failure.
         if(!haveQueuedMotion||uint32_t(now-lastMotionQueuedMs)>=200U) {
             if(queueMotionTelemetry()){lastMotionQueuedMs=now;haveQueuedMotion=true;return;}
         }
-        // Successful PID acknowledgement uses the actual applied gains.
-        if(queuePidConfigAckNext) {if(queuePidConfigAck(pid))queuePidConfigAckNext=false;return;}
-        if(queueAltitudeConfigAckNext){if(queueAltitudeConfigAck())queueAltitudeConfigAckNext=false;return;}
-        if(queuePositionConfigAckNext) return; // receivePackets services POS ACK after UI deadlines
+        // Applied tuning ACKs get the next free slot, ahead of debug traffic.
+        if(queuePidConfigAckNext&&queuePidConfigAck(pid)) {queuePidConfigAckNext=false;return;}
+        if(queueAltitudeConfigAckNext&&queueAltitudeConfigAck()){queueAltitudeConfigAckNext=false;return;}
+        if(queuePositionConfigAckNext&&queuePositionConfigAck(tuning)){
+            queuePositionConfigAckNext=false;return;
+        }
+        if(logProfile==Telemetry::Profile::Altitude&&queueAltitudeProfile(imu,mtf,altitude))return;
+        // ALT reuses PFD2/PGR2 slots. Never interleave POS bodies with ALT
+        // bodies of the same magic or the receiver will overwrite the data.
+        if(logProfile==Telemetry::Profile::Altitude)return;
+        // Reserve a bounded diagnostic slot; fast/raw traffic must not
+        // postpone the FLOW rejection/bias snapshot indefinitely.
+        if(queueFusionDiag(position))return;
         if(queueFast(imu,mtf,altitude,position))return;
         if(queueRawGps(position))return;
-        if(queueFusionDiag(position))return;
         const uint32_t appliedPeriod=exchangeRate>=60?1000U:2000U;
         if(!appliedSent||uint32_t(now-lastAppliedMs)>=appliedPeriod){
             if(queuePositionConfigAck(tuning)){appliedSent=true;lastAppliedMs=now;}return;
@@ -433,8 +636,14 @@ bool queuePidConfigAck(const PidTuningState&);
         return send(1, &p, sizeof(p));
     }
 }
-void Telemetry::begin(AckWriter writer){
+void Telemetry::begin(AckWriter writer,Profile profile){
     send=writer;
+    logProfile=profile;
+    haveQueuedAltitudeLog=false;lastAltitudeLogMs=0;
+    haveQueuedMotion=false;lastMotionQueuedMs=0;
+    haveAltitudeDiag=haveAltitudeHealth=haveAltitudeEvent=false;
+    lastAltitudeDiagMs=lastAltitudeHealthMs=lastAltitudeEventMs=lastAltitudeEventSequence=0;
+    altitudeLogTurn=0;altitudeEventId=0;altitudeEventPart=RadioProtocol::ALT_FUSION_DEBUG_PARTS;
     RadioProtocol::UiTelemetryPacket initial{};initial.magic=RadioProtocol::UI_TELEMETRY_MAGIC;
     initial.sequence=uiTelemetrySequence++;
     if(send)send(1,&initial,sizeof(initial));
@@ -447,10 +656,7 @@ void Telemetry::update(const PowerState& power,const ImuState& imu,const MtfStat
     const PidTuningState& pid,const PositionTuningState& tuning,const EscState& esc,
     const GpsData& gps,const MagData& mag){
     if(!send)return;
-    const uint32_t now=millis();
-    const bool uiDue=!haveQueuedUi||uint32_t(now-lastUiQueuedMs)>=100;
-    const bool imuDue=!haveQueuedImu||uint32_t(now-lastImuQueuedMs)>=100;
-    if(!uiDue&&!imuDue&&queuePositionConfigAckNext&&!queuePidConfigAckNext&&!queueAltitudeConfigAckNext){
-        if(queuePositionConfigAck(tuning))queuePositionConfigAckNext=false;
-    }else queueTelemetry(power,imu,mtf,altitude,position,pid,tuning,esc,gps,mag);
+    // Every packet class uses one scheduler. The old POS-ACK shortcut
+    // bypassed the MOT1 deadline (and exchange-rate accounting) on retries.
+    queueTelemetry(power,imu,mtf,altitude,position,pid,tuning,esc,gps,mag);
 }

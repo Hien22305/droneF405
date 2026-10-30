@@ -29,6 +29,10 @@ namespace
     constexpr float MAX_VALID_DT_S = 0.006f;
 
     uint32_t lastProcessedImuUs = 0;
+    bool previousPositionActive=false,xyCommandInitialized=false,xyHandover=false;
+    float lastCommandedRoll=0,lastCommandedPitch=0;
+    // Applies ONLY across POS/manual mode transitions, not normal flight commands.
+    constexpr float XY_HANDOVER_RATE_DPS=120.0f;
 
     float previousGyroRollDps = 0.0f;
     float previousGyroPitchDps = 0.0f;
@@ -75,6 +79,8 @@ namespace
     )
     {
         state.active = false;
+        previousPositionActive=xyCommandInitialized=xyHandover=false;
+        lastCommandedRoll=lastCommandedPitch=0;
 
         state.targetRollRateDps = 0.0f;
         state.targetPitchRateDps = 0.0f;
@@ -107,7 +113,7 @@ namespace
     {
         if (
             !imu.initialized ||
-            !imu.healthy ||
+            !imu.rawHealthy || !imu.attitudeHealthy || !imu.healthy ||
             imu.lastUpdateUs == 0
         )
         {
@@ -305,6 +311,26 @@ void AttitudeController::update(
     // =========================================================
 
     // Vòng góc ngoài. (Bắt đầu từ đây giữ nguyên y như code của mày)
+    // Clamp the destination before slewing, otherwise a POS request above
+    // the existing attitude limit could leave the handover active forever.
+    commandedRollDeg=constrain(commandedRollDeg,-MAX_TARGET_ANGLE_DEG,MAX_TARGET_ANGLE_DEG);
+    commandedPitchDeg=constrain(commandedPitchDeg,-MAX_TARGET_ANGLE_DEG,MAX_TARGET_ANGLE_DEG);
+    if(radio.linkActive&&altitude.pilotControlEnabled){
+        if(xyCommandInitialized&&position.active!=previousPositionActive)xyHandover=true;
+        if(xyHandover){
+            const float dx=commandedRollDeg-lastCommandedRoll;
+            const float dy=commandedPitchDeg-lastCommandedPitch;
+            const float distance=hypotf(dx,dy),step=XY_HANDOVER_RATE_DPS*dt;
+            if(distance>step&&distance>0){
+                commandedRollDeg=lastCommandedRoll+dx*step/distance;
+                commandedPitchDeg=lastCommandedPitch+dy*step/distance;
+            }else xyHandover=false;
+        }
+    }else xyHandover=false; // RC failsafe/arm inhibit retain immediate authority.
+    previousPositionActive=position.active;xyCommandInitialized=true;
+    lastCommandedRoll=constrain(commandedRollDeg,-MAX_TARGET_ANGLE_DEG,MAX_TARGET_ANGLE_DEG);
+    lastCommandedPitch=constrain(commandedPitchDeg,-MAX_TARGET_ANGLE_DEG,MAX_TARGET_ANGLE_DEG);
+
     const float targetRollDeg = constrain(
         commandedRollDeg,
         -MAX_TARGET_ANGLE_DEG,

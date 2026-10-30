@@ -3,6 +3,7 @@
 
 // BZ251 documented ceiling: 10 Hz. No flash save, baud change or GNSS reset.
 // First try M10 VALSET (UART1/RAM), then legacy CFG-MSG/CFG-RATE.
+// Always request 100 ms; an unconfirmed feed never triggers a 200 ms request.
 class GpsAutoConfig {
 public:
     enum class Phase : uint8_t { Waiting=0, Configuring=1, Verifying=2,
@@ -29,5 +30,5 @@ private:
     void queue(const GpsParser& parser, uint32_t now);
     void next(bool accepted, uint32_t now);
     void startVerification(uint32_t now);
-    void slowerOrStop(uint32_t now);
+    void stopUnconfirmed();
 };

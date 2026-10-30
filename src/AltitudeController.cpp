@@ -27,7 +27,7 @@ using namespace AltitudeControlConfig;
     Gains gains(const ControlState& control,const AltitudeControlState& state)
     {
         const float mix=blendInitialized?baroBlend:
-            (state.laserHealthy?heightFadeRatio(control,state.altitudeEstimateCm):1.0f);
+            (state.laserAltitudeAidHealthy?heightFadeRatio(control,state.altitudeEstimateCm):1.0f);
         const float pi=1.0f+mix*(applied.piScale-1.0f);
         const float d=1.0f+mix*(applied.dScale-1.0f);
         return {applied.kpPos*pi,applied.kpVel*pi,applied.kiVel*pi,applied.kdVel*d};
@@ -89,9 +89,9 @@ using namespace AltitudeControlConfig;
     {
         // Apply the web-configured high/barometer gains independently of
         // whether range samples are intentionally excluded or have failed.
-        // Laser healthy=false means barometer control at ANY height, including
+        // No range Z aid means barometer control at ANY height, including
         // intentional range exclusion above the mode's fusion envelope.
-        const float desiredBlend=state.laserHealthy?
+        const float desiredBlend=state.laserAltitudeAidHealthy?
             heightFadeRatio(control,state.altitudeEstimateCm):1.0f;
         if(!blendInitialized){baroBlend=desiredBlend;blendInitialized=true;}
         else {
@@ -138,7 +138,7 @@ using namespace AltitudeControlConfig;
                 float positionError =
                     state.targetAltitudeCm - state.altitudeEstimateCm;
 
-                constexpr float POSITION_DEADBAND_CM = 1.0f;
+                constexpr float POSITION_DEADBAND_CM = .5f;
 
                 if (positionError > POSITION_DEADBAND_CM)
                 {
@@ -162,8 +162,7 @@ using namespace AltitudeControlConfig;
             }
         }
 
-        float maxDeltaVelocity = TARGET_ACCEL_CMS2 * dt;
-        maxDeltaVelocity = constrain(maxDeltaVelocity, 0.03f, 0.25f);
+        const float maxDeltaVelocity = TARGET_ACCEL_CMS2 * dt;
 
         const float deltaVelocity = constrain(
             state.targetVelocityRawCms - state.targetVelocitySmoothedCms,
@@ -174,8 +173,8 @@ using namespace AltitudeControlConfig;
         state.targetVelocitySmoothedCms += deltaVelocity;
 
         if (
-            fabsf(state.targetVelocityRawCms) < 0.1f &&
-            fabsf(state.targetVelocitySmoothedCms) < 0.1f
+            fabsf(state.targetVelocityRawCms) < 0.0f &&
+            fabsf(state.targetVelocitySmoothedCms) < 0.0f
         )
         {
             state.targetVelocitySmoothedCms = 0.0f;
@@ -271,7 +270,7 @@ using namespace AltitudeControlConfig;
             fabsf(imu.gyroRollDps) < 10.0f && fabsf(imu.gyroPitchDps) < 10.0f &&
             state.baseThrottleUs > RAW_THROTTLE_MIN_US + 20.0f &&
             state.baseThrottleUs < RAW_THROTTLE_MAX_US - 20.0f &&
-            state.laserHealthy
+            state.laserAltitudeAidHealthy
         )
         {
             // Tự động kéo Hover Base dần dần bám sát vào mức ga thực tế (Base Throttle).

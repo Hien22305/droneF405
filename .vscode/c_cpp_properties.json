@@ -10,6 +10,8 @@
             "includePath": [
                 "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/include",
                 "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/src",
+                "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/FatFs/src",
+                "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/STM32duino STM32SD/src",
                 "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/DshotSTM32/src",
                 "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/RF24",
                 "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/RF24/utility",
@@ -59,6 +61,8 @@
                 "path": [
                     "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/include",
                     "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/src",
+                    "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/FatFs/src",
+                    "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/STM32duino STM32SD/src",
                     "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/DshotSTM32/src",
                     "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/RF24",
                     "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/RF24/utility",
@@ -111,6 +115,7 @@
                 "STM32F4xx",
                 "PIO_FRAMEWORK_ARDUINO_ENABLE_CDC",
                 "USBCON",
+                "SD_BUS_WIDE=SD_BUS_WIDE_1B",
                 "STM32F4xx",
                 "ARDUINO=10808",
                 "ARDUINO_ARCH_STM32",

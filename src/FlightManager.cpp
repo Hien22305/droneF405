@@ -33,7 +33,7 @@ namespace
 
     bool imuIsFresh(const ImuState& imu)
     {
-        if (!imu.initialized || !imu.healthy || imu.lastUpdateUs == 0)
+        if (!imu.initialized || !imu.rawHealthy || !imu.attitudeHealthy || !imu.healthy || imu.lastUpdateUs == 0)
         {
             return false;
         }
@@ -92,6 +92,9 @@ namespace
                             float pilotCommand, bool newSample, bool absoluteAccepted,
                             float dt, uint32_t nowMs)
     {
+        if(state.phase==FlightPhase::ArmedRawThrottle&&state.pilotControlEnabled&&
+            !NavigationEstimator::output().heightValid&&state.rawThrottleUs>1200.0f)
+            state.phase=FlightPhase::AltitudeHold;
         if (state.phase != FlightPhase::AltitudeHold) return false;
         const bool usableEstimate = NavigationEstimator::output().heightValid;
         if (!state.altitudeDegraded && usableEstimate) return false;
@@ -128,13 +131,20 @@ namespace
             // output during handover to avoid a reset-induced thrust step.
             AltitudeController::reset(state);
             state.targetAltitudeCm = state.altitudeEstimateCm;
-            state.targetVelocitySmoothedCms = constrain(state.verticalVelocityCms,
-                -MAX_PILOT_VELOCITY_CMS, MAX_PILOT_VELOCITY_CMS);
-            state.stickWasActive = fabsf(pilotCommand)>5.0f;
+            const bool pilotActive=fabsf(pilotCommand)>VERTICAL_STICK_DEADBAND_CMS;
+            // Neutral stick must BRAKE a fall, not inherit it as the target.
+            // The existing throttle handover limits the resulting thrust step.
+            state.targetVelocitySmoothedCms=pilotActive?constrain(pilotCommand,
+                -MAX_PILOT_VELOCITY_CMS,MAX_PILOT_VELOCITY_CMS):0.0f;
+            state.targetVelocityRawCms=state.targetVelocitySmoothedCms;
+            state.stickWasActive=pilotActive;
+            state.altitudeBraking=!pilotActive;
+            state.altitudeBrakeQuietTimeS=0;
             const float feedForward = tiltCompensatedHover(state.hoverThrottleUs,imu);
             const auto activeGains=AltitudeController::gains(control,state);
             const float d = -activeGains.kdVel*state.verticalAccelerationCms2;
-            state.velocityIntegralUs = constrain(state.degradedThrottleUs-feedForward-d,
+            state.velocityIntegralUs = constrain(state.degradedThrottleUs-feedForward-d-
+                activeGains.kpVel*(state.targetVelocitySmoothedCms-state.verticalVelocityCms),
                 -Z_I_LIMIT_US,Z_I_LIMIT_US);
             state.baseThrottleUs = state.degradedThrottleUs;
             state.altitudeDegraded = false;
@@ -262,6 +272,8 @@ void FlightManager::update(
     state.verticalAccelerationCms2=imu.accZMps2*100;
     state.estimatorReady=estimate.ready&&estimate.heightValid;
     state.laserHealthy=estimate.rangeUs&&uint32_t(micros()-estimate.rangeUs)<350000;
+    state.laserAltitudeAidHealthy=!estimate.terrainFollowingRange&&estimate.rangeHeightUs&&
+        uint32_t(micros()-estimate.rangeHeightUs)<350000;
     state.laserVerticalRawCm=mtf.heightCm*cosf(imu.rollDeg*PI/180)*cosf(imu.pitchDeg*PI/180);
     state.laserFilteredCm=(estimate.nominal.p[2]-estimate.nominal.terrain)*100;
 
@@ -341,7 +353,7 @@ void FlightManager::update(
     const bool laserMatches=state.laserHealthy&&mtf.rangeHealthy&&mtf.rangeQuality>=25&&
         mtf.lastRangeUpdateMs&&uint32_t(nowMs-mtf.lastRangeUpdateMs)<150&&
         fabsf(state.laserFilteredCm-state.laserVerticalRawCm)<10.0f;
-    if(armLaserReferenceValid&&laserMatches)
+    if(armLaserReferenceValid&&laserMatches&&!estimate.terrainFollowingRange)
         state.relativeAltitudeCm=max(0.0f,state.laserFilteredCm-armLaserReferenceCm);
 
     if (!state.pilotControlEnabled)
@@ -416,28 +428,19 @@ void FlightManager::update(
     // Conservative clearance when the raw and fused range differ slightly.
     const float groundHeightCm = groundHeightValid
         ? fmaxf(state.laserFilteredCm, state.laserVerticalRawCm) : 0.0f;
-    if (state.phase == FlightPhase::AltitudeHold)
-    {
-        if (groundHeightValid && groundHeightCm <= LAND_AUTO_HEIGHT_CM &&
-            verticalCommand < -VERTICAL_STICK_DEADBAND_CMS)
-            state.autoLandingActive = true;
+    // Không tự chốt hạ cánh; cần độ cao luôn có tác dụng.
+    state.autoLandingActive = false;
 
-        if (state.autoLandingActive)
-        {
-            // If range is lost, keep the latch but discard stale clearance.
-            // Z estimator loss is handled by the existing thrust fallback below.
-            float speed = LAND_TOUCHDOWN_SPEED_CMS;
-            if (groundHeightValid)
-            {
-                const float t = constrain((groundHeightCm-LAND_HEIGHT_CM) /
-                    (LAND_AUTO_HEIGHT_CM-LAND_HEIGHT_CM), 0.0f, 1.0f);
-                speed += t*(LAND_APPROACH_SPEED_CMS-LAND_TOUCHDOWN_SPEED_CMS);
-            }
-            verticalCommand = -speed;
-        }
-        else if (groundHeightValid && groundHeightCm <= LAND_SLOW_HEIGHT_CM &&
-                 verticalCommand < -VERTICAL_STICK_DEADBAND_CMS)
-            verticalCommand = fmaxf(verticalCommand, -LAND_APPROACH_SPEED_CMS);
+    // Dưới 100 cm chỉ giới hạn tốc độ xuống tối đa 50 cm/s.
+    if (state.phase == FlightPhase::AltitudeHold &&
+        groundHeightValid &&
+        groundHeightCm <= LAND_SLOW_HEIGHT_CM &&
+        verticalCommand < -VERTICAL_STICK_DEADBAND_CMS)
+    {
+        verticalCommand = fmaxf(
+            verticalCommand,
+            -LAND_APPROACH_SPEED_CMS
+        );
     }
 
     if (handleLostAltitude(state,imu,control,verticalCommand,newImuSample,absoluteAccepted,dt,nowMs))
@@ -460,12 +463,8 @@ void FlightManager::update(
             state.laserVerticalRawCm < LAND_HEIGHT_CM &&
             fabsf(state.verticalVelocityCms) < 10.0f;
         
-        // Điều kiện 2 (Chống kẹt Failsafe): Nếu đang mất sóng, máy bay mắc trên cành cây hoặc chạm đất
-        // Vận tốc lờ đờ (< 10cm/s) VÀ bộ PID đã kéo ga xuống rất thấp rồi (< min + 150us)
-        if (isFailsafe && fabsf(state.verticalVelocityCms) < 10.0f && state.baseThrottleUs < RAW_THROTTLE_MIN_US + 150.0f)
-        {
-            isGrounded = true; // Chắc chắn đã chạm vật cản, ngắt!
-        }
+        // RC loss, low thrust and small estimated Vz do not prove touchdown.
+        // Keep the fresh, accepted laser confirmation above.
 
         if (isGrounded)
         {

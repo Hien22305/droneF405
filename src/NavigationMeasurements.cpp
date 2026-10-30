@@ -8,7 +8,7 @@ namespace {
 using namespace CalibrationConfig;
 float wrap180(float v){v=fmodf(v+180,360);if(v<0)v+=360;return v-180;}
 constexpr float MIN_POSITION_HEIGHT_CM=5,MAX_POSITION_HEIGHT_CM=230;
-constexpr float MAX_FLOW_MEASUREMENT_AT_1M_CMS=250,MAX_ESTIMATED_VELOCITY_CMS=200;
+constexpr float MAX_FLOW_MEASUREMENT_AT_1M_CMS=600,MAX_ESTIMATED_VELOCITY_CMS=450;
 constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
     struct GyroHistorySample
     {

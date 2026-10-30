@@ -284,6 +284,8 @@ void ImuICM20602::setMountOffsets(
 
 bool ImuICM20602::begin(ImuState& state)
 {
+    sampleHealthy=false;latest=RawSample{};
+    state.rawHealthy=state.attitudeHealthy=state.healthy=false;
     pinMode(Pins::ICM_CS, OUTPUT);
     digitalWrite(Pins::ICM_CS, HIGH);
 
@@ -307,7 +309,8 @@ bool ImuICM20602::begin(ImuState& state)
     lastLoopUs = micros();
 
     state.initialized = true;
-    state.healthy = true;
+    state.rawHealthy = true;
+    state.attitudeHealthy = state.healthy = false;
 
     return true;
 }
@@ -375,11 +378,13 @@ void ImuICM20602::update(ImuState& state, bool scheduled)
     latest.forceMps2[0]=filteredAx*scale;latest.forceMps2[1]=filteredAy*scale;latest.forceMps2[2]=filteredAz*scale;
     for(unsigned axis=0;axis<3;++axis)latest.gyroCalibrationStdRadS[axis]=calibrationStdRadS[axis];
     latest.gyroRadS[0]=filteredGx*PI/180;latest.gyroRadS[1]=filteredGy*PI/180;latest.gyroRadS[2]=filteredGz*PI/180;
-    state.healthy=isfinite(filteredAx)&&isfinite(filteredAy)&&isfinite(filteredAz)&&
+    state.rawHealthy=isfinite(filteredAx)&&isfinite(filteredAy)&&isfinite(filteredAz)&&
         isfinite(filteredGx)&&isfinite(filteredGy)&&isfinite(filteredGz)&&
         fabsf(filteredGx)<499&&fabsf(filteredGy)<499&&fabsf(filteredGz)<499&&
         fabsf(filteredAx)<7.9f&&fabsf(filteredAy)<7.9f&&fabsf(filteredAz)<7.9f;
-    sampleHealthy=state.healthy;
+    sampleHealthy=state.rawHealthy;
+    // NavigationEstimator publishes attitude health after consuming this sample.
+    state.attitudeHealthy=state.healthy=false;
 }
 bool ImuICM20602::rawSample(RawSample& out){out=latest;return sampleHealthy;}
 // Compatibility observation from the active ESKF only.

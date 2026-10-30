@@ -33,6 +33,10 @@ struct ImuState
 
     bool initialized = false;
     bool healthy = false;
+    // healthy is the compatibility flag for the ESKF attitude output.
+    // Raw sensor validity must never be overwritten by navigation faults.
+    bool rawHealthy = false;
+    bool attitudeHealthy = false;
     uint32_t lastUpdateUs = 0;
 };
 
@@ -112,6 +116,8 @@ struct RadioState
 {
     bool initialized = false;
     bool linkActive = false;
+    // Controller's SD recording level command, updated only from a valid RC packet.
+    bool sdLogRequested = false;
     uint32_t lastPacketTimeMs = 0;
     bool haveSequence = false;
     uint32_t lastSequence = 0;
@@ -141,10 +147,10 @@ struct EscState
 
 struct PositionTuningState
 {
-    float Kp_Pos_XY = 0.6f;
-    float Kp_Vel_XY = 0.51f;
+    float Kp_Pos_XY = 0.8f;
+    float Kp_Vel_XY = 0.35f;
     float Kp_Pilot_Vel_XY = 0.35f;
-    float Ki_Vel_XY = 0.003f;
+    float Ki_Vel_XY = 0.005f;
     float Kd_Vel_XY = 0.001f;
     float K_BRAKE_XY = 0.3f;
 
@@ -154,14 +160,14 @@ struct PositionTuningState
 
 struct PidTuningState
 {
-    float rollRateKp = 1.65f;
+    float rollRateKp = 1.6f;
     float rollRateKi = 20.0f;
-    float rollRateKd = 0.023f;
+    float rollRateKd = 0.025f;
     float rollAngleKp = 5.0f;
 
-    float pitchRateKp = 1.75f;
+    float pitchRateKp = 1.7f;
     float pitchRateKi = 20.0f;
-    float pitchRateKd = 0.021f;
+    float pitchRateKd = 0.023f;
     float pitchAngleKp = 5.0f;
 
     float yawRateKp = 5.5f;
@@ -221,6 +227,9 @@ struct AltitudeControlState
     bool estimatorReady = false;
     bool altitudeHoldActive = false;
     bool stickWasActive = false;
+    // Centered Z stick: brake velocity first, then capture one altitude target.
+    bool altitudeBraking = false;
+    float altitudeBrakeQuietTimeS = 0.0f;
     bool autoLandingActive = false; // Latched until DISARM; Z stick ignored.
 
     FlightPhase phase = FlightPhase::Disarmed;

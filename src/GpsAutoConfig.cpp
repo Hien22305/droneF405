@@ -63,11 +63,10 @@ void GpsAutoConfig::startVerification(uint32_t now) {
     status_.state=Phase::Verifying; startMs_=now; goodCount_=0;
     seenSequence_=0; lastEpochMs_=now;
 }
-void GpsAutoConfig::slowerOrStop(uint32_t now) {
-    if (status_.targetMs==100) {
-        status_.targetMs=200;status_.state=Phase::Configuring;
-        step_=attempts_=0;actionMs_=now;
-    } else status_.state=Phase::Unconfirmed;
+void GpsAutoConfig::stopUnconfirmed() {
+    // A slow or irregular received feed does not prove that the module
+    // cannot run at 10 Hz. Keep the 100 ms request; never configure 5 Hz.
+    status_.state=Phase::Unconfirmed;
 }
 void GpsAutoConfig::next(bool accepted,uint32_t now) {
     awaiting_=false;txLength_=txOffset_=0;attempts_=0;actionMs_=now;
@@ -78,7 +77,7 @@ void GpsAutoConfig::next(bool accepted,uint32_t now) {
         if (!accepted && messages[step_].required) status_.state=Phase::Unconfirmed;
         else ++step_;
     } else if (accepted) startVerification(now);
-    else slowerOrStop(now);
+    else stopUnconfirmed();
 }
 void GpsAutoConfig::update(const GpsParser& p,uint32_t now,bool allowConfiguration) {
     // Observe complete epochs, never ACKs or multiple NMEA sentences per fix.
@@ -117,7 +116,7 @@ void GpsAutoConfig::update(const GpsParser& p,uint32_t now,bool allowConfigurati
         status_.state=Phase::Configuring; actionMs_=now-60;
     }
     if (status_.state==Phase::Verifying) {
-        if (uint32_t(now-startMs_)>=8000) slowerOrStop(now);
+        if (uint32_t(now-startMs_)>=8000) stopUnconfirmed();
         return;
     }
     if (txAvailable()) return;

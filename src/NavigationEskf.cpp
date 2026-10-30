@@ -64,7 +64,10 @@ void Filter::acceleration(const Nominal& x,const float force[3],float out[3]){
 }
 void Filter::reset(const float f[3],float height){
     x=Nominal{};
+    rejectedNumericUpdates=conditionedPredictions=0;validationFailure=lastRejectedValidation=0;
+    measurementOpen=measurementFailed=false;
     barometerDiagnostics=BarometerDiagnostics{};
+    predictionAccelerationZ=predictionAccelBiasZ=0;predictionDiagnosticsValid=false;
     float roll=atan2f(f[1],f[2]),pitch=atan2f(-f[0],hypotf(f[1],f[2]));
     const float cr=cosf(roll*.5f),sr=sinf(roll*.5f),cp=cosf(pitch*.5f),sp=sinf(pitch*.5f);
     x.q[0]=cr*cp;x.q[1]=sr*cp;x.q[2]=cr*sp;x.q[3]=-sr*sp;
@@ -76,12 +79,13 @@ void Filter::reset(const float f[3],float height){
     }
     covariance[2][2]=squareValue(.12f);healthy=valid();
 }
-bool Filter::propagate(Nominal& s,const float gyro[3],const float force[3],float dt){
+bool Filter::propagate(Nominal& s,const float gyro[3],const float force[3],float dt,float* accelerationZ){
     if(!isfinite(dt)||dt<=0||dt>.0101f)return false;
     float d[3],acc[3];
     for(unsigned i=0;i<3;++i){if(!isfinite(gyro[i])||!isfinite(force[i]))return false;
         d[i]=(gyro[i]-s.bg[i])*dt*.5f;}
     Nominal mid=s;rotateQuaternion(mid.q,d);acceleration(mid,force,acc);
+    if(accelerationZ)*accelerationZ=acc[2];
     for(unsigned i=0;i<3;++i){s.p[i]+=s.v[i]*dt+.5f*acc[i]*dt*dt;s.v[i]+=acc[i]*dt;d[i]*=2;}
     rotateQuaternion(s.q,d);return true;
 }
@@ -98,9 +102,11 @@ void Filter::transformCovariance(){
 bool Filter::predict(const float gyro[3],const float force[3],float dt){
     if(!healthy)return false;
     Nominal before=x;
-    if(!propagate(x,gyro,force,dt)){healthy=false;return false;}
+    predictionAccelBiasZ=x.ba[2];
+    if(!propagate(x,gyro,force,dt,&predictionAccelerationZ)){healthy=false;return false;}
+    predictionDiagnosticsValid=true;
     predictCovariance(before,gyro,force,dt);
-    healthy=valid();return healthy;
+    healthy=validatePrediction();return healthy;
 }
 bool Filter::predictBatch(const ImuSample* samples,unsigned count){
     if(!healthy||!samples||count==0||count>12)return false;
@@ -108,7 +114,8 @@ bool Filter::predictBatch(const ImuSample* samples,unsigned count){
     float gyro[3]={},force[3]={},dt=0;
     for(unsigned k=0;k<count;++k){
         const auto& s=samples[k];
-        if(!propagate(x,s.g,s.f,s.dt)){healthy=false;return false;}
+        predictionAccelBiasZ=x.ba[2];
+        if(!propagate(x,s.g,s.f,s.dt,&predictionAccelerationZ)){healthy=false;return false;}
         dt+=s.dt;
         for(unsigned a=0;a<3;++a){gyro[a]+=s.g[a]*s.dt;force[a]+=s.f[a]*s.dt;}
     }
@@ -122,7 +129,8 @@ bool Filter::predictBatch(const ImuSample* samples,unsigned count){
     for(float& q:midpoint.q)q/=norm;
     for(unsigned a=0;a<3;++a){gyro[a]/=dt;force[a]/=dt;}
     predictCovariance(midpoint,gyro,force,dt);
-    healthy=valid();return healthy;
+    predictionDiagnosticsValid=true;
+    healthy=validatePrediction();return healthy;
 }
 void Filter::predictCovariance(const Nominal& before,const float gyro[3],const float force[3],float dt){
     float r[3][3],sf[3][3],sw[3][3],f[3],w[3];rotation(before,r);
@@ -185,22 +193,90 @@ void Filter::inject(const float d[N]){
     for(unsigned a=0;a<3;++a)for(unsigned b=3;b<N;++b)
         covariance[a][b]=covariance[b][a]=scratch[a][b];
 }
-bool Filter::scalar(float residual,const float h[N],float variance,float gate,float& ratio){
+bool Filter::scalar(float residual,const float h[N],float variance,float gate,float& ratio,
+                    BarometerDiagnostics* diagnostics){
+    if(diagnostics){diagnostics->gainZ=diagnostics->gainVz=diagnostics->gainBias=0;
+        diagnostics->innovationVarianceM2=NAN;}
     ratio=INFINITY;if(!healthy||!isfinite(residual)||!isfinite(variance)||variance<=0||gate<=0)return false;
-    float ph[N]={},s=variance;
+    if(measurementFailed)return false;
+    float ph[N]={},projected=0;
     for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)ph[i]+=covariance[i][j]*h[j];
-    for(unsigned i=0;i<N;++i)s+=h[i]*ph[i];
-    if(!isfinite(s)||s<variance*.99f){healthy=false;return false;}
+    for(unsigned i=0;i<N;++i)projected+=h[i]*ph[i];
+    const float s=variance+projected;
+    if(!isfinite(s)||s<variance*.99f){++rejectedNumericUpdates;lastRejectedValidation=6;return false;}
+    if(diagnostics)diagnostics->innovationVarianceM2=s;
     ratio=residual*residual/(gate*gate*s);if(!isfinite(ratio)||ratio>1)return false;
     float dx[N],gain[N];
     for(unsigned i=0;i<N;++i){gain[i]=ph[i]/s;dx[i]=gain[i]*residual;}
-    // Rank-one expansion of Joseph: P-K(PH')'-(PH')K'+K S K'.
-    // PH' and S are from the OLD covariance. All cross terms are retained.
+    saveMeasurement();
+    if(diagnostics){diagnostics->gainZ=gain[P+2];diagnostics->gainVz=gain[V+2];
+        diagnostics->gainBias=gain[BARO];}
+    // Joseph with K*(H P H')*K' and K*R*K' evaluated separately. If P is
+    // very large after aid loss, float S can round P+R to P; folding R into
+    // S would then give zero posterior variance for an ordinary GPS fix.
+    // Fused multiply-add also reduces cancellation in the cross terms.
     for(unsigned i=0;i<N;++i)for(unsigned j=0;j<=i;++j){
-        const float v=covariance[i][j]-gain[i]*ph[j]-ph[i]*gain[j]+gain[i]*s*gain[j];
+        float v=fmaf(-gain[i],ph[j],covariance[i][j]);
+        v=fmaf(-ph[i],gain[j],v);
+        v=fmaf(gain[i]*projected,gain[j],v);
+        v=fmaf(gain[i]*variance,gain[j],v);
         covariance[i][j]=covariance[j][i]=v;
     }
-    inject(dx);healthy=valid();return healthy;
+    inject(dx);
+    if(!finishMeasurement()){
+        if(diagnostics)diagnostics->gainZ=diagnostics->gainVz=diagnostics->gainBias=0;
+        return false;
+    }
+    return true;
+}
+void Filter::saveMeasurement(){
+    if(measurementOpen)return;
+    savedMeasurementState=x;
+    // transition is unused during scalar correction. Reuse this object-owned
+    // matrix for rollback; never allocate another 17x17 matrix on the stack.
+    memcpy(transition,covariance,sizeof(covariance));
+}
+bool Filter::finishMeasurement(bool fullCheck){
+    if(measurementFailed)return false;
+    bool plausible=true;
+    for(unsigned a=0;a<3;++a)plausible&=fabsf(x.v[a])<=fmaxf(50.0f,fabsf(savedMeasurementState.v[a]));
+    if(valid(fullCheck||!measurementOpen)&&plausible){healthy=true;return true;}
+    if(!validationFailure)validationFailure=2;
+    lastRejectedValidation=validationFailure;
+    restoreMeasurement();
+    ++rejectedNumericUpdates;measurementFailed=measurementOpen;return false;
+}
+void Filter::restoreMeasurement(){
+    x=savedMeasurementState;memcpy(covariance,transition,sizeof(covariance));healthy=valid();
+}
+bool Filter::beginMeasurement(){
+    if(measurementOpen||!healthy)return false;
+    // The last completed operation already certified PSD. During a group,
+    // do cheap finite/symmetry checks per scalar and full PSD once on commit.
+    if(!valid(false)){healthy=false;return false;}
+    saveMeasurement();measurementOpen=true;measurementFailed=false;return true;
+}
+bool Filter::endMeasurement(bool accepted){
+    if(!measurementOpen)return false;
+    const bool commit=accepted&&!measurementFailed&&finishMeasurement(true);
+    if(!commit)restoreMeasurement();
+    measurementOpen=measurementFailed=false;return commit&&healthy;
+}
+bool Filter::validatePrediction(){
+    if(valid())return true;
+    if(validationFailure!=5)return false;
+    // F*P*F' + Q is PSD analytically. Float rounding can lose this after
+    // prolonged unaided integration. Try ONLY a bounded relative diagonal
+    // inflation (extra uncertainty, never a tighter covariance). No means,
+    // cross terms, source ages or control permissions are fabricated.
+    float diagonal[N];for(unsigned i=0;i<N;++i)diagonal[i]=covariance[i][i];
+    constexpr float inflation[3]={1e-5f,1e-4f,1e-3f};
+    for(float fraction:inflation){
+        for(unsigned i=0;i<N;++i)covariance[i][i]=diagonal[i]+fmaxf(diagonal[i],1e-12f)*fraction;
+        if(valid()){++conditionedPredictions;return true;}
+    }
+    for(unsigned i=0;i<N;++i)covariance[i][i]=diagonal[i];
+    valid();return false;
 }
 bool Filter::position(unsigned a,float value,float variance,float& ratio){
     if(a>=3)return false;
@@ -212,7 +288,7 @@ bool Filter::barometer(float z,float variance,float& ratio,float gateSigma){
     float h[N]={};h[P+2]=h[BARO]=1;
     barometerDiagnostics.appliedVarianceM2=variance;
     barometerDiagnostics.gateSigma=gateSigma;
-    const bool accepted=scalar(z-x.p[2]-x.baroBias,h,variance,gateSigma,ratio);
+    const bool accepted=scalar(z-x.p[2]-x.baroBias,h,variance,gateSigma,ratio,&barometerDiagnostics);
     barometerDiagnostics.fusionResult=accepted?1:4;
     return accepted;}
 bool Filter::range(float z,float variance,float& ratio){
@@ -224,7 +300,7 @@ bool Filter::range(float z,float variance,float& ratio){
     float ph[N]={},s=variance;
     for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)ph[i]+=covariance[i][j]*h[j];
     for(unsigned i=0;i<N;++i)s+=h[i]*ph[i];
-    if(!isfinite(s)||s<variance*.99f){healthy=false;return false;}
+    if(!isfinite(s)||s<variance*.99f){++rejectedNumericUpdates;lastRejectedValidation=6;return false;}
     ratio=residual*residual/(25*s);
     if(!isfinite(ratio)||ratio>1)return false;
     // Qualify with ORIGINAL noise first, then robustly down-weight a valid
@@ -244,13 +320,35 @@ bool Filter::flow(unsigned a,float z,float variance,float& ratio){
 bool Filter::gravity(unsigned a,float z,float variance,float& ratio){
     if(a>2)return false;
     float h[N];float predicted=observation(x,2,a,h);return scalar(z-predicted,h,variance,5,ratio);}
-bool Filter::valid()const{
-    float norm=0;for(float v:x.q){if(!isfinite(v))return false;norm+=v*v;}
-    if(fabsf(norm-1)>.01f||!isfinite(x.baroBias)||!isfinite(x.terrain))return false;
+bool Filter::valid(bool checkPsd)const{
+    validationFailure=0;
+    const auto invalid=[this](uint8_t reason){validationFailure=reason;return false;};
+    float norm=0;for(float v:x.q){if(!isfinite(v))return invalid(1);norm+=v*v;}
+    if(fabsf(norm-1)>.01f||!isfinite(x.baroBias)||!isfinite(x.terrain))return invalid(1);
     for(unsigned i=0;i<3;++i)if(!isfinite(x.p[i])||!isfinite(x.v[i])||!isfinite(x.bg[i])||!isfinite(x.ba[i])||
-        fabsf(x.bg[i])>.35f||fabsf(x.ba[i])>5||fabsf(x.v[i])>50)return false;
-    for(unsigned i=0;i<N;++i){if(covariance[i][i]<-1e-7f||covariance[i][i]>1e8f)return false;
-        for(unsigned j=0;j<N;++j)if(!isfinite(covariance[i][j]))return false;}
+        fabsf(x.bg[i])>.35f||fabsf(x.ba[i])>5)return invalid(2);
+    // Finite uncertainty growth is an aiding/control-validity issue, not a
+    // raw IMU fault. Preserve the true uncertainty; Z/XY output checks decide
+    // whether a channel may control. Nonfinite/indefinite P still fails.
+    for(unsigned i=0;i<N;++i){if(covariance[i][i]<-1e-7f)return invalid(3);
+        for(unsigned j=0;j<N;++j)if(!isfinite(covariance[i][j])||
+            covariance[i][j]!=covariance[j][i])return invalid(4);}
+    if(!checkPsd)return true;
+    // Diagonal-only checks miss an indefinite matrix after long unaided
+    // integration in float. Check the dimensionless correlation matrix so
+    // metres/radians and large XY variances do not set the tolerance.
+    // scratch is object-owned; the transaction backup in transition is intact.
+    float invStd[N];
+    for(unsigned i=0;i<N;++i)invStd[i]=1/sqrtf(fmaxf(covariance[i][i],1e-12f));
+    for(unsigned i=0;i<N;++i)for(unsigned j=0;j<=i;++j){
+        float a=covariance[i][j]*invStd[i]*invStd[j];
+        if(!isfinite(a))return invalid(5);
+        for(unsigned k=0;k<j;++k)a-=scratch[i][k]*scratch[j][k];
+        if(i==j){
+            if(!isfinite(a)||a< -1e-4f)return invalid(5);
+            scratch[i][j]=sqrtf(fmaxf(a,1e-6f));
+        }else scratch[i][j]=a/scratch[j][j];
+    }
     return true;
 }
 void Filter::rebaseBarometer(float value){
