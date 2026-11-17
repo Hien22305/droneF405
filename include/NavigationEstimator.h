@@ -8,6 +8,20 @@ enum class Source : uint8_t { Barometer, Range, Flow, GpsPosition, GpsVelocity, 
 struct SourceHealth {
     uint32_t lastAttemptUs=0,lastAcceptedUs=0,accepted=0,rejected=0,numericRejected=0;
 };
+// Diagnostic only; ages use accepted sample timestamps, not receipt times.
+enum PositionWaitReason : uint16_t {
+    WAIT_VEL_NEVER=1, WAIT_VEL_STALE=2, WAIT_POS_NEVER=4, WAIT_POS_STALE=8,
+    WAIT_HEADING=16, WAIT_FLOW_UNAVAILABLE=32, WAIT_FLOW_ENVELOPE=64,
+    WAIT_FLOW_AGE=128, WAIT_FLOW_ACQUIRE=256, WAIT_ESTIMATOR=512,
+    WAIT_XY_OTHER=1024, WAIT_ALT=2048, WAIT_IMU=4096, WAIT_PILOT=8192,
+    WAIT_VEL_REJECTED=16384, WAIT_POS_REJECTED=32768
+};
+struct PositionDiagnostics {
+    uint32_t velocityAcceptedMs=0,positionAcceptedMs=0,waitEventWord=0;
+    uint16_t epochIntervalMs=0;
+};
+PositionDiagnostics positionDiagnostics();
+void recordPositionWait(uint16_t extraReasons);
 struct Output {
     NavigationEskf::Nominal nominal;
     float acceleration[3]={}, positionSigma=0,velocitySigma=0,yawSigma=0;
@@ -37,6 +51,8 @@ struct Output {
     SourceHealth sources[unsigned(Source::Count)];
     uint32_t rangeHeightUs=0; // genuine Z support; terrain-only updates do not renew it
     float baroGateSigma=5;
+    bool flowHeightValid=false; // fresh raw laser support for FLOW, independent of Z validity
+    uint8_t altitudeSourceFlags=0; // bit0 range owns Z,1 candidate,2 terrain mode,3 range fresh,4 baro bias-only
     bool terrainFollowingRange=false; // range now measures terrain, NOT an absolute-Z reference
     bool attitudeValid=false;
     bool ready=false,healthy=false,heightValid=false,xyValid=false,headingValid=false;
@@ -78,6 +94,7 @@ struct AltitudeFusionDiagnostics {
 };
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics();
 struct GpsCoordinates {
+    float gpsZM=NAN,gpsVzMps=NAN;
     uint32_t sequence=0,sampleMs=0;
     uint16_t session=0,frameHeadingCd=0;
     int32_t latE7=0,lonE7=0;
@@ -93,7 +110,9 @@ bool motorReady();
 // Mask value 1 reserved; startup=2, numeric/IMU=4, height=8, timing=16, tilt=32.
 uint16_t motorBlockReasons();
 // Calibrated normalized FLOW, forward/right m/s at 1m; source timestamp.
-bool submitFlow(uint32_t sampleUs,float forward,float right);
+// Slant laser distance and extra normalized range-noise variance are frozen
+// with this FLOW sample. There is deliberately no Z/terrain fallback argument.
+bool submitFlow(uint32_t sampleUs,float forward,float right,float slantM,float rangeNoiseVariance);
 void barometerDatumChanged(uint32_t previousSampleMs);
 bool gpsCoordinates(int32_t& lat,int32_t& lon,float& north,float& east);
 bool gpsCoordinates(GpsCoordinates&);

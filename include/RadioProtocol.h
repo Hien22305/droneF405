@@ -306,13 +306,15 @@ namespace RadioProtocol
     // accepted bit0=Z accepted, bit1=Vz accepted for this consumed epoch.
     // Missing signed values use INT32_MIN/INT16_MIN; missing accuracy UINT16_MAX.
     constexpr uint16_t ALT_GPS_DIAG_MARKER=0xA917U;
-    constexpr uint8_t ALT_UDP_FIELD_COUNT=67;
+    constexpr uint8_t ALT_UDP_FIELD_COUNT=73;
     struct PosFusionDiag {
         uint32_t magic,fcMs;
         uint8_t gpsPosRatio100,gpsVelRatio100,flowRatio100,flowAcquireCount;
         int16_t accelBiasCms2[2],imuAccelCms2[2];
         uint16_t trackingVelocityCms,trackingPositionCm,maxUpdateUs,dropped,headingAgeMs;
-        uint8_t flowBlendPercent,positionSigmaDm;
+        // POS: accepted position age in 10 ms (255=unavailable); ALT keeps its marker.
+        union {uint8_t flowBlendPercent;uint8_t gpsPositionAge10Ms;};
+        uint8_t positionSigmaDm;
     };
     static_assert(sizeof(PosFusionFast)==48,"PFT2 size");
     static_assert(sizeof(PosFusionGps)==32,"PGR2 size");
@@ -324,7 +326,11 @@ namespace RadioProtocol
     struct PosGpsCoordinates {
         uint32_t fcMs;
         PosFusionGps gps;
-        int32_t latE7,lonE7,northCm,eastCm,offsetXCm,offsetYCm;
+        int32_t latE7,lonE7,northCm,eastCm;
+        // reserved[0]==1: reused offsets carry diagnostics; remaining reserved bytes zero.
+        union {int32_t offsetXCm;uint32_t gpsEpochIntervalMs;};
+        // Low 16 bits: PositionWaitReason; high 16: event counter (modulo 65536).
+        union {int32_t offsetYCm;uint32_t waitEventWord;};
         uint16_t session,frameHeadingCd;
         uint8_t reserved[8];
     };
@@ -410,11 +416,27 @@ namespace RadioProtocol
     static_assert(sizeof(GpsDebugTelemetry)==72,"KDB1 compact body size");
     static_assert(sizeof(CompactTelemetryFragment)==32,"Compact ACK max size");
 
-    // AFD1: one immutable barometer event in SI units, 4 x 24-byte ACK parts.
+
+    // Survey v1: 3 immutable 24-byte fragments; bit 7 distinguishes ALT debug.
+    constexpr uint8_t BARO_SURVEY_PARTS=3;
+    constexpr uint32_t BARO_SURVEY_TTL_MS=180;
+    struct BaroSurveySnapshot {
+        uint32_t sequence, captureUs, baroUs, imuUs, rangeMs;
+        float pressureHpa, groundHpa;
+        int16_t temperatureCd, rollCd, pitchCd, yawCd;
+        int16_t gyroDps10[3], accelerationCms2[3], velocityCms[2];
+        int16_t zCm, vzCms, targetCm, commandCms;
+        uint16_t throttleUs, hoverUs, rangeMm, flags;
+        uint8_t rangeQuality, phase;
+        uint16_t xyAgeMs;
+    };
+    static_assert(sizeof(BaroSurveySnapshot)==72,"Baro survey wire size");
+
+    // AFD2: one immutable barometer event in SI units, 5 x 24-byte ACK parts.
     // Fields 49..67 in ALT UDP. Supporting measurement/innovation/status are
     // carried too, so they can be logged from this SAME event, not a newer PFD2.
-    constexpr uint32_t ALT_FUSION_DEBUG_MAGIC=0x41464431UL;
-    constexpr uint8_t ALT_FUSION_DEBUG_PARTS=4;
+    constexpr uint32_t ALT_FUSION_DEBUG_MAGIC=0x41464432UL;
+    constexpr uint8_t ALT_FUSION_DEBUG_PARTS=5;
     constexpr uint32_t ALT_FUSION_DEBUG_TRANSFER_MS=250;
     constexpr uint32_t ALT_FUSION_DEBUG_FRESH_MS=500;
     struct AltitudeFusionDebug {
@@ -424,10 +446,15 @@ namespace RadioProtocol
         float measurementM,innovationM,testRatio;
         uint16_t intervalMs;
         uint8_t status,predictionValid;
+        // Motion is sampled at motionCaptureMs, less than 60 ms after captureMs.
+        int16_t rollCd,pitchCd,yawRateDps10;
+        uint16_t horizontalSpeedCms;
+        uint32_t motionCaptureMs;
+        uint8_t posState,zSourceFlags,reserved[10];
     };
-    static_assert(sizeof(AltitudeFusionDebug)==96,"AFD1 snapshot size");
+    static_assert(sizeof(AltitudeFusionDebug)==120,"AFD2 snapshot size");
     static_assert(sizeof(AltitudeFusionDebug)==ALT_FUSION_DEBUG_PARTS*COMPACT_PART_BYTES,
-                  "AFD1 fragment count");
+                  "AFD2 fragment count");
 
     static_assert(sizeof(PidConfigAckPacket)==32,"PID ACK size");
     // POS1 is independent of IMU1: TFT/status consumers retain their old data.

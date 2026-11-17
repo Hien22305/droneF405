@@ -17,7 +17,7 @@ namespace AltitudeControlConfig {
     constexpr float MAX_PILOT_VELOCITY_CMS = 200.0f;
     constexpr float MAX_AUTO_VELOCITY_CMS = 100.0f;
     constexpr float TARGET_ACCEL_CMS2 = 200.0f;
-    constexpr float KP_POS_Z = 2.5f;
+    constexpr float KP_POS_Z = 2.0f;
     constexpr float KP_VEL_Z = 1.9f;
     constexpr float KI_VEL_Z = 2.5f;
     constexpr float KD_VEL_Z = 0.4f;

@@ -18,6 +18,7 @@
 #include "AttitudeController.h"
 #include "MotionMonitor.h"
 #include "Debug.h"
+#include "Telemetry.h"
 
 DroneState droneState;
 void setup(){
@@ -38,10 +39,11 @@ void loop(){
     static bool schedulerStarted=false;
     static uint16_t backgroundCost[8]={};
     static unsigned task=0;
+    static bool gpsServiced=false;
     const uint32_t nowUs=micros();
     if(!schedulerStarted||int32_t(nowUs-nextFastUs)>=0){
         const uint32_t interval=schedulerStarted?uint32_t(nowUs-lastFastUs):AppConfig::IMU_INTERVAL_US;
-        schedulerStarted=true;
+        schedulerStarted=true;gpsServiced=false;
         lastFastUs=nowUs;nextFastUs=nowUs+AppConfig::IMU_INTERVAL_US;
         // No catch-up reads: one physical sample per tick, actual dt retained.
         if(!s.altitude.armed&&s.imuTuning.received)
@@ -56,19 +58,30 @@ void loop(){
         NavigationEstimator::recordControlTiming(uint32_t(micros()-nowUs),interval);
         return;
     }
-    // One background job between checks of the fast deadline. Cooperative,
-    // not a hard real-time guarantee: log measured task/fast-loop overruns.
+    // Reserve a turn for a pending background job: GPS priority must not
+    // permanently starve the shared-I2C tasks when fast-loop headroom is tight.
     unsigned guard=unsigned(backgroundCost[task])+100;
     if(guard<500)guard=500;
-    if((task==2||task==5)&&guard<900)guard=900; // shared I2C transactions
+    if((task==2||task==5)&&guard<900)guard=900;
     if(guard>1200)guard=1200;
+    const int32_t remaining=int32_t(nextFastUs-nowUs);
+    if(!gpsServiced&&remaining>=350){
+        gpsServiced=true;
+        if(task==3||remaining<int32_t(guard)||remaining>=int32_t(guard+250)){
+            // One PVT at most, before the next estimator tick. No catch-up loop.
+            GpsReader::update(s.gps,!s.altitude.armed&&!s.control.armSwitchEnabled,180);
+            NavigationEstimator::recordBackgroundTiming(uint32_t(micros()-nowUs),3);
+            return;
+        }
+        // A job fits now but would no longer fit after GPS: serve that job first.
+    }
     if(int32_t(nextFastUs-nowUs)<int32_t(guard))return;
     switch(task){
     case 0:RadioLink::update(s.control,s.imuTuning,s.pidTuning,s.positionTuning,s.radio,s.power,
         s.imu,s.mtf,s.altitude,s.position,s.esc,s.gps,s.mag);break;
     case 1:OpticalFlowMTF::update(s.mtf);break;
-    case 2:BarometerBMP388::update(s.barometer);break;
-    case 3:GpsReader::update(s.gps,!s.altitude.armed&&!s.control.armSwitchEnabled);break;
+    case 2:BarometerBMP388::update(s.barometer);Telemetry::captureBarometer(s);break;
+    case 3:break; // GPS has its own bounded slice above.
     case 4:PowerMonitor::update(s.power);break;
     case 5:Magnetometer::update(s.mag,!s.altitude.armed);break;
     case 6:HomeReference::update(s.imu,s.gps,s.altitude.armed);

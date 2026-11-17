@@ -307,7 +307,8 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
         float flowHeightCm,
         PositionControlState& state,
         float& velocityXBodyCms,
-        float& velocityYBodyCms
+        float& velocityYBodyCms,
+        float* measuredYawRadS=nullptr
     )
     {
         state.rawFlowX = static_cast<float>(mtf.flowVelXAt1m);
@@ -342,6 +343,8 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
 
         const float gyroYawRadS =
             gyroYawDps * PI / 180.0f;
+
+        if(measuredYawRadS)*measuredYawRadS=gyroYawRadS;
 
         // Existing calibrated pitch/roll compensation.
         state.gyroCompensationX =
@@ -426,30 +429,57 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
 
 uint32_t lastImu=0,lastFlow=0,lastFlowTime=0;
 bool flowAllowed=true;
+MtfState flowSample;
+bool haveFlowSample=false,pairedRangeValid=false;
+// Two nominal 50Hz periods, in receiver time (MSP has no sensor epoch).
+constexpr int32_t MAX_FLOW_RANGE_SKEW_MS=40;
 }
-void NavigationMeasurements::begin(){clearGyroHistory();lastImu=lastFlow=lastFlowTime=0;flowAllowed=true;}
+void NavigationMeasurements::begin(){clearGyroHistory();lastImu=lastFlow=lastFlowTime=0;flowAllowed=true;haveFlowSample=pairedRangeValid=false;}
 void NavigationMeasurements::update(const ImuState& imu,const MtfState& mtf,PositionControlState& state){
     const auto& e=NavigationEstimator::output();
     if(imu.lastUpdateUs&&imu.lastUpdateUs!=lastImu&&imu.healthy){
         pushGyroHistory(imu.lastUpdateUs,imu.gyroPitchDps,imu.gyroRollDps,imu.gyroYawDps,imu.yawDeg);
         lastImu=imu.lastUpdateUs;
     }
-    state.flowFresh=mtf.initialized&&mtf.flowHealthy&&mtf.lastFlowUpdateUs&&uint32_t(micros()-mtf.lastFlowUpdateUs)<=150000;
-    float height=(e.nominal.p[2]-e.nominal.terrain)*100;
-    if(height>180||!e.heightValid)flowAllowed=false;else if(height<160)flowAllowed=true;
-    if(!state.flowFresh||!flowAllowed||!e.healthy||height<5||!mtf.rangeHealthy||
-        uint32_t(millis()-mtf.lastRangeUpdateMs)>150||mtf.flowQuality<25||mtf.flowSequence==lastFlow)return;
-    float bx=0,by=0;
-    if(!computeCompensatedFlowVelocityBody(mtf,height,state,bx,by))return;
+    const uint32_t nowUs=micros(),nowMs=millis();
+    if(!haveFlowSample||mtf.flowSequence!=flowSample.flowSequence){
+        flowSample=mtf;haveFlowSample=true;
+        const uint32_t flowRxMs=nowMs-uint32_t(nowUs-mtf.lastFlowUpdateUs)/1000U;
+        const int32_t skew=int32_t(mtf.lastRangeUpdateMs-flowRxMs);
+        pairedRangeValid=mtf.initialized&&mtf.rangeHealthy&&mtf.rangeQuality>=25&&
+            mtf.lastRangeUpdateMs&&uint32_t(nowMs-mtf.lastRangeUpdateMs)<150&&
+            mtf.distanceMm>=20&&mtf.distanceMm<=6000&&
+            skew>=-MAX_FLOW_RANGE_SKEW_MS&&skew<=MAX_FLOW_RANGE_SKEW_MS;
+    }
+    const auto& sample=flowSample;
+    state.flowFresh=sample.initialized&&sample.flowHealthy&&sample.lastFlowUpdateUs&&
+        uint32_t(nowUs-sample.lastFlowUpdateUs)<=150000;
+    const float slantM=sample.distanceMm*.001f;
+    const float tiltCos=cosf(imu.rollDeg*PI/180)*cosf(imu.pitchDeg*PI/180);
+    const float height=slantM*tiltCos*100;
+    if(height>180||!pairedRangeValid)flowAllowed=false;else if(height<160)flowAllowed=true;
+    if(!state.flowFresh||!flowAllowed||!e.healthy||height<5||tiltCos<=.82f||
+       sample.flowQuality<25||sample.flowSequence==lastFlow)return;
+    float bx=0,by=0,yawRadS=0;
+    // Camera-plane flow is scaled by slant range, not vertical clearance.
+    if(!computeCompensatedFlowVelocityBody(sample,slantM*100,state,bx,by,&yawRadS))return;
     float yaw=0;
-    const uint32_t stamp=mtf.lastFlowUpdateUs-NavigationEstimatorConfig::FLOW_DELAY_US;
+    const uint32_t stamp=sample.lastFlowUpdateUs-NavigationEstimatorConfig::FLOW_DELAY_US;
     if(!yawAt(stamp,yaw))return;
+    const float forward=bx/(slantM*100),right=by/(slantM*100);
+    // Shared laser uncertainty is rank-one across X/Y. Its largest-eigenvalue
+    // diagonal bound is conservative and keeps the existing scalar pair update.
+    const float uncorrectedX=forward+yawRadS*MTF_OFFSET_Y_CM/(slantM*100);
+    const float uncorrectedY=right-yawRadS*MTF_OFFSET_X_CM/(slantM*100);
+    const float relativeRangeSigma=NavigationEstimatorConfig::RANGE_STD_M/slantM;
+    const float rangeNoiseVariance=(uncorrectedX*uncorrectedX+uncorrectedY*uncorrectedY)*
+        relativeRangeSigma*relativeRangeSigma;
+    const bool queued=NavigationEstimator::submitFlow(stamp,forward,right,slantM,rangeNoiseVariance);
+    lastFlow=sample.flowSequence; // never replay the same observation after a queue rejection
+    if(!queued)return;
     float rad=-yaw*PI/180,c=cosf(rad),sn=sinf(rad);
     state.velocityXRawCms=c*bx-sn*by;state.velocityYRawCms=sn*bx+c*by;
-    state.lastFlowProcessedUs=mtf.lastFlowUpdateUs;state.lastFlowSequence=mtf.flowSequence;
-    state.flowDtS=lastFlowTime?uint32_t(mtf.lastFlowUpdateUs-lastFlowTime)*1e-6f:0;
-    lastFlowTime=mtf.lastFlowUpdateUs;lastFlow=mtf.flowSequence;
-    // Reconstruct normalized velocity. The EKF handles slant distance and tilt
-    // itself, retaining covariance with terrain, velocity and attitude.
-    NavigationEstimator::submitFlow(stamp,bx/height,by/height);
+    state.lastFlowProcessedUs=sample.lastFlowUpdateUs;state.lastFlowSequence=sample.flowSequence;
+    state.flowDtS=lastFlowTime?uint32_t(sample.lastFlowUpdateUs-lastFlowTime)*1e-6f:0;
+    lastFlowTime=sample.lastFlowUpdateUs;lastFlow=sample.flowSequence;
 }

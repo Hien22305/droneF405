@@ -9,7 +9,7 @@ namespace
 {
     // Gain PID lấy từ PidTuningState, mặc định giữ đúng bộ cũ.
 
-    constexpr float MAX_TARGET_ANGLE_DEG = 30.0f;
+    constexpr float MAX_TARGET_ANGLE_DEG = 40.0f;
     constexpr float MAX_TARGET_RATE_DPS = 250.0f;
 
     constexpr float ROLL_PITCH_I_LIMIT_US = 50.0f;

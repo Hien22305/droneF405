@@ -64,7 +64,12 @@ public:
     // Optional final argument preserves existing four-argument callers.
     bool barometer(float height,float variance,float& ratio,float gateSigma=5.0f);
     bool range(float slant,float variance,float& ratio);
-    bool flow(unsigned axis,float normalizedVelocity,float variance,float& ratio);
+    // Optional gate keeps existing four-argument callers at the previous 3 sigma.
+    bool flow(unsigned axis,float normalizedVelocity,float variance,float& ratio,float gateSigma=3.0f);
+    // Independent measured slant range for FLOW only; other sensor models stay unchanged.
+    static float flowObservation(const Nominal&,unsigned axis,float slantM,float h[N]);
+    bool flowWithRange(unsigned axis,float normalizedVelocity,float slantM,float variance,
+                       float& ratio,float gateSigma);
     bool gravity(unsigned axis,float specificForce,float variance,float& ratio);
     bool valid(bool checkPsd=true) const;
     void rebaseBarometer(float measurement);

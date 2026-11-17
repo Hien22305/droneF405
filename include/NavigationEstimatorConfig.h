@@ -29,7 +29,7 @@ constexpr unsigned GPS_DELAY_US=100000, FLOW_DELAY_US=24000, BARO_DELAY_US=20000
 constexpr unsigned MAX_UPDATE_US=1200;
 constexpr unsigned MAX_SCALAR_UPDATES_PER_TICK=6;
 constexpr unsigned GROUND_INTERVAL_US=100000;
-constexpr float BARO_STD_M=.15f, RANGE_STD_M=.05f;
+constexpr float BARO_STD_M=.2f, RANGE_STD_M=.02f;
 // Smooth, sample-time motion scheduling. Gate is a rejection threshold,
 // independent of the adaptive measurement variance below.
 constexpr float BARO_GATE_SIGMA=2.0f; // quiet minimum / robust soft threshold
@@ -49,7 +49,7 @@ constexpr float BARO_ADAPTIVE_MIN_SIGMA_M=.10f;
 constexpr float BARO_ADAPTIVE_HIGH_SIGMA_M=.30f;
 constexpr float BARO_ADAPTIVE_MAX_VARIANCE_SCALE=4.0f;
 constexpr unsigned BARO_ADAPTIVE_RESET_GAP_US=250000;
-constexpr float FLOW_STD_AT_1M_MPS=.10f, FLOW_STD_FLOOR_MPS=.03f;
+constexpr float FLOW_STD_AT_1M_MPS=.15f, FLOW_STD_FLOOR_MPS=.05f;
 constexpr float GPS_POS_FLOOR_M=2, GPS_POS_SCALE=5;
 constexpr float GPS_VEL_FLOOR_MPS=.06f;
 constexpr float GPS_Z_FLOOR_M=3, GPS_Z_SCALE=2;

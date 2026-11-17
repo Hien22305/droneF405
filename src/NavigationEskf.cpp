@@ -46,6 +46,22 @@ float Filter::observation(const Nominal& x,unsigned kind,unsigned axis,float h[N
     float predicted=sign*body[axis]*c/height;
     h[P+2]=-predicted/height;h[TERRAIN]=predicted/height;return predicted;
 }
+float Filter::flowObservation(const Nominal& x,unsigned axis,float slantM,float h[N]){
+    memset(h,0,sizeof(float)*N);
+    if(axis>1||!isfinite(slantM)||slantM<.02f||slantM>6)return NAN;
+    float r[3][3];rotation(x,r);float body[3]={};
+    for(unsigned a=0;a<3;++a)for(unsigned j=0;j<3;++j)body[a]+=r[j][a]*x.v[j];
+    const float sign=axis==0?1.0f:-1.0f;
+    float s[3][3];skew(body,s);
+    for(unsigned j=0;j<3;++j){h[j]=sign*s[axis][j]/slantM;h[V+j]=sign*r[j][axis]/slantM;}
+    // No direct Z/terrain Jacobian: distance comes from this sensor sample.
+    return sign*body[axis]/slantM;
+}
+bool Filter::flowWithRange(unsigned axis,float z,float slantM,float variance,float& ratio,float gateSigma){
+    float h[N];const float predicted=flowObservation(x,axis,slantM,h);
+    if(!isfinite(z)||!isfinite(predicted)){ratio=INFINITY;return false;}
+    return scalar(z-predicted,h,variance,gateSigma,ratio);
+}
 void Filter::rotation(const Nominal& x,float r[3][3]){
     const float a=x.q[0],b=x.q[1],c=x.q[2],d=x.q[3];
     r[0][0]=1-2*(c*c+d*d);r[0][1]=2*(b*c-a*d);r[0][2]=2*(b*d+a*c);
@@ -313,10 +329,10 @@ bool Filter::range(float z,float variance,float& ratio){
     const float originalRatio=ratio;float adjustedRatio;
     const bool accepted=scalar(residual,h,adjustedVariance,5,adjustedRatio);
     ratio=originalRatio;return accepted;}
-bool Filter::flow(unsigned a,float z,float variance,float& ratio){
+bool Filter::flow(unsigned a,float z,float variance,float& ratio,float gateSigma){
     if(a>1||x.p[2]-x.terrain<.05f||x.p[2]-x.terrain>2.3f)return false;
     float r[3][3];rotation(x,r);if(r[2][2]<.82f)return false;
-    float h[N];float predicted=observation(x,1,a,h);return scalar(z-predicted,h,variance,5,ratio);}
+    float h[N];float predicted=observation(x,1,a,h);return scalar(z-predicted,h,variance,gateSigma,ratio);}
 bool Filter::gravity(unsigned a,float z,float variance,float& ratio){
     if(a>2)return false;
     float h[N];float predicted=observation(x,2,a,h);return scalar(z-predicted,h,variance,5,ratio);}

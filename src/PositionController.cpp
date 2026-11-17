@@ -337,9 +337,7 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
             {
                 state.braking = true;
                 state.stickWasActive = false;
-                state.lowSpeedTimeS = 0.0f;
-                state.velocityIntegralXDeg = 0.0f;
-                state.velocityIntegralYDeg = 0.0f;
+                state.lowSpeedTimeS = 0.0f; // retain learned wind trim through release
             }
 
             if (state.braking)
@@ -371,7 +369,8 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
                 );
 
                 if (
-                    speedCms < BRAKE_COMPLETE_SPEED_CMS &&
+                    speedCms < fmaxf(BRAKE_COMPLETE_SPEED_CMS,
+                        fminf(15.0f,NavigationEstimator::output().velocitySigma*100.0f)) &&
                     targetSpeedCms < BRAKE_COMPLETE_SPEED_CMS
                 )
                 {
@@ -443,39 +442,6 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
         state.velocityErrorYCms =
             state.targetVelocityYSmoothedCms - velocityYForPid;
 
-        const float integralLimit=VELOCITY_I_LIMIT_DEG;
-        const bool allowIntegral =
-            state.phase == PositionPhase::Hold;
-        const bool predictionCoast = (state.fusionFlags & FusionStatus::CONTROL_COAST) != 0;
-
-        // During a bounded IMU-only interval, retain the learned trim but
-        // do not integrate uncertain velocity. Keep braking and its target.
-        if (allowIntegral && !predictionCoast)
-        {
-            state.velocityIntegralXDeg +=
-                positionTuningRuntime.Ki_Vel_XY * state.velocityErrorXCms * dt;
-
-            state.velocityIntegralYDeg +=
-                positionTuningRuntime.Ki_Vel_XY * state.velocityErrorYCms * dt;
-
-            state.velocityIntegralXDeg = constrain(
-                state.velocityIntegralXDeg,
-                -integralLimit,
-                integralLimit
-            );
-
-            state.velocityIntegralYDeg = constrain(
-                state.velocityIntegralYDeg,
-                -integralLimit,
-                integralLimit
-            );
-        }
-        else if (!allowIntegral)
-        {
-            state.velocityIntegralXDeg = 0.0f;
-            state.velocityIntegralYDeg = 0.0f;
-        }
-
         // ---------------------------------------------------------
         // D-TERM — GIỐNG KHÂU D CỦA CODE CŨ
         //
@@ -519,6 +485,47 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
             dAccelFilterYCms2 =
                 (1.0f - D_ACCEL_LPF_ALPHA) * dAccelFilterYCms2 +
                 D_ACCEL_LPF_ALPHA * dAccelYCms2;
+        }
+
+        const float integralLimit=VELOCITY_I_LIMIT_DEG;
+        const bool allowIntegral =
+            state.phase == PositionPhase::Hold || state.phase == PositionPhase::Brake ||
+            state.phase == PositionPhase::Pilot;
+        const bool predictionCoast = (state.fusionFlags & FusionStatus::CONTROL_COAST) != 0;
+
+        // During a bounded IMU-only interval, retain the learned trim but
+        // do not integrate uncertain velocity. Keep braking and its target.
+        if (allowIntegral && !predictionCoast)
+        {
+            // Conservative inscribed limit: both hold-frame axes inside
+            // maxAngle/sqrt(2) stays inside either body-axis angle limit.
+            const float kp=state.phase==PositionPhase::Pilot?
+                positionTuningRuntime.Kp_Pilot_Vel_XY:positionTuningRuntime.Kp_Vel_XY;
+            const float ux=kp*state.velocityErrorXCms+state.velocityIntegralXDeg+
+                positionTuningRuntime.Kd_Vel_XY*dAccelFilterXCms2;
+            const float uy=kp*state.velocityErrorYCms+state.velocityIntegralYDeg+
+                positionTuningRuntime.Kd_Vel_XY*dAccelFilterYCms2;
+            if(fabsf(ux)<MAX_POSITION_ANGLE_DEG*.70710678f||ux*state.velocityErrorXCms<0)
+                state.velocityIntegralXDeg += positionTuningRuntime.Ki_Vel_XY*state.velocityErrorXCms*dt;
+            if(fabsf(uy)<MAX_POSITION_ANGLE_DEG*.70710678f||uy*state.velocityErrorYCms<0)
+                state.velocityIntegralYDeg += positionTuningRuntime.Ki_Vel_XY*state.velocityErrorYCms*dt;
+
+            state.velocityIntegralXDeg = constrain(
+                state.velocityIntegralXDeg,
+                -integralLimit,
+                integralLimit
+            );
+
+            state.velocityIntegralYDeg = constrain(
+                state.velocityIntegralYDeg,
+                -integralLimit,
+                integralLimit
+            );
+        }
+        else if (!allowIntegral)
+        {
+            state.velocityIntegralXDeg = 0.0f;
+            state.velocityIntegralYDeg = 0.0f;
         }
 
         const float velocityKp =
@@ -602,11 +609,19 @@ void PositionController::update(const ControlState& control,const ImuState& imu,
     if(control.positionHoldEnabled!=state.requested||!control.positionHoldEnabled){
         state.holdTargetValid=false;state.holdSuspended=false;}
     state.requested=control.positionHoldEnabled;
-    const bool canControl=altitude.armed&&altitude.pilotControlEnabled&&altitude.altitudeHoldActive&&
-        !altitude.altitudeDegraded&&e.xyValid&&imu.rawHealthy&&imu.attitudeHealthy&&imu.healthy&&uint32_t(micros()-imu.lastUpdateUs)<10000;
+    // Preserve the original takeoff entry; only allow ongoing ALT degradation
+    // to keep POS when its own XY and attitude requirements remain valid.
+    const bool canControl=altitude.armed&&altitude.pilotControlEnabled&&
+        (altitude.altitudeHoldActive||altitude.altitudeDegraded)&&e.xyValid&&imu.rawHealthy&&imu.attitudeHealthy&&imu.healthy&&uint32_t(micros()-imu.lastUpdateUs)<10000;
     if(!altitude.armed){takeoffHoldPending=true;state.holdTargetValid=false;}
     const bool takeoffStart=takeoffHoldPending&&canControl&&state.requested;
     if(canControl)takeoffHoldPending=false;
+    if(state.active&&state.requested&&altitude.armed&&!canControl){
+        const uint16_t reasons=(!altitude.altitudeHoldActive&&!altitude.altitudeDegraded?NavigationEstimator::WAIT_ALT:0)|
+            (!imu.rawHealthy||!imu.attitudeHealthy||!imu.healthy||uint32_t(micros()-imu.lastUpdateUs)>=10000?NavigationEstimator::WAIT_IMU:0)|
+            (!altitude.pilotControlEnabled?NavigationEstimator::WAIT_PILOT:0);
+        NavigationEstimator::recordPositionWait(reasons);
+    }
     if(!canControl||!state.requested){
         state.active=false;state.holdTargetValid=false;
         state.phase=state.requested?PositionPhase::SensorFallback:PositionPhase::Inactive;

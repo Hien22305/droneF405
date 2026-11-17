@@ -8,7 +8,7 @@
 #include "AppConfig.h"
 #include "RadioProtocol.h"
 #include "RadioLink.h"
-#include "Telemetry.h"
+#include "Telemetry.h"  
 #include "ParameterManager.h"
 
 namespace
@@ -147,7 +147,7 @@ namespace
     void updateTargets(ControlState& state)
     {
         state.verticalVelocityTargetCms = constrain(
-            static_cast<float>(state.throttleCommand), -100.0f, 100.0f
+            static_cast<float>(state.throttleCommand), -200.0f, 200.0f
         );
         state.yawRateTargetDps = static_cast<float>(state.yawRateDps10) / 10.0f;
         state.pitchAngleTargetDeg = static_cast<float>(state.pitchAngleCd) / 100.0f;
@@ -313,7 +313,7 @@ bool RadioLink::begin(RadioState& state)
     }
 
     radio.setChannel(AppConfig::RADIO_CHANNEL);
-    radio.setDataRate(RF24_250KBPS);
+    radio.setDataRate(RF24_1MBPS);
     radio.setPALevel(RF24_PA_MIN);
     radio.setCRCLength(RF24_CRC_16);
     radio.setAutoAck(true);
@@ -325,7 +325,7 @@ bool RadioLink::begin(RadioState& state)
 
     Telemetry::begin([](uint8_t pipe,const void* data,uint8_t len)->bool{
         return radio.writeAckPayload(pipe,data,len);
-    },Telemetry::Profile::Altitude);
+    });
 
     state.initialized = true;
     state.linkActive = false;
