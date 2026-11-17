@@ -221,6 +221,74 @@ struct BaroAdaptive {
         return baseVariance*scale;
     }
 } baroAdaptive;
+constexpr bool BARO_SHORT_GUARD_ENABLED = true; // true để chạy thử
+
+struct BaroShortGuard {
+    bool active = false, flagged = false;
+    uint8_t high = 0;
+    uint32_t anchorUs = 0, lastUs = 0, lastBadUs = 0;
+    float anchorM = 0, dz = 0, vz = 0, rScale = 1;
+
+    void reset() { *this = BaroShortGuard{}; }
+
+    void predict(float dt, float coreDz, float coreVz0, float coreDv) {
+        if (!active) return;
+
+        // Dùng phần tăng do IMU, không chép lại Z/Vz sau fusion baro.
+        dz += coreDz + (vz - coreVz0) * dt;
+        vz += coreDv;
+    }
+
+    float observe(uint32_t t, float baroM, float coreVz) {
+        if (!isfinite(baroM) || !isfinite(coreVz) || !isfinite(dz)) {
+            reset();
+            return 1.0f;
+        }
+
+        const uint32_t gap = uint32_t(t - lastUs);
+        if (!active || gap > 100000U) {
+            reset();
+            active = true;
+            anchorUs = lastUs = t;
+            anchorM = baroM;
+            vz = coreVz;
+            return 1.0f;
+        }
+
+        if (!gap) return rScale;
+        lastUs = t;
+
+        const uint32_t age = uint32_t(t - anchorUs);
+        if (age >= 120000U) {
+            if ((baroM - anchorM) - dz > 0.20f) {
+                if (high < 3) ++high;
+                if (high == 3) {
+                    flagged = true;
+                    lastBadUs = t;
+                }
+            } else {
+                high = 0;
+            }
+        }
+
+        if (flagged && uint32_t(t - lastBadUs) > 400000U)
+            flagged = false;
+
+        const float dt = gap * 1e-6f;
+        const float target = flagged ? 4.0f : 1.0f;
+        const float tau = flagged ? 0.10f : 0.75f;
+        rScale += dt / (tau + dt) * (target - rScale);
+
+        if (age >= 500000U) {
+            anchorUs = t;
+            anchorM = baroM;
+            dz = 0;
+            vz = coreVz;
+            high = 0;
+        }
+        return rScale;
+    }
+} baroShort;
 float squareValue(float x){return x*x;}
 float wrapDegrees(float v){v=fmodf(v+180,360);if(v<0)v+=360;return v-180;}
 bool headingUsable(uint32_t t){
@@ -555,7 +623,7 @@ float baroWindMeasurement(const Event& e,bool datum){
     const float weight=fmaxf(flowWeight,gpsWeight);
     return weight>0?e.z[0]+weight*baroWindHeightDeltaM(ekf.x,BARO_WIND_COEFF):e.z[0];
 }
-bool robustBarometer(float measurement,float variance,float gate,float& ratio){
+bool robustBarometer(float measurement, float variance, float gate, float& ratio, bool checkBaro){
     const float innovation=measurement-ekf.x.p[2]-ekf.x.baroBias;
     const float phZ=ekf.covariance[P+2][P+2]+ekf.covariance[P+2][BARO];
     const float phVz=ekf.covariance[V+2][P+2]+ekf.covariance[V+2][BARO];
@@ -570,7 +638,12 @@ bool robustBarometer(float measurement,float variance,float gate,float& ratio){
     float requiredS=fmaxf(originalS,innovation*innovation/(BARO_GATE_SIGMA*BARO_GATE_SIGMA));
     requiredS=fmaxf(requiredS,fabsf(phZ*innovation)/BARO_MAX_Z_CORRECTION_M);
     requiredS=fmaxf(requiredS,fabsf(phVz*innovation)/BARO_MAX_VZ_CORRECTION_MPS);
-    const float appliedR=variance+(requiredS-originalS);
+    const float rScale = checkBaro
+        ? baroShort.observe(coreUs, measurement, ekf.x.v[2])
+        : 1.0f;
+
+    const float appliedR = (variance + (requiredS - originalS)) *
+        (phZ * innovation > 0.0f ? rScale : 1.0f);
     float adjustedRatio=0;
     return ekf.barometer(measurement,appliedR,adjustedRatio,gate);
 }
@@ -619,10 +692,18 @@ void fuse(const Event& e){
         debug.predictionValid=ekf.predictionDiagnosticsValid?1:0;
         debug.accelerationZ=ekf.predictionAccelerationZ;debug.accelBiasZ=ekf.predictionAccelBiasZ;
         const bool biasOnly=e.z[2]<=0||(groundDatumHeld&&!wasArmed);
+        const bool rangeFresh = out.rangeHeightUs &&
+            uint32_t(coreUs - out.rangeHeightUs) < 350000U;
+        const bool checkBaro = BARO_SHORT_GUARD_ENABLED && wasArmed &&
+            e.z[7] > 0.5f && out.heightValid &&
+            out.verticalVelocitySigma < 0.25f &&
+            !datum && !biasOnly && !rangeFresh;
+        if (!checkBaro && baroShort.active) baroShort.reset();
+
         bool ok=false;
         if(attempt){
             ok=biasOnly?updateBaroBiasOnly(measurement,measurementVariance,gate,ratio):
-                robustBarometer(measurement,measurementVariance,gate,ratio);
+                robustBarometer(measurement,measurementVariance,gate,ratio,checkBaro);
             ok=finishSource(Source::Barometer,e.t,ok,numericBefore);
         }
         uint8_t result=ok?(biasOnly?2:1):4;
@@ -910,6 +991,7 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
 }
 }
 void begin(){
+    baroShort.reset();
     posDiagnostics=PositionDiagnostics{};currentWaitReasons=waitEventCounter=0;
     out=Output{};head=count=eventCount=0;lastImu=coreUs=startUs=0;
     frameHeadingDeg=INITIAL_TRUE_HEADING_DEG;headingCandidate=0;headingAligned=INITIAL_HEADING_VALID;
@@ -986,6 +1068,7 @@ bool submitFlow(uint32_t t,float forward,float right,float slantM,float rangeNoi
     e.z[3]=slantM;e.z[4]=rangeNoiseVariance;return queue(e);
 }
 void barometerDatumChanged(uint32_t previousSampleMs){
+    baroShort.reset();
     baroDatumPending=true;lastBaro=previousSampleMs;baroInput.reset();baroAdaptive.reset();
     ekf.barometerDiagnostics=BarometerDiagnostics{};
     altitudeFusionDiag=AltitudeFusionDiagnostics{};
@@ -1116,6 +1199,7 @@ void update(DroneState& s){
             Event e;e.kind=BAROMETER;e.t=beginUs-uint32_t(now-s.barometer.lastUpdateMs)*1000U-BARO_DELAY_US;
             e.z[0]=measurement;e.z[1]=squareValue(BARO_STD_M);e.z[2]=1;e.z[4]=inputInterval;e.z[5]=baroGateAt(e.t);
             if(BARO_WIND_COMP_ENABLED)e.z[6]=s.altitude.armed?1.0f:0.0f;
+            e.z[7] = s.altitude.altitudeHoldActive ? 1.0f : 0.0f;
             if(s.control.positionHoldEnabled&&rangeOwnsHeight){
                 e.z[2]=fade;
                 if(fade>0)e.z[1]/=fade; // old POS 1.8..2.0m information fade
@@ -1242,6 +1326,7 @@ void update(DroneState& s){
         }
         groundDatumPending=false;
     }
+    if (wasArmed != s.altitude.armed) baroShort.reset();
     wasArmed=s.altitude.armed;
     unsigned updateBudget=MAX_SCALAR_UPDATES_PER_TICK;
     bool changed=false,predicted=false;
@@ -1270,7 +1355,15 @@ void update(DroneState& s){
             if(uint32_t(end-coreUs)>=EKF_PERIOD_US)break;
         }
         if(!n||uint32_t(end-coreUs)<EKF_PERIOD_US)break;
+        const float zBefore = ekf.x.p[2], vzBefore = ekf.x.v[2];
         if(!ekf.predictBatch(batch,n)){fail(CORE_INVALID);break;}
+
+        if (BARO_SHORT_GUARD_ENABLED && baroShort.active) {
+            baroShort.predict(uint32_t(end - coreUs) * 1e-6f,
+                              ekf.x.p[2] - zBefore,
+                              vzBefore,
+                              ekf.x.v[2] - vzBefore);
+        }
         delayedOutput=history[(head+n-1)%IMUS].output;
         coreUs=end;head=(head+n)%IMUS;count-=n;
         predicted=changed=true;++out.predictCount;
