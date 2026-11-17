@@ -19,7 +19,7 @@
 #include "MotionMonitor.h"
 #include "Debug.h"
 #include "Telemetry.h"
-
+//testvscode
 DroneState droneState;
 void setup(){
     pinMode(Pins::LED_BLUE,OUTPUT);digitalWrite(Pins::LED_BLUE,LOW);
