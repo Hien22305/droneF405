@@ -91,6 +91,12 @@ struct AltitudeFusionDiagnostics {
     float measurementM=0,innovationM=0,testRatio=0;
     uint16_t intervalMs=0;
     uint8_t status=0,predictionValid=0;
+    // Diagnostic integral at coreUs, BEFORE this measurement. Seeded from the
+    // ESKF at init/recovery/ARM/DISARM and confirmed stationary ground datum.
+    // No subsequent direct Z/Vz measurement corrections; ESKF attitude/bias
+    // are still shared. Invalid data: NaN, NaN, UINT32_MAX. Never used to fly.
+    float imuPredictionZM=NAN,imuPredictionVzMps=NAN;
+    uint32_t imuPredictionAgeUs=UINT32_MAX;
 };
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics();
 struct GpsCoordinates {

@@ -231,7 +231,8 @@ bool queuePidConfigAck(const PidTuningState&);
             altitudeEvent.posState=!pos.requested?0:!pos.active?1:pos.phase==PositionPhase::Pilot?2:
                 pos.phase==PositionPhase::Brake?3:4;
             altitudeEvent.zSourceFlags=estimate.altitudeSourceFlags;
-            memset(altitudeEvent.reserved,0,sizeof(altitudeEvent.reserved));
+            setAltitudeImuPrediction(altitudeEvent,d.imuPredictionZM,d.imuPredictionVzMps,
+                                     d.imuPredictionAgeUs);
             ++altitudeEventId;altitudeEventPart=0;
         }
         CompactTelemetryFragment p{};p.magic=ALT_FUSION_DEBUG_MAGIC;
@@ -244,12 +245,69 @@ bool queuePidConfigAck(const PidTuningState&);
             lastAltitudeEventSequence=altitudeEvent.sequence;}
         ++altitudeEventPart;return true;
     }
+
+    RadioProtocol::AltGpsVerticalSnapshot altitudeGps{};
+    uint16_t altitudeGpsId=0;
+    uint8_t altitudeGpsPart=RadioProtocol::HORIZONTAL_TUNE_PARTS;
+    uint32_t lastAltitudeGpsMs=0;
+    bool haveAltitudeGps=false;
+    bool queueAltitudeGps() {
+        using namespace RadioProtocol;
+        const uint32_t now=millis();
+        if(altitudeGpsPart<HORIZONTAL_TUNE_PARTS&&uint32_t(now-altitudeGps.fcMs)>=400U)
+            altitudeGpsPart=HORIZONTAL_TUNE_PARTS;
+        if(altitudeGpsPart>=HORIZONTAL_TUNE_PARTS) {
+            // Two bounded optional ACK slots, never synchronous UART reads.
+            const uint32_t period=exchangeRate>=85?250U:exchangeRate>=70?400U:
+                exchangeRate>=50?600U:1000U;
+            if(haveAltitudeGps&&uint32_t(now-lastAltitudeGpsMs)<period)return false;
+            const auto& gps=droneState.gps;
+            const auto& home=HomeReference::state();
+            altitudeGps={};altitudeGps.fcMs=now;
+            altitudeGps.marker=ALT_GPS_VERTICAL_MARKER;
+            altitudeGps.formatMagic=ALT_GPS_VERTICAL_FORMAT;
+            altitudeGps.zM=altitudeGps.vzMps=NAN;
+            altitudeGps.gpsSequence=gps.sequence;altitudeGps.sampleMs=gps.lastPvtMs;
+            altitudeGps.epochMs=gps.epochMs;altitudeGps.homeSampleMs=home.positionMs;
+            altitudeGps.fixType=gps.fixType;altitudeGps.satellites=gps.satellites;
+            const bool complete=gps.protocol==2&&gps.epochComplete&&gps.sequence;
+            const bool fix=gps.fixValid&&gps.fixType>=3&&gps.fixType<=4;
+            const bool fresh=complete&&uint32_t(now-gps.lastPvtMs)<ALT_GPS_SAMPLE_FRESH_MS;
+            const bool origin=(home.flags&NAV_ORIGIN_READY)!=0;
+            altitudeGps.flags=(complete?ALT_GPS_COMPLETE:0)|(fix?ALT_GPS_FIX_3D:0)|
+                (fresh?ALT_GPS_FRESH:0)|(origin?ALT_GPS_HOME_READY:0);
+            // Use the shared HOME's relative GPS Z, never ESKF Z or a bias-
+            // corrected measurement. Require the SAME complete NAV-PVT epoch.
+            if(fresh&&fix&&origin&&gps.altitudeValid&&(home.flags&NAV_UP_VALID)&&
+               home.positionMs==gps.positionMs&&gps.positionMs==gps.lastPvtMs&&
+               gps.altitudeMs==gps.lastPvtMs&&isfinite(home.upM)) {
+                altitudeGps.zM=home.upM;altitudeGps.flags|=ALT_GPS_Z_VALID;
+            }
+            // NAV-PVT velD is down-positive; export climb-positive GPS Vz.
+            if(fresh&&fix&&gps.velocityValid&&gps.velocity3d&&gps.velocityMs==gps.lastPvtMs) {
+                altitudeGps.vzMps=-float(gps.velD)*.001f;altitudeGps.flags|=ALT_GPS_VZ_VALID;
+            }
+            if(complete&&gps.accuracyValid&&gps.vAccMm&&gps.sAccMmS) {
+                altitudeGps.vAccMm=gps.vAccMm;altitudeGps.sAccMmS=gps.sAccMmS;
+                altitudeGps.flags|=ALT_GPS_ACCURACY;
+            }
+            ++altitudeGpsId;altitudeGpsPart=0;
+        }
+        CompactTelemetryFragment p{};p.magic=HORIZONTAL_TUNE_MAGIC;
+        p.snapshotId=altitudeGpsId;p.part=altitudeGpsPart;
+        p.age8Ms=uint8_t((uint32_t(now-altitudeGps.fcMs)+7U)/8U);
+        memcpy(p.payload,reinterpret_cast<const uint8_t*>(&altitudeGps)+
+            unsigned(altitudeGpsPart)*COMPACT_PART_BYTES,COMPACT_PART_BYTES);
+        if(!send(1,&p,sizeof(p)))return false;
+        if(!altitudeGpsPart){haveAltitudeGps=true;lastAltitudeGpsMs=now;}
+        ++altitudeGpsPart;return true;
+    }
     bool queueAltitudeProfile(const ImuState& imu,const MtfState& mtf,const AltitudeControlState& alt) {
         // Finish the immutable event before other ALT packets. UI/IMU and
         // tuning ACK deadlines are still checked by the caller first.
         if(altitudeEventPart<RadioProtocol::ALT_FUSION_DEBUG_PARTS&&queueAltitudeEvent())return true;
-        // Round robin prevents the base packet or diagnostics from starving
-        // the five immutable fusion fragments on a constrained ACK link.
+        // Preserve the existing ALT round robin. GPS uses only spare slots;
+        // even a pending GPS fragment must not displace an existing deadline.
         for(unsigned attempt=0;attempt<4;++attempt) {
             const uint8_t turn=altitudeLogTurn;
             altitudeLogTurn=uint8_t((altitudeLogTurn+1)%4);
@@ -257,7 +315,7 @@ bool queuePidConfigAck(const PidTuningState&);
                 turn==2?queueAltitudeHealth():queueAltitudeEvent();
             if(ok)return true;
         }
-        return false;
+        return queueAltitudeGps();
     }
     bool queueUiTelemetry(const PowerState& power, const ImuState& imu,
         const MtfState& mtf, const AltitudeControlState& altitude,
@@ -696,6 +754,8 @@ void Telemetry::begin(AckWriter writer,Profile profile){
     haveAltitudeDiag=haveAltitudeHealth=haveAltitudeEvent=false;
     lastAltitudeDiagMs=lastAltitudeHealthMs=lastAltitudeEventMs=lastAltitudeEventSequence=0;
     altitudeLogTurn=0;altitudeEventId=0;altitudeEventPart=RadioProtocol::ALT_FUSION_DEBUG_PARTS;
+    altitudeGps={};altitudeGpsId=0;altitudeGpsPart=RadioProtocol::HORIZONTAL_TUNE_PARTS;
+    lastAltitudeGpsMs=0;haveAltitudeGps=false;
     RadioProtocol::UiTelemetryPacket initial{};initial.magic=RadioProtocol::UI_TELEMETRY_MAGIC;
     initial.sequence=uiTelemetrySequence++;
     if(send)send(1,&initial,sizeof(initial));

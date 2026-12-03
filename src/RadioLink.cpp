@@ -147,7 +147,7 @@ namespace
     void updateTargets(ControlState& state)
     {
         state.verticalVelocityTargetCms = constrain(
-            static_cast<float>(state.throttleCommand), -100.0f, 100.0f
+            static_cast<float>(state.throttleCommand), -200.0f, 200.0f
         );
         state.yawRateTargetDps = static_cast<float>(state.yawRateDps10) / 10.0f;
         state.pitchAngleTargetDeg = static_cast<float>(state.pitchAngleCd) / 100.0f;

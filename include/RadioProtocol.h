@@ -1,6 +1,9 @@
 #pragma once
 
 #include <Arduino.h>
+#include <stddef.h>
+#include <math.h>
+#include <string.h>
 
 namespace RadioProtocol
 {
@@ -306,7 +309,7 @@ namespace RadioProtocol
     // accepted bit0=Z accepted, bit1=Vz accepted for this consumed epoch.
     // Missing signed values use INT32_MIN/INT16_MIN; missing accuracy UINT16_MAX.
     constexpr uint16_t ALT_GPS_DIAG_MARKER=0xA917U;
-    constexpr uint8_t ALT_UDP_FIELD_COUNT=73;
+    constexpr uint8_t ALT_UDP_FIELD_COUNT=82;
     struct PosFusionDiag {
         uint32_t magic,fcMs;
         uint8_t gpsPosRatio100,gpsVelRatio100,flowRatio100,flowAcquireCount;
@@ -352,6 +355,38 @@ namespace RadioProtocol
         uint16_t maxUpdateUs,dropped;
     };
     static_assert(sizeof(HorizontalTuneTelemetry)==48,"HFT1 body size");
+
+    // ALT82 uses the existing HFT1 two-fragment transport ONLY in the ALT
+    // profile. Its 48-byte body fits the unchanged controller staging buffer.
+    // POS/HFT1 and the 120-byte ALT76 fusion event retain their exact layouts.
+    constexpr uint16_t ALT_GPS_VERTICAL_MARKER=0xA782U;
+    constexpr uint32_t ALT_GPS_VERTICAL_FORMAT=0x41564731UL; // AVG1
+    constexpr uint32_t ALT_GPS_SAMPLE_FRESH_MS=350U;
+    constexpr uint16_t ALT_GPS_COMPLETE=1U,ALT_GPS_FIX_3D=2U;
+    constexpr uint16_t ALT_GPS_Z_VALID=4U,ALT_GPS_VZ_VALID=8U;
+    constexpr uint16_t ALT_GPS_HOME_READY=16U,ALT_GPS_FRESH=32U;
+    constexpr uint16_t ALT_GPS_ACCURACY=64U,ALT_GPS_FLAGS_MASK=127U;
+    struct AltGpsVerticalSnapshot {
+        uint32_t fcMs,gpsSequence,sampleMs;
+        float zM,vzMps; // unfused GPS relative to the existing fixed HOME datum
+        uint32_t vAccMm,sAccMmS,epochMs;
+        uint16_t marker,flags;
+        uint8_t fixType,satellites;
+        uint16_t reserved16;
+        uint32_t homeSampleMs,formatMagic;
+    };
+    static_assert(sizeof(AltGpsVerticalSnapshot)==sizeof(HorizontalTuneTelemetry),
+                  "ALT GPS body must fit existing HFT1 transport");
+    static_assert(offsetof(AltGpsVerticalSnapshot,marker)==offsetof(HorizontalTuneTelemetry,flags),
+                  "ALT/POS discriminator offset");
+    inline bool altitudeGpsVertical(const HorizontalTuneTelemetry& packet,AltGpsVerticalSnapshot& value){
+        if(packet.flags!=ALT_GPS_VERTICAL_MARKER)return false;
+        memcpy(&value,&packet,sizeof(value));
+        return value.formatMagic==ALT_GPS_VERTICAL_FORMAT&&!(value.flags&~ALT_GPS_FLAGS_MASK)&&
+            (!(value.flags&ALT_GPS_Z_VALID)||isfinite(value.zM))&&
+            (!(value.flags&ALT_GPS_VZ_VALID)||isfinite(value.vzMps));
+    }
+
     constexpr uint32_t GPS_EPOCH_MAGIC=0x47504531UL; // GPE1: paired epoch, 2 fragments
     constexpr uint8_t GPS_EPOCH_PARTS=2;
     constexpr uint32_t GPS_EPOCH_FRESH_MS=1500U;
@@ -450,8 +485,30 @@ namespace RadioProtocol
         int16_t rollCd,pitchCd,yawRateDps10;
         uint16_t horizontalSpeedCms;
         uint32_t motionCaptureMs;
-        uint8_t posState,zSourceFlags,reserved[10];
+        uint8_t posState,zSourceFlags;
+        // ALT76 extension, byte-packed to keep this snapshot exactly 120 bytes:
+        // [0..3] IMU Z metres; [4..7] IMU Vz m/s; [8..9] age in 100 ms + 1.
+        // Zero age code is absent/invalid (including all legacy ALT73 packets).
+        uint8_t reserved[10];
     };
+    static_assert(sizeof(float)==4,"AFD2 requires 32-bit floats");
+    constexpr uint32_t ALT_IMU_AGE_TICK_US=100000U;
+    inline void setAltitudeImuPrediction(AltitudeFusionDebug& d,float z,float vz,uint32_t ageUs){
+        uint16_t age=0;
+        if(isfinite(z)&&isfinite(vz)&&ageUs!=UINT32_MAX)
+            age=uint16_t(ageUs/ALT_IMU_AGE_TICK_US+1U);
+        else z=vz=NAN;
+        // The floats start at an unaligned byte offset. Never cast pointers.
+        memcpy(d.reserved,&z,4);memcpy(d.reserved+4,&vz,4);
+        memcpy(d.reserved+8,&age,2);
+    }
+    inline bool altitudeImuPrediction(const AltitudeFusionDebug& d,float& z,float& vz,uint32_t& ageMs){
+        uint16_t age=0;memcpy(&age,d.reserved+8,2);
+        if(!age)return false;
+        memcpy(&z,d.reserved,4);memcpy(&vz,d.reserved+4,4);
+        if(!isfinite(z)||!isfinite(vz))return false;
+        ageMs=uint32_t(age-1U)*100U;return true;
+    }
     static_assert(sizeof(AltitudeFusionDebug)==120,"AFD2 snapshot size");
     static_assert(sizeof(AltitudeFusionDebug)==ALT_FUSION_DEBUG_PARTS*COMPACT_PART_BYTES,
                   "AFD2 fragment count");
