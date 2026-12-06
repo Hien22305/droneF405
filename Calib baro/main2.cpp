@@ -20,6 +20,7 @@
 //
 // Giai đoạn 1: test OSR theo ODR phù hợp; OSR16 có thể thử 25 Hz.
 // Giai đoạn 2: giữ OSR phù hợp; IIR = 0,1,3,7.
+// python tools/bmp388_test.py --port COM4 --output-dir Data --duration 3600 62s/ 100s, 430s/446s 90s/100s
 // ============================================================
 
 namespace

@@ -24,7 +24,8 @@ constexpr bool GPS_VZ_FUSION_ENABLED = true;
 
 constexpr float GPS_VZ_STD_FLOOR_MPS = 0.4f;
 constexpr float GPS_VZ_STD_SCALE = 2.0f;
-struct Imu : ImuSample {uint32_t end=0;float baroGate=BARO_GATE_MAX_SIGMA,flowGate=FLOW_GATE_MAX;Snapshot output;};
+struct Imu : ImuSample {uint32_t end=0;float baroGate=BARO_GATE_MAX_SIGMA,flowGate=FLOW_GATE_MAX;
+    float gpsVzGate=GPS_VZ_GATE_MAX_SIGMA;Snapshot output;};
 Nominal predictor;
 Snapshot delayedOutput;
 float angleCorrection[3]={};
@@ -41,6 +42,7 @@ struct Event {
     float z[8]={},hSigma=2;
     int32_t lat=0,lon=0;
     float north=0,east=0,hAccCm=0,sAccCms=0;
+    float gpsVzGate=GPS_VZ_GATE_MAX_SIGMA;
     uint8_t fix=0,sats=0;
     bool positionUpdate=true,headingAtQueue=false;
 };
@@ -57,7 +59,7 @@ float frameHeadingDeg=INITIAL_TRUE_HEADING_DEG,headingCandidate=0;
 bool headingAligned=INITIAL_HEADING_VALID;
 uint8_t headingGood=0;
 uint32_t lastMagSequence=0,headingSinceUs=0,lastHeadingFusionUs=0;
-uint32_t gpsPositionUs=0,gpsVelocityUs=0;
+uint32_t gpsPositionUs=0,gpsVelocityUs=0,gpsVzUs=0;
 uint8_t flowGood=0,rangeGood=0;
 // Five accepted pairs acquire FLOW initially. A rejected pair thereafter
 // must not immediately revoke POS and erase its brake/hold target.
@@ -71,38 +73,227 @@ float consumedNorth=0,consumedEast=0,verticalAcceleration=0;
 float consumedGpsZM=NAN,consumedGpsVzMps=NAN;
 // Height-only qualification. Horizontal estimation/controller gains are kept.
 struct RangeTracker {
-    uint32_t sampleMs=0,sinceMs=0,motionMs=0,descentMs=0;
-    float height=0,motionHeight=0,motionBaro=0,predictorZ=0;
+    uint32_t sampleMs=0,sinceMs=0;
+    float height=0;
     unsigned good=0;
-    bool motionBaroValid=false;
 } rangeTracker;
 // Set false for a flat-floor comparison. Normal range quality, fusion gates,
 // and the independent FLOW height source still apply.
 constexpr bool TERRAIN_RANGE_MODE_ENABLED = true;
-// When enabled, a confirmed terrain change makes range update terrain rather
-// than absolute Z until the next verified ground datum.
+// These flags describe the current decision, not a flight-long latch. Every
+// new qualified return is reassessed, including after a confirmed plane change.
 bool terrainCandidate=false,terrainRangeMode=false;
-uint32_t terrainCandidateMs=0;
+enum class RangeDecision : uint8_t { Height, Pending, Terrain };
+struct RangeMotion {
+    uint32_t anchorUs=0,lastUs=0,pendingUs=0,agreeUs=0,lastIntervalUs=0;
+    float anchorHeight=0,dz=0,vz=0,vzVariance=0,previousHeight=0,previousDz=0;
+    float anchorVariance=RANGE_STD_M*RANGE_STD_M,currentVariance=RANGE_STD_M*RANGE_STD_M;
+    float previousVariance=RANGE_STD_M*RANGE_STD_M;
+    float pendingError=0,delta=0,deltaVariance=0;
+    unsigned pendingSamples=0,agreeSamples=0;
+    bool active=false,pending=false,recovery=false;
+    void reset(){*this=RangeMotion{};}
+    void window(uint32_t t,float height,float velocity,float variance,float heightVariance){
+        anchorUs=t;anchorHeight=previousHeight=height;dz=previousDz=0;vz=velocity;
+        anchorVariance=previousVariance=currentVariance=heightVariance;
+        vzVariance=fmaxf(TERRAIN_VZ_STD_FLOOR_MPS*TERRAIN_VZ_STD_FLOOR_MPS,variance);
+        pending=false;pendingUs=0;pendingSamples=0;active=true;
+    }
+    void predict(float dt,float coreDz,float coreVz0,float coreDv){
+        if(!active)return;
+        // Only IMU propagation increments, before ANY sensor correction. The
+        // starting Vz is retained: zero acceleration does not mean zero speed.
+        dz+=coreDz+(vz-coreVz0)*dt;vz+=coreDv;
+        if(!isfinite(dz)||!isfinite(vz))reset();
+    }
+    float variance(float dt)const{
+        const float t2=dt*dt;
+        return anchorVariance+currentVariance+vzVariance*t2+
+            .25f*TERRAIN_ACCEL_STD_MPS2*TERRAIN_ACCEL_STD_MPS2*t2*t2;
+    }
+    RangeDecision observe(uint32_t stamp,uint32_t epoch,float height,float velocity,
+                          float velocityVariance,bool qualified,float heightVariance=RANGE_STD_M*RANGE_STD_M){
+        recovery=false;delta=deltaVariance=0;
+        if(!isfinite(height)||!isfinite(velocity)||!isfinite(velocityVariance)||velocityVariance<0||
+           !isfinite(heightVariance)||heightVariance<=0){
+            reset();return RangeDecision::Pending;
+        }
+        if(active&&int32_t(stamp-lastUs)<=0)return RangeDecision::Pending;
+        const uint32_t gap=uint32_t(stamp-lastUs);
+        if(!active||gap>TERRAIN_RANGE_GAP_US){
+            reset();window(epoch,height,velocity,velocityVariance,heightVariance);lastUs=stamp;
+            agreeUs=epoch;agreeSamples=1;return RangeDecision::Height;
+        }
+        lastIntervalUs=gap;lastUs=stamp;
+        const uint32_t age=uint32_t(epoch-anchorUs);
+        const float dt=age*1e-6f;
+        const float error=dz-(height-anchorHeight); // delta terrain, Z up
+        const float step=(dz-previousDz)-(height-previousHeight);
+        previousHeight=height;previousDz=dz;
+        currentVariance=heightVariance;
+        const float uncertainty=variance(dt);
+        const float threshold=fmaxf(TERRAIN_CHANGE_MIN_M,TERRAIN_KIN_GATE_SIGMA*sqrtf(uncertainty));
+        const float suspect=fmaxf(TERRAIN_SUSPECT_MIN_M,TERRAIN_SUSPECT_SIGMA*sqrtf(uncertainty));
+        const float stepDt=gap*1e-6f;
+        const float stepVariance=previousVariance+currentVariance+vzVariance*stepDt*stepDt;
+        previousVariance=currentVariance;
+        const float stepThreshold=fmaxf(TERRAIN_STEP_M,TERRAIN_KIN_GATE_SIGMA*sqrtf(stepVariance));
+        // An unchanged laser plus drifting predicted Vz is ambiguous. Do not
+        // turn IMU-only drift into terrain; a continuous change needs range
+        // motion as well. Range-constant slope following needs another aid.
+        const bool rangeChanged=fabsf(height-anchorHeight)>=TERRAIN_CHANGE_MIN_M;
+        const bool changed=fabsf(step)>stepThreshold||
+            (rangeChanged&&age>=TERRAIN_MIN_WINDOW_US&&fabsf(error)>suspect);
+        if(pending){
+            const float noiseBand=2*sqrtf(anchorVariance+currentVariance);
+            if(fabsf(error)<.5f*threshold){
+                // A spike returned to the old plane. No terrain state is changed.
+                pending=false;pendingSamples=0;pendingUs=0;
+                agreeUs=epoch;agreeSamples=0;
+            }else {
+                // Opposite steps or a significant reversal need a NEW dwell.
+                // A continuous slope or steps in one direction may accumulate.
+                if(error*pendingError<=0||fabsf(error)+noiseBand<fabsf(pendingError)){
+                    pendingUs=epoch;pendingSamples=0;
+                }
+                pendingError=error;if(pendingSamples<255)++pendingSamples;
+                if(qualified&&rangeChanged&&uint32_t(epoch-pendingUs)>=TERRAIN_CONFIRM_MS*1000U&&
+                   pendingSamples>=10&&fabsf(error)>threshold){
+                    delta=error;deltaVariance=uncertainty;
+                    return RangeDecision::Terrain;
+                }
+                if(age<TERRAIN_MAX_PENDING_US)return RangeDecision::Pending;
+                // An ambiguous long interval is not evidence of a new plane.
+                // Restart a bounded inertial window; never force a terrain reset.
+                window(epoch,height,velocity,velocityVariance,heightVariance);agreeUs=0;agreeSamples=0;
+                return RangeDecision::Pending;
+            }
+        }else if(changed){
+            pending=true;pendingUs=epoch;pendingError=error;pendingSamples=1;
+            agreeUs=0;agreeSamples=0;return RangeDecision::Pending;
+        }
+        if(fabsf(error)<=.75f*threshold){
+            if(!agreeSamples)agreeUs=epoch;
+            if(agreeSamples<255)++agreeSamples;
+            recovery=qualified&&agreeSamples>=10&&uint32_t(epoch-agreeUs)>=RANGE_RECOVERY_CONFIRM_US;
+        }else {agreeUs=0;agreeSamples=0;}
+        // Do not erase a small, persistent slope by repeatedly re-seeding from
+        // Vz that the same range samples have already started to pull around.
+        if(age>=TERRAIN_MAX_PENDING_US||
+           (age>=TERRAIN_WINDOW_US&&fabsf(error)<=TERRAIN_SUSPECT_MIN_M))
+            window(epoch,height,velocity,velocityVariance,heightVariance);
+        return RangeDecision::Height;
+    }
+    void committed(uint32_t epoch,float height,float velocity,float velocityVariance,
+                   float heightVariance=RANGE_STD_M*RANGE_STD_M){
+        window(epoch,height,velocity,velocityVariance,heightVariance);agreeUs=0;agreeSamples=0;recovery=false;
+    }
+} rangeMotion;
 struct BaroMotion {
-    float gate=BARO_GATE_MAX_SIGMA;
-    void reset(){gate=BARO_GATE_MAX_SIGMA;}
-    void update(const DroneState& s,const ImuSample& imu){
+    float gate=BARO_GATE_MAX_SIGMA,quietTime=0;
+    bool quiet=false,wasPosition=false;
+    void reset(){gate=BARO_GATE_MAX_SIGMA;quietTime=0;quiet=wasPosition=false;}
+    static float activity(float value,float low,float high){
+        if(!isfinite(value))return 1;
+        return fmaxf(0,fminf(1,(value-low)/(high-low)));
+    }
+    void updateAltitude(const DroneState& s,const ImuSample& imu,float rollOffsetDeg,float pitchOffsetDeg){
         float acceleration[3];Filter::acceleration(predictor,imu.f,acceleration);
         const float a=hypotf(hypotf(acceleration[0],acceleration[1]),acceleration[2]);
         const float rate=hypotf(hypotf(imu.g[0],imu.g[1]),imu.g[2]);
-        float r[3][3];Filter::rotation(predictor,r);
-        const float tilt=acosf(fmaxf(-1,fminf(1,r[2][2])));
-        float score=fmaxf(a/BARO_MOTION_ACCEL_MPS2,rate/BARO_MOTION_RATE_RADS);
-        score=fmaxf(score,tilt/.35f);
-        // Estimated speeds are evidence only while their channels are usable.
-        // Without XY support, IMU cannot distinguish hover from constant speed.
-        if(out.xyValid)score=fmaxf(score,hypotf(predictor.v[0],predictor.v[1])/BARO_MOTION_SPEED_MPS);
-        else score=fmaxf(score,1.0f);
-        if(out.heightValid)score=fmaxf(score,fabsf(predictor.v[2])/BARO_MOTION_VZ_MPS);
-        score=fmaxf(score,hypotf(s.control.pitchAngleTargetDeg,s.control.rollAngleTargetDeg)/15.0f);
-        score=fmaxf(score,fabsf(s.control.verticalVelocityTargetCms)/80.0f);
-        if(!isfinite(score))score=1;
-        score=fmaxf(0,fminf(1,score));
+        const float vz=fabsf(predictor.v[2]);
+        const float pilotAngle=hypotf(s.control.pitchAngleTargetDeg,s.control.rollAngleTargetDeg);
+        const float pilotZ=fabsf(s.control.verticalVelocityTargetCms);
+        const float pilotYaw=fabsf(s.control.yawRateTargetDps);
+        // Match the current predictor's roll/pitch to the calibrated airframe
+        // convention published to control/log/TFT; do not retune IMU attitude.
+        float roll,pitch,yaw;Filter::euler(predictor,roll,pitch,yaw);
+        constexpr float rad=.01745329252f;
+        roll-=rollOffsetDeg*rad;pitch-=pitchOffsetDeg*rad;
+        const float tilt=acosf(fmaxf(-1,fminf(1,cosf(roll)*cosf(pitch))))/rad;
+        const bool finite=isfinite(a)&&isfinite(rate)&&isfinite(vz)&&isfinite(roll)&&
+            isfinite(pitch)&&isfinite(tilt)&&isfinite(pilotAngle)&&isfinite(pilotZ)&&isfinite(pilotYaw);
+        const bool supported=s.altitude.armed&&s.altitude.altitudeHoldActive&&out.heightValid;
+        // ALT has no horizontal brake/hold phase. Small angle corrections are
+        // allowed without XY validity. Un-aided XY speed is never used here.
+        const bool neutralZYaw=pilotZ<=5.0f&&pilotYaw<=5.0f;
+        const bool calm=tilt<=BARO_ALT_QUIET_ANGLE_DEG&&pilotAngle<=BARO_ALT_QUIET_ANGLE_DEG&&
+            a<=BARO_QUIET_ACCEL_MPS2&&rate<=BARO_QUIET_RATE_RADS&&vz<=BARO_QUIET_VZ_ENTER_MPS;
+        const bool moving=tilt>BARO_ALT_QUIET_EXIT_ANGLE_DEG||pilotAngle>BARO_ALT_QUIET_EXIT_ANGLE_DEG||
+            a>1.5f*BARO_QUIET_ACCEL_MPS2||rate>1.5f*BARO_QUIET_RATE_RADS||vz>BARO_QUIET_VZ_EXIT_MPS;
+        if(!supported||!finite||!neutralZYaw||moving){quiet=false;quietTime=0;}
+        else if(calm){
+            quietTime=fminf(BARO_QUIET_CONFIRM_S,quietTime+imu.dt);
+            if(quietTime>=BARO_QUIET_CONFIRM_S)quiet=true;
+        }else if(!quiet){
+            // Brief threshold chatter delays confirmation without restarting
+            // the whole dwell; real motion above the exit thresholds resets it.
+            quietTime=fmaxf(0,quietTime-imu.dt);
+        }
+        float score=activity(tilt,BARO_ALT_QUIET_ANGLE_DEG,BARO_ALT_FULL_ANGLE_DEG);
+        score=fmaxf(score,activity(pilotAngle,BARO_ALT_QUIET_ANGLE_DEG,BARO_ALT_FULL_ANGLE_DEG));
+        score=fmaxf(score,activity(a,BARO_QUIET_ACCEL_MPS2,BARO_MOTION_ACCEL_MPS2));
+        score=fmaxf(score,activity(rate,BARO_QUIET_RATE_RADS,BARO_MOTION_RATE_RADS));
+        score=fmaxf(score,activity(vz,BARO_QUIET_VZ_ENTER_MPS,BARO_MOTION_VZ_MPS));
+        score=fmaxf(score,activity(pilotZ,5.0f,80.0f));
+        score=fmaxf(score,activity(pilotYaw,5.0f,60.0f));
+        if(!supported||!finite||!isfinite(score))score=1;
+        const float target=BARO_GATE_SIGMA+(BARO_GATE_MAX_SIGMA-BARO_GATE_SIGMA)*score;
+        // Confirm quiet before starting the final descent to the 2-sigma floor.
+        // Intermediate activity retains its continuous 5..10-degree schedule.
+        if(!quiet&&score==0&&target<gate)return;
+        const float tau=target>gate?BARO_GATE_RISE_S:BARO_GATE_FALL_S;
+        gate+=imu.dt/(tau+imu.dt)*(target-gate);
+        gate=fmaxf(BARO_GATE_SIGMA,fminf(BARO_GATE_MAX_SIGMA,gate));
+    }
+    void update(const DroneState& s,const ImuSample& imu,float rollOffsetDeg=0,float pitchOffsetDeg=0){
+        if(wasPosition!=s.control.positionHoldEnabled){quiet=false;quietTime=0;}
+        wasPosition=s.control.positionHoldEnabled;
+        if(!wasPosition){updateAltitude(s,imu,rollOffsetDeg,pitchOffsetDeg);return;}
+        // POS retains its existing accepted-XY / controller-phase policy.
+        float acceleration[3];Filter::acceleration(predictor,imu.f,acceleration);
+        const float a=hypotf(hypotf(acceleration[0],acceleration[1]),acceleration[2]);
+        const float rate=hypotf(hypotf(imu.g[0],imu.g[1]),imu.g[2]);
+        const float speed=hypotf(predictor.v[0],predictor.v[1]),vz=fabsf(predictor.v[2]);
+        const float pilotAngle=hypotf(s.control.pitchAngleTargetDeg,s.control.rollAngleTargetDeg);
+        const float pilotZ=fabsf(s.control.verticalVelocityTargetCms);
+        const float pilotYaw=fabsf(s.control.yawRateTargetDps);
+        // These are RC requests, not the altitude PID's commanded Vz.
+        // A neutral stick alone never proves hover (wind / braking / falling).
+        const bool neutral=isfinite(pilotAngle)&&isfinite(pilotZ)&&isfinite(pilotYaw)&&
+            pilotAngle<=1.0f&&pilotZ<=5.0f&&pilotYaw<=5.0f;
+        const bool phaseReady=s.altitude.altitudeHoldActive&&!s.altitude.altitudeBraking&&
+            (!s.control.positionHoldEnabled||(s.position.active&&
+             s.position.phase==PositionPhase::Hold&&!s.position.braking&&!s.position.yawPaused));
+        const bool supported=s.altitude.armed&&out.xyValid&&out.heightValid;
+        const bool finite=isfinite(speed)&&isfinite(vz)&&isfinite(a)&&isfinite(rate);
+        const float xyLimit=quiet?BARO_QUIET_XY_EXIT_MPS:BARO_QUIET_XY_ENTER_MPS;
+        const float zLimit=quiet?BARO_QUIET_VZ_EXIT_MPS:BARO_QUIET_VZ_ENTER_MPS;
+        const float motionMargin=quiet?1.5f:1.0f;
+        const bool calm=finite&&speed<=xyLimit&&vz<=zLimit&&
+            a<=motionMargin*BARO_QUIET_ACCEL_MPS2&&rate<=motionMargin*BARO_QUIET_RATE_RADS;
+        if(supported&&phaseReady&&neutral&&calm){
+            quietTime=fminf(BARO_QUIET_CONFIRM_S,quietTime+imu.dt);
+            if(quietTime>=BARO_QUIET_CONFIRM_S)quiet=true;
+        }else {quiet=false;quietTime=0;}
+
+        float score=activity(a,BARO_QUIET_ACCEL_MPS2,BARO_MOTION_ACCEL_MPS2);
+        score=fmaxf(score,activity(rate,BARO_QUIET_RATE_RADS,BARO_MOTION_RATE_RADS));
+        score=fmaxf(score,activity(speed,BARO_QUIET_XY_EXIT_MPS,BARO_MOTION_SPEED_MPS));
+        score=fmaxf(score,activity(vz,BARO_QUIET_VZ_EXIT_MPS,BARO_MOTION_VZ_MPS));
+        score=fmaxf(score,activity(pilotAngle,1.0f,15.0f));
+        score=fmaxf(score,activity(pilotZ,5.0f,80.0f));
+        score=fmaxf(score,activity(pilotYaw,5.0f,60.0f));
+        // Until hover is confirmed, retain room for braking/acquisition.
+        // In confirmed HOLD a steady wind-trim tilt is not itself motion.
+        if(quiet)score=0;
+        else {
+            float r[3][3];Filter::rotation(predictor,r);
+            const float tilt=acosf(fmaxf(-1,fminf(1,r[2][2])));
+            score=fmaxf(score,activity(tilt,.05236f,.35f));
+            score=fmaxf(score,.5f);
+        }
+        if(!supported||!finite||!isfinite(score))score=1;
         const float target=BARO_GATE_SIGMA+(BARO_GATE_MAX_SIGMA-BARO_GATE_SIGMA)*score;
         const float tau=target>gate?BARO_GATE_RISE_S:BARO_GATE_FALL_S;
         gate+=(imu.dt/(tau+imu.dt))*(target-gate);
@@ -142,6 +333,164 @@ struct FlowMotion {
     }
 } flowMotion;
 
+// Schedule GPS Vz independently. GPS XY gates never use this state, and
+// an incoming GPS innovation cannot open its own acceptance threshold.
+struct GpsVzMotion {
+    // Evaluate motion at 50Hz; the 500Hz path only smooths the cached target.
+    // Quiet dwell uses actual elapsed microseconds, never a count of calls.
+    static constexpr uint32_t MOTION_PERIOD_US=20000,MOTION_RESET_GAP_US=100000;
+    float gate=GPS_VZ_GATE_MAX_SIGMA,quietTime=0,targetGate=GPS_VZ_GATE_MAX_SIGMA;
+    uint32_t lastMotionUs=0;
+    bool quiet=false,motionPrimed=false;
+
+    void reset(){
+        gate=targetGate=GPS_VZ_GATE_MAX_SIGMA;
+        quietTime=0;
+        lastMotionUs=0;
+        quiet=motionPrimed=false;
+    }
+
+    void smooth(float dt){
+        if(gate==targetGate)return;
+        const float tau=targetGate>gate?GPS_VZ_GATE_RISE_S:GPS_VZ_GATE_FALL_S;
+        gate+=dt/(tau+dt)*(targetGate-gate);
+        gate=fmaxf(GPS_VZ_GATE_MIN_SIGMA,fminf(GPS_VZ_GATE_MAX_SIGMA,gate));
+    }
+
+    static float activity(float value,float low,float high){
+        return isfinite(value)?fmaxf(0,fminf(1,(value-low)/(high-low))):1.0f;
+    }
+
+    static bool fresh(uint32_t now,uint32_t accepted){
+        return accepted&&int32_t(now-accepted)>=0&&
+            uint32_t(now-accepted)<GPS_VZ_SUPPORT_MAX_AGE_US;
+    }
+
+    void update(const DroneState& s,const Imu& imu,
+                float rollOffsetDeg,float pitchOffsetDeg){
+        if(!isfinite(imu.dt)||imu.dt<=0||imu.dt>.010f){
+            reset();
+            return;
+        }
+
+        const bool supported=GPS_VZ_FUSION_ENABLED&&s.altitude.armed&&
+            s.altitude.altitudeHoldActive&&out.healthy&&out.heightValid&&
+            fresh(imu.end,gpsVzUs);
+
+        // Only vertical braking widens Vz here. Horizontal PILOT/BRAKE/HOLD,
+        // XY source loss and heading availability do not select this gate.
+        if(!supported||s.altitude.altitudeBraking){
+            quiet=false;
+            quietTime=0;
+            motionPrimed=false;
+            targetGate=GPS_VZ_GATE_MAX_SIGMA;
+            smooth(imu.dt);
+            return;
+        }
+
+        float motionDt=0;
+
+        if(motionPrimed){
+            const uint32_t elapsed=uint32_t(imu.end-lastMotionUs);
+
+            if(elapsed<MOTION_PERIOD_US){
+                smooth(imu.dt);
+                return;
+            }
+
+            if(elapsed<=MOTION_RESET_GAP_US){
+                motionDt=elapsed*1e-6f;
+            }else{
+                quiet=false;
+                quietTime=0;
+                targetGate=GPS_VZ_GATE_MAX_SIGMA;
+            }
+        }
+
+        lastMotionUs=imu.end;
+        motionPrimed=true;
+
+        float acceleration[3];
+        Filter::acceleration(predictor,imu.f,acceleration);
+
+        const float a=fabsf(acceleration[2]);
+        const float rate=hypotf(hypotf(imu.g[0],imu.g[1]),imu.g[2]);
+        const float vz=fabsf(predictor.v[2]);
+
+        // RC request, not Vz generated by the altitude PID.
+        const float pilotZ=fabsf(s.control.verticalVelocityTargetCms);
+
+        float roll,pitch,yaw;
+        Filter::euler(predictor,roll,pitch,yaw);
+
+        constexpr float rad=.01745329252f;
+        roll-=rollOffsetDeg*rad;
+        pitch-=pitchOffsetDeg*rad;
+
+        const float tilt=acosf(
+            fmaxf(-1,fminf(1,cosf(roll)*cosf(pitch)))
+        )/rad;
+
+        const bool finite=isfinite(a)&&isfinite(rate)&&isfinite(vz)&&
+            isfinite(pilotZ)&&isfinite(roll)&&isfinite(pitch)&&isfinite(tilt);
+
+        const float zLimit=quiet?
+            GPS_VZ_QUIET_EXIT_MPS:GPS_VZ_QUIET_ENTER_MPS;
+        const float margin=quiet?1.5f:1.0f;
+        const float angleLimit=quiet?
+            GPS_VZ_EXIT_ANGLE_DEG:GPS_VZ_QUIET_ANGLE_DEG;
+
+        const bool calm=vz<=zLimit&&
+            a<=margin*GPS_VZ_QUIET_ACCEL_MPS2&&
+            rate<=margin*GPS_VZ_QUIET_RATE_RADS&&
+            tilt<=angleLimit;
+
+        if(finite&&pilotZ<=5.0f&&calm){
+            quietTime=fminf(GPS_VZ_QUIET_CONFIRM_S,quietTime+motionDt);
+            if(quietTime>=GPS_VZ_QUIET_CONFIRM_S)quiet=true;
+        }else{
+            quiet=false;
+            quietTime=0;
+        }
+
+        float score=activity(
+            vz,GPS_VZ_QUIET_EXIT_MPS,GPS_VZ_MOTION_MPS
+        );
+
+        score=fmaxf(score,activity(
+            a,GPS_VZ_QUIET_ACCEL_MPS2,GPS_VZ_MOTION_ACCEL_MPS2
+        ));
+
+        score=fmaxf(score,activity(
+            rate,GPS_VZ_QUIET_RATE_RADS,GPS_VZ_MOTION_RATE_RADS
+        ));
+
+        score=fmaxf(score,activity(pilotZ,5.0f,80.0f));
+
+        score=fmaxf(score,activity(
+            tilt,GPS_VZ_QUIET_ANGLE_DEG,GPS_VZ_FULL_ANGLE_DEG
+        ));
+
+        if(!finite){
+            score=1;
+        }else if(quiet){
+            score=0;
+        }else{
+            score=fmaxf(score,.5f);
+        }
+
+        targetGate=GPS_VZ_GATE_MIN_SIGMA+
+            (GPS_VZ_GATE_MAX_SIGMA-GPS_VZ_GATE_MIN_SIGMA)*score;
+
+        if(!finite){
+            reset();
+            return;
+        }
+
+        smooth(imu.dt);
+    }
+} gpsVzMotion;
+
 bool haveGroundDatum=false,groundDatumPending=false,snapGroundOutput=false;
 // A ground datum is a stationary DISARM constraint, not an in-flight aid.
 // Keep it authoritative until movement, stale range or ARM releases it.
@@ -152,6 +501,8 @@ float groundStableHeight=0,groundOutputHeight=0;
 // preserve the airframe's tuned Q/R/bias header.
 constexpr unsigned BARO_IIR_COEFFICIENT=0;
 constexpr unsigned BARO_SAMPLE_MIN_MS=20, BARO_SAMPLE_MAX_MS=70;    
+// constexpr unsigned BARO_IIR_COEFFICIENT=7;
+// constexpr unsigned BARO_SAMPLE_MIN_MS=55, BARO_SAMPLE_MAX_MS=110;  
 // BMP388's data registers already contain the hardware IIR response:
 // y[k] = (C*y[k-1] + u[k])/(C+1). Recover u[k] before assigning the
 // acquisition timestamp. Otherwise the ESKF mistakes past motion for height
@@ -246,15 +597,19 @@ struct BaroAdaptive {
         if(primed&&(int32_t(stamp-sampleUs)<0||
             uint32_t(stamp-sampleUs)>BARO_ADAPTIVE_RESET_GAP_US))reset();
         if(!primed){mean=innovation;sampleUs=stamp;primed=true;return baseVariance;}
+        const float dt=uint32_t(stamp-sampleUs)*1e-6f;
+        const float alpha=1-expf(-dt/BARO_ADAPTIVE_TAU_S);
         const float deviation=innovation-mean;
-        const float nextVariance=(1-BARO_ADAPTIVE_ALPHA)*
-            (variance+BARO_ADAPTIVE_ALPHA*deviation*deviation);
+        const float nextVariance=(1-alpha)*(variance+alpha*deviation*deviation);
         if(!isfinite(nextVariance)){reset();return baseVariance;}
-        mean+=BARO_ADAPTIVE_ALPHA*deviation;
+        mean+=alpha*deviation;
         variance=fmaxf(0,nextVariance);sampleUs=stamp;
-        const float fraction=fmaxf(0,fminf(1,
-            (sqrtf(variance)-BARO_ADAPTIVE_MIN_SIGMA_M)/
-            (BARO_ADAPTIVE_HIGH_SIGMA_M-BARO_ADAPTIVE_MIN_SIGMA_M)));
+        // Keep the same relative thresholds when the existing low-height
+        // policy deliberately increases base R. Do not count that policy twice.
+        const float modeScale=sqrtf(fmaxf(1,baseVariance/(BARO_STD_M*BARO_STD_M)));
+        const float low=modeScale*BARO_ADAPTIVE_MIN_SIGMA_M;
+        const float high=modeScale*BARO_ADAPTIVE_HIGH_SIGMA_M;
+        const float fraction=fmaxf(0,fminf(1,(sqrtf(variance)-low)/(high-low)));
         scale=1+fraction*(BARO_ADAPTIVE_MAX_VARIANCE_SCALE-1);
         return baseVariance*scale;
     }
@@ -343,44 +698,43 @@ bool rangeQualified(uint32_t now){
     return rangeTracker.good>=5&&uint32_t(now-rangeTracker.sampleMs)<150&&
         uint32_t(rangeTracker.sampleMs-rangeTracker.sinceMs)>=80;
 }
-void trackRange(const DroneState& s,uint32_t now){
+// Range qualification uses historical tilt. Terrain decisions are made later
+// at the delayed core, with a measurement-free IMU motion window at that epoch.
+const Snapshot* snapshotAt(uint32_t t){
+    const Snapshot* best=nullptr;uint32_t distance=UINT32_MAX;
+    for(unsigned k=0;k<count;++k){
+        const auto& h=history[(head+k)%IMUS];const int32_t dt=int32_t(h.end-t);
+        const uint32_t d=dt<0?uint32_t(-int64_t(dt)):uint32_t(dt);
+        if(d<distance){distance=d;best=&h.output;}
+    }
+    return distance<=4000?best:nullptr;
+}
+void trackRange(const DroneState& s,uint32_t now,uint32_t nowUs){
     const auto& m=s.mtf;
-    float r[3][3];Filter::rotation(predictor,r);
     if(!m.rangeHealthy||m.rangeQuality<25||!m.lastRangeUpdateMs||
-        uint32_t(now-m.lastRangeUpdateMs)>=150||m.distanceMm<20||m.distanceMm>6000||r[2][2]<.7f){
+        uint32_t(now-m.lastRangeUpdateMs)>=150||m.distanceMm<20||m.distanceMm>6000){
         rangeTracker=RangeTracker{};return;
     }
     if(m.lastRangeUpdateMs==rangeTracker.sampleMs)return;
+    const uint32_t stamp=nowUs-uint32_t(now-m.lastRangeUpdateMs)*1000U-RANGE_DELAY_US;
+    // A negative delay maps this laser return to a later filtered-IMU epoch.
+    // Wait via subsequent 500Hz calls, without clearing the good range window.
+    if(count&&int32_t(stamp-history[(head+count-1)%IMUS].end)>0)return;
+    const Snapshot* at=snapshotAt(stamp);
+    if(!at){rangeTracker=RangeTracker{};return;}
+    Nominal measured;for(unsigned i=0;i<4;++i)measured.q[i]=at->q[i];
+    float r[3][3];Filter::rotation(measured,r);
+    if(!isfinite(r[2][2])||r[2][2]<.7f){rangeTracker=RangeTracker{};return;}
     const float height=m.distanceMm*.001f*r[2][2];
     const uint32_t gap=uint32_t(m.lastRangeUpdateMs-rangeTracker.sampleMs);
-    const bool previous=rangeTracker.good&&gap<=150;
-    const float terrainResidual=previous?(height-rangeTracker.height)-(predictor.p[2]-rangeTracker.predictorZ):0;
-    if(TERRAIN_RANGE_MODE_ENABLED&&s.altitude.armed&&previous&&fabsf(terrainResidual)>TERRAIN_STEP_M){
-        terrainCandidate=true;terrainCandidateMs=m.lastRangeUpdateMs;
-        // Geometry changed: revoke old Z/range support; independent FLOW uses raw laser.
-        out.rangeUs=0;out.rangeHeightUs=0; // Z terrain handling must not revoke independent laser/FLOW
-    }
-    const bool coherent=rangeTracker.good&&gap<=150&&
-        fabsf(height-rangeTracker.height)<=.04f+2.5f*gap*.001f;
-    if(!coherent){
+    // A jump in distance is not itself a faulty return or proof of terrain.
+    // Keep the quality window for continuous, valid samples; the motion test
+    // below fusion separately withholds an unconfirmed geometric change.
+    if(!rangeTracker.good||gap>150){
         rangeTracker=RangeTracker{};rangeTracker.sinceMs=m.lastRangeUpdateMs;
     }
-    rangeTracker.sampleMs=m.lastRangeUpdateMs;rangeTracker.height=height;rangeTracker.predictorZ=predictor.p[2];
+    rangeTracker.sampleMs=m.lastRangeUpdateMs;rangeTracker.height=height;
     if(rangeTracker.good<255)++rangeTracker.good;
-    const bool liveBaro=baroFresh(s,now);
-    if(!rangeTracker.motionMs||uint32_t(now-rangeTracker.motionMs)>1500){
-        rangeTracker.motionMs=now;rangeTracker.motionHeight=height;
-        rangeTracker.motionBaro=s.barometer.altitudeFilteredCm*.01f;
-        rangeTracker.motionBaroValid=liveBaro;
-    }
-    const float dh=height-rangeTracker.motionHeight;
-    const float db=s.barometer.altitudeFilteredCm*.01f-rangeTracker.motionBaro;
-    // A fixed false-low return does not prove a descent. A recovery outside
-    // the ordinary innovation gate needs smooth range motion AND matching
-    // barometer motion, over multiple distinct samples.
-    if(rangeTracker.good>=10&&uint32_t(now-rangeTracker.motionMs)>=200&&
-        rangeTracker.motionBaroValid&&liveBaro&&dh<-.08f&&db<-.04f&&fabsf(dh-db)<.15f)
-        rangeTracker.descentMs=now;
 }
 float heightFade(const DroneState& s,float height){
     const float start=s.control.positionHoldEnabled?1.8f:.8f;
@@ -413,19 +767,23 @@ bool updateBaroBiasOnly(float measurement,float variance,float gate,float& ratio
     return ekf.finishMeasurement();
 }
 bool recoverRangeSlowly(const Event& e){
-    if(!wasArmed||e.z[2]<.5f||!haveGroundDatum||!ekf.healthy)return false;
+    if(!wasArmed||e.z[2]<=0||!rangeMotion.recovery||!haveGroundDatum||!ekf.healthy)return false;
     float h[N];const float predicted=Filter::observation(ekf.x,0,0,h);
     const float residual=e.z[0]-predicted;
     float ph[N]={},s=e.z[1];
     for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)ph[i]+=ekf.covariance[i][j]*h[j];
     for(unsigned j=0;j<N;++j)s+=h[j]*ph[j];
     if(!isfinite(s)||s<=0||!isfinite(residual)||fabsf(residual)<1e-6f)return false;
-    // At most 5mm Z and 1cm/s Vz per distinct recovery sample. Preserve
-    // Z+baroBias and every XY/attitude mean; no airborne reset/jump.
+    // Recovery needs continuous relative laser/IMU agreement, not baro moving
+    // in the same direction. Preserve Z+baroBias and XY/attitude means.
+    // At 50Hz these time-based limits retain the old 5mm / 1cm/s caps.
     float gain[N]={};
     const float kz=ph[P+2]/s,kv=ph[V+2]/s;
-    gain[P+2]=fmaxf(-.005f/fabsf(residual),fminf(.005f/fabsf(residual),kz));
-    gain[V+2]=fmaxf(-.01f/fabsf(residual),fminf(.01f/fabsf(residual),kv));
+    if(!isfinite(kz)||kz<=0||!isfinite(kv))return false;
+    const float dt=fminf(.04f,rangeMotion.lastIntervalUs*1e-6f);
+    gain[P+2]=fminf(RANGE_RECOVERY_Z_MPS*dt/fabsf(residual),kz);
+    gain[V+2]=fmaxf(-RANGE_RECOVERY_VZ_MPS2*dt/fabsf(residual),
+        fminf(RANGE_RECOVERY_VZ_MPS2*dt/fabsf(residual),kv));
     gain[BARO]=-gain[P+2];
     for(unsigned i=0;i<N;++i)for(unsigned j=0;j<=i;++j){
         const float p=ekf.covariance[i][j]-gain[i]*ph[j]-ph[i]*gain[j]+gain[i]*s*gain[j];
@@ -526,17 +884,41 @@ float flowGateAt(uint32_t stamp){
     }
     return closest<=10000?gate:FLOW_GATE_MAX;
 }
+float gpsVzGateAt(uint32_t stamp){
+    uint32_t closest=UINT32_MAX;
+    float gate=GPS_VZ_GATE_MAX_SIGMA;
+
+    for(unsigned k=0;k<count;++k){
+        const auto& h=history[(head+k)%IMUS];
+        const int32_t age=int32_t(stamp-h.end);
+
+        if(age>=0&&uint32_t(age)<closest){
+            closest=uint32_t(age);
+            gate=h.gpsVzGate;
+        }
+    }
+
+    return closest<=10000?gate:GPS_VZ_GATE_MAX_SIGMA;
+}
+
+float gpsVzGateForEvent(const Event& e){
+    // Vz loss/reacquisition uses its wide gate immediately.
+    // XY acceptance does not select the Vz gate.
+    if(!GpsVzMotion::fresh(e.t,gpsVzUs)||
+       !isfinite(e.gpsVzGate)||
+       e.gpsVzGate<GPS_VZ_GATE_MIN_SIGMA||
+       e.gpsVzGate>GPS_VZ_GATE_MAX_SIGMA){
+        return GPS_VZ_GATE_MAX_SIGMA;
+    }
+
+    return e.gpsVzGate;
+}
 // Select the output attitude at the magnetometer sample time, not radio/loop
 // arrival time. History is already present for the delayed ESKF. Match within
 // 4 ms (500 Hz IMU plus the magnetometer's integer-millis timestamp).
 bool compassAttitude(uint32_t t,float& roll,float& pitch,float& yaw){
-    const Snapshot* best=nullptr;uint32_t distance=UINT32_MAX;
-    for(unsigned k=0;k<count;++k){
-        const auto& h=history[(head+k)%IMUS];const int32_t dt=int32_t(h.end-t);
-        const uint32_t d=dt<0?uint32_t(-int64_t(dt)):uint32_t(dt);
-        if(d<distance){distance=d;best=&h.output;}
-    }
-    if(!best||distance>4000)return false;
+    const Snapshot* best=snapshotAt(t);
+    if(!best)return false;
     Nominal n;for(unsigned i=0;i<4;++i)n.q[i]=best->q[i];
     Filter::euler(n,roll,pitch,yaw);return true;
 }
@@ -585,7 +967,8 @@ void submitCompass(const DroneState& s,const ImuICM20602::RawSample& raw,uint32_
     e.z[1]=squareValue(HEADING_STD_DEG*rad);queue(e);
 }
 // Joint two-axis innovation gate before either scalar correction is applied.
-bool pairGate(const Event& e,bool position,bool optical,float variance,float& ratio){
+bool pairGate(const Event& e,bool position,bool optical,float variance,float& ratio,
+              float gpsGateSigma=5.0f){
     float h[2][N]={},residual[2]={},s[2][2]={{variance,0},{0,variance}};
     for(unsigned a=0;a<2;++a){
         float predicted=0;
@@ -599,7 +982,7 @@ bool pairGate(const Event& e,bool position,bool optical,float variance,float& ra
     const float determinant=s[0][0]*s[1][1]-s[0][1]*s[1][0];
     ratio=INFINITY;
     if(determinant<=0||!isfinite(determinant))return false;
-    const float gateSigma=optical?e.z[2]:5.0f;
+    const float gateSigma=optical?e.z[2]:gpsGateSigma;
     if(!isfinite(gateSigma)||gateSigma<=0)return false;
     ratio=(s[1][1]*squareValue(residual[0])-2*s[0][1]*residual[0]*residual[1]+s[0][0]*squareValue(residual[1]))/(gateSigma * gateSigma * determinant);
     return isfinite(ratio)&&ratio<=1;
@@ -685,22 +1068,13 @@ bool robustBarometer(float measurement, float variance, float gate, float& ratio
     float adjustedRatio=0;
     return ekf.barometer(measurement,appliedR,adjustedRatio,gate);
 }
-bool updateTerrainFromRange(const Event& e){
-    // Reinitialize ONLY the nuisance terrain state from a qualified laser.
-    // The ground height is t = Z - slant*cos(tilt). Its covariance must retain
-    // correlation with Z/attitude; zeroing cross terms would invent certainty.
-    float r[3][3];Filter::rotation(ekf.x,r);
-    if(!isfinite(e.z[0])||e.z[0]<.019f||e.z[0]>6||r[2][2]<.7f)return false;
-    float j[N]={};j[P+2]=1;
-    j[TH]=e.z[0]*r[2][1];j[TH+1]=-e.z[0]*r[2][0];
-    float cross[N]={},variance=e.z[1]*r[2][2]*r[2][2];
-    for(unsigned k=0;k<N;++k)for(unsigned n=0;n<N;++n)cross[k]+=j[n]*ekf.covariance[n][k];
-    for(unsigned k=0;k<N;++k)variance+=j[k]*cross[k];
-    if(!isfinite(variance)||variance<=0)return false;
-    ekf.x.terrain=ekf.x.p[2]-e.z[0]*r[2][2];
-    for(unsigned k=0;k<N;++k)if(k!=TERRAIN)
-        ekf.covariance[TERRAIN][k]=ekf.covariance[k][TERRAIN]=cross[k];
-    ekf.covariance[TERRAIN][TERRAIN]=variance;
+bool updateTerrainFromRange(float delta,float variance){
+    // Translate the ESTABLISHED plane by the confirmed relative change only.
+    // Never absorb an existing Z offset via terrain = Z - current laser.
+    // Adding positive uncertainty preserves PSD and existing correlations.
+    if(!isfinite(delta)||!isfinite(variance)||variance<=0)return false;
+    ekf.x.terrain+=delta;
+    ekf.covariance[TERRAIN][TERRAIN]+=variance;
     return ekf.finishMeasurement();
 }
 void fuse(const Event& e){
@@ -765,34 +1139,52 @@ void fuse(const Event& e){
         debug.sequence=altitudeFusionSequence;
     }else if(e.kind==RANGE){
         float r[3][3];Filter::rotation(ekf.x,r);
-        const float clearance=ekf.x.p[2]-ekf.x.terrain;
-        const bool largeMismatch=wasArmed&&fabsf(e.z[0]*r[2][2]-clearance)>.30f;
-        const bool terrainEvent=TERRAIN_RANGE_MODE_ENABLED&&wasArmed&&
-            (terrainRangeMode||e.z[3]>.5f||(largeMismatch&&e.z[2]<.5f));
-        if(terrainEvent&&!terrainRangeMode){
-            terrainCandidate=true;
-            if(!terrainCandidateMs)terrainCandidateMs=e.sourceMs;
+        if(!isfinite(e.z[0])||e.z[0]<.019f||e.z[0]>6||!isfinite(r[2][2])||r[2][2]<.7f)return;
+        const float height=e.z[0]*r[2][2];
+        const float j0=e.z[0]*r[2][1],j1=-e.z[0]*r[2][0];
+        const float tiltVariance=j0*j0*ekf.covariance[TH][TH]+
+            2*j0*j1*ekf.covariance[TH][TH+1]+j1*j1*ekf.covariance[TH+1][TH+1];
+        const float heightVariance=squareValue(RANGE_STD_M)+fmaxf(0,tiltVariance);
+        const bool checkTerrain=wasArmed&&e.z[3]>.5f;
+        RangeDecision decision=RangeDecision::Height;
+        if(checkTerrain){
+            decision=rangeMotion.observe(e.t,coreUs,height,ekf.x.v[2],
+                ekf.covariance[V+2][V+2],e.z[4]>.5f,heightVariance);
+            if(!TERRAIN_RANGE_MODE_ENABLED)decision=RangeDecision::Height;
+        }else {
+            rangeMotion.reset();terrainCandidate=terrainRangeMode=false;
         }
-        const bool baroSupport=altitudeDiag.baroHeightAcceptedUs&&
-            uint32_t(e.t-altitudeDiag.baroHeightAcceptedUs)<700000&&
-            ekf.covariance[P+2][P+2]<4&&ekf.covariance[V+2][V+2]<1;
+        terrainCandidate=decision!=RangeDecision::Height;
+        if(decision==RangeDecision::Pending){
+            // Waiting for geometric evidence is not a numerical sensor fault.
+            // Leave source ages honest; FLOW continues using its own raw pair.
+            out.rangeRatio=INFINITY;return;
+        }
+        const bool terrainEvent=decision==RangeDecision::Terrain;
+        if(!terrainEvent)terrainRangeMode=false;
+        // Above the existing ALT/POS height envelope, returns are used only
+        // for motion classification. They must not silently extend Z aiding.
+        if(!terrainEvent&&e.z[2]<=0)return;
         bool ok=false;
         if(beginSource(Source::Range,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
             if(terrainEvent){
                 ratio=INFINITY;
-                // Require an independent, recently ACCEPTED height reference
-                // plus a coherent window; raw baro healthy alone is not enough.
-                if(baroSupport&&e.z[4]>.5f)ok=updateTerrainFromRange(e);
-            }else if(largeMismatch){ratio=INFINITY;ok=recoverRangeSlowly(e);}
-            else {
+                ok=updateTerrainFromRange(rangeMotion.delta,rangeMotion.deltaVariance);
+            }else {
                 ok=ekf.range(e.z[0],e.z[1],ratio);
                 if(!ok&&isfinite(ratio)&&ratio>1)ok=recoverRangeSlowly(e);
             }
             ok=finishSource(Source::Range,e.t,ok,numericBefore);
         }
         if(ok){
-            if(terrainEvent){terrainRangeMode=true;terrainCandidate=false;rangeGood=5;out.rangeUs=e.t;}
+            if(terrainEvent){
+                terrainRangeMode=true;terrainCandidate=false;rangeGood=0;
+                const float age=uint32_t(coreUs-rangeMotion.anchorUs)*1e-6f;
+                const float velocityVariance=rangeMotion.vzVariance+ACCEL_NOISE*ACCEL_NOISE*age;
+                rangeMotion.committed(coreUs,height,rangeMotion.vz,velocityVariance,heightVariance);
+                // A terrain-only update is not an accepted Z/height sample.
+            }
             else {if(rangeGood<5)++rangeGood;out.heightUs=out.rangeHeightUs=e.t;if(rangeGood>=5)out.rangeUs=e.t;}
         }else rangeGood=0;
         out.rangeRatio=ratio;
@@ -842,12 +1234,14 @@ void fuse(const Event& e){
         }
         if(finishSource(Source::Heading,e.t,ok,numericBefore))lastHeadingFusionUs=e.t;
     }else if(e.kind==GPS){
+        const float xyVelocityGate=GPS_XY_VEL_GATE_SIGMA;
+        const float vzGate=gpsVzGateForEvent(e);
         uint8_t accepted=0;const bool aligned=e.headingAtQueue&&headingUsable(coreUs);
         bool vel=false,pos=false;
         if(aligned&&beginSource(Source::GpsVelocity,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
-            vel=pairGate(e,false,false,e.z[7],ratio);out.gpsVelRatio=ratio;
-            if(vel)for(unsigned a=0;a<2;++a){const bool ok=ekf.velocity(a,e.z[3+a],e.z[7],ratio);vel=ok&&vel;}
+            vel=pairGate(e,false,false,e.z[7],ratio,xyVelocityGate);out.gpsVelRatio=ratio;
+            if(vel)for(unsigned a=0;a<2;++a){const bool ok=ekf.velocity(a,e.z[3+a],e.z[7],ratio,xyVelocityGate);vel=ok&&vel;}
             vel=finishSource(Source::GpsVelocity,e.t,vel,numericBefore);
             if(vel){accepted|=2;gpsVelocityUs=e.t;}
         }else out.gpsVelRatio=NAN;
@@ -874,8 +1268,9 @@ void fuse(const Event& e){
             float vzRatio = 0.0f;
 
             if (ekf.velocity(2, e.z[5],
-                            squareValue(sigmaVz), vzRatio)) {
+                squareValue(sigmaVz), vzRatio, vzGate)) {
                 out.gpsVerticalAccepted |= 2U;
+                gpsVzUs=e.t;
             }
         }
         out.gpsAccepted=accepted;
@@ -906,7 +1301,7 @@ void fuse(const Event& e){
         independentHeightState(TERRAIN,0,1e-6f);
         ekf.rebaseBarometer(e.z[1]);
         if(!ekf.endMeasurement(true))return;
-        terrainCandidate=terrainRangeMode=false;terrainCandidateMs=0;
+        terrainCandidate=terrainRangeMode=false;rangeMotion.reset();
         baroAdaptive.reset();
         if(gpsDatum){
             gpsZOffset+=dz;
@@ -1051,14 +1446,15 @@ void begin(){
     out=Output{};head=count=eventCount=0;lastImu=coreUs=startUs=0;
     frameHeadingDeg=INITIAL_TRUE_HEADING_DEG;headingCandidate=0;headingAligned=INITIAL_HEADING_VALID;
     headingGood=0;lastMagSequence=headingSinceUs=lastHeadingFusionUs=0;
-    gpsPositionUs=gpsVelocityUs=0;
+    gpsPositionUs=gpsVelocityUs=gpsVzUs=0;
     altitudeDiag=AltitudeDiagnostics{};altitudeFusionDiag=AltitudeFusionDiagnostics{};correctionPositionSum=correctionVelocitySum=0;
     correctionStartUs=0;correctionSamples=false;
     lastBaro=lastRange=lastGps=lastGround=lastFlowAttempt=groundQuietSince=0;
     initialized=fault=gpsDatum=wasArmed=baroDatumPending=false;
     predictor=Nominal{};delayedOutput=Snapshot{};
     rangeTracker=RangeTracker{};baroInput.reset();baroAdaptive.reset();baroMotion.reset();flowMotion.reset();
-    terrainCandidate=terrainRangeMode=false;terrainCandidateMs=0;
+    gpsVzMotion.reset();
+    terrainCandidate=terrainRangeMode=false;rangeMotion.reset();
     haveGroundDatum=groundDatumPending=snapGroundOutput=false;
     groundDatumEligible=groundDatumHeld=false;
     groundStableSince=lastGroundDatumMs=0;groundStableHeight=groundOutputHeight=0;
@@ -1231,17 +1627,19 @@ void update(DroneState& s){
     }
     float correction[3];for(unsigned a=0;a<3;++a)correction[a]=angleCorrection[a]*sample.dt;
     Filter::correctAttitude(predictor,correction);
-    baroMotion.update(s,sample);sample.baroGate=baroMotion.gate;
+    baroMotion.update(s,sample,raw.rollOffsetDeg,raw.pitchOffsetDeg);sample.baroGate=baroMotion.gate;
     flowMotion.update(s,sample);sample.flowGate=flowMotion.gate;
+    gpsVzMotion.update(s,sample,raw.rollOffsetDeg,raw.pitchOffsetDeg);
+    sample.gpsVzGate=gpsVzMotion.gate;
     snapshot(sample.output,predictor);history[(head+count)%IMUS]=sample;++count;
-    trackRange(s,now);
+    trackRange(s,now,beginUs);
     submitCompass(s,raw,beginUs,now);
     const bool qualifiedRange=rangeQualified(now);
     const bool liveBaro=baroFresh(s,now);
     const float sourceHeight=qualifiedRange?rangeTracker.height:
         fmaxf(0,predictor.p[2]-predictor.terrain);
     const float fade=heightFade(s,sourceHeight);
-    const bool rangeOwnsHeight=!terrainCandidate&&!terrainRangeMode&&qualifiedRange&&out.rangeHeightUs&&
+    const bool rangeOwnsHeight=!terrainCandidate&&qualifiedRange&&out.rangeHeightUs&&
         uint32_t(sample.end-out.rangeHeightUs)<350000&&fade<1;
     out.altitudeSourceFlags=uint8_t((out.altitudeSourceFlags&~1U)|
         ((s.control.positionHoldEnabled&&rangeOwnsHeight)?1U:0U));
@@ -1278,17 +1676,19 @@ void update(DroneState& s){
         }
     }else if(!baroFresh(s,now)){baroInput.reset();inputStatus(5);}
     if(s.mtf.rangeHealthy&&s.mtf.lastRangeUpdateMs!=lastRange&&s.mtf.rangeQuality>=25&&
-        uint32_t(now-s.mtf.lastRangeUpdateMs)<150){
+        uint32_t(now-s.mtf.lastRangeUpdateMs)<150&&
+        rangeTracker.sampleMs==s.mtf.lastRangeUpdateMs){
         const float weight=1-fade;
-        if(qualifiedRange&&(weight>0||terrainCandidate||terrainRangeMode||(!liveBaro&&s.control.positionHoldEnabled))){
-            Event e;e.kind=RANGE;e.t=beginUs-uint32_t(now-s.mtf.lastRangeUpdateMs)*1000U;
+        if(qualifiedRange&&(weight>0||s.altitude.armed||(!liveBaro&&s.control.positionHoldEnabled))){
+            Event e;e.kind=RANGE;e.t=beginUs-uint32_t(now-s.mtf.lastRangeUpdateMs)*1000U-RANGE_DELAY_US;
             e.sourceMs=s.mtf.lastRangeUpdateMs;
-            e.z[0]=s.mtf.distanceMm*.001f;e.z[1]=squareValue(RANGE_STD_M)/
-                ((terrainCandidate||terrainRangeMode)?1.0f:fmaxf(.02f,weight));
-            e.z[3]=(terrainCandidate||terrainRangeMode)?1.0f:0.0f;
-            e.z[4]=rangeTracker.good>=10&&uint32_t(rangeTracker.sampleMs-rangeTracker.sinceMs)>=TERRAIN_CONFIRM_MS&&
-                (!terrainCandidateMs||uint32_t(e.sourceMs-terrainCandidateMs)>=TERRAIN_CONFIRM_MS)?1.0f:0.0f;
-            e.z[2]=rangeTracker.descentMs&&uint32_t(now-rangeTracker.descentMs)<700?1:0;
+            e.z[0]=s.mtf.distanceMm*.001f;
+            e.z[1]=squareValue(RANGE_STD_M)/fmaxf(.02f,weight);
+            e.z[2]=(weight>0||(!liveBaro&&s.control.positionHoldEnabled))?1.0f:0.0f;
+            e.z[3]=s.altitude.armed?1.0f:0.0f;
+            // Raw quality is necessary but cannot pre-confirm a NEW change.
+            // RangeMotion starts its own dwell at the first motion discrepancy.
+            e.z[4]=rangeTracker.good>=10&&uint32_t(rangeTracker.sampleMs-rangeTracker.sinceMs)>=TERRAIN_CONFIRM_MS?1.0f:0.0f;
             queue(e);
         }
         lastRange=s.mtf.lastRangeUpdateMs;
@@ -1339,6 +1739,7 @@ void update(DroneState& s){
             const float h=frameHeadingDeg*.01745329252f,c=cosf(h),sn=sinf(h);
             Event e;e.kind=GPS;e.sequence=gps.sequence;
             e.t=beginUs-uint32_t(now-gps.lastPvtMs)*1000U-GPS_DELAY_US;
+            e.gpsVzGate=gpsVzGateAt(e.t);
             e.sourceMs=gps.lastPvtMs-GPS_DELAY_US/1000U;
             e.z[0]=c*nav.northM+sn*nav.eastM;e.z[1]=sn*nav.northM-c*nav.eastM;
             e.z[2]=vertical&&gpsDatum?nav.upM+gpsZOffset:NAN;
@@ -1391,6 +1792,7 @@ void update(DroneState& s){
     }
     if (wasArmed != s.altitude.armed) {
         baroShort.reset();
+        rangeMotion.reset();terrainCandidate=terrainRangeMode=false;
         // One ESKF seed per ARM/DISARM transition, at the delayed core epoch.
         // No airborne re-anchoring on target changes, ALT/POS changes or aids.
         imuVertical.seed(ekf.x.p[2],ekf.x.v[2],coreUs);
@@ -1429,6 +1831,8 @@ void update(DroneState& s){
         for(unsigned j=0;j<n;++j)imuPredictionDt+=batch[j].dt;
         imuVertical.predict(coreUs,end,imuPredictionDt,ekf.x.p[2]-zBefore,
                             vzBefore,ekf.x.v[2]-vzBefore);
+        rangeMotion.predict(imuPredictionDt,ekf.x.p[2]-zBefore,
+                            vzBefore,ekf.x.v[2]-vzBefore);
 
         if (BARO_SHORT_GUARD_ENABLED && baroShort.active) {
             baroShort.predict(uint32_t(end - coreUs) * 1e-6f,
@@ -1441,6 +1845,9 @@ void update(DroneState& s){
         predicted=changed=true;++out.predictCount;
     }
     if(fault){invalidate(s);return;}
+    if(rangeMotion.active&&int32_t(coreUs-rangeMotion.lastUs)>int32_t(TERRAIN_RANGE_GAP_US)){
+        rangeMotion.reset();terrainCandidate=terrainRangeMode=false;
+    }
     if(changed)correctOutput(sample.end);
     if((snapGroundOutput||groundDatumHeld)&&groundDatumEligible&&!s.altitude.armed&&!fault){
         // This reset is permitted only on the confirmed stationary DISARM

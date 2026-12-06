@@ -60,7 +60,8 @@ public:
     bool scalar(float residual,const float h[N],float variance,float gate,float& ratio,
                 BarometerDiagnostics* diagnostics=nullptr);
     bool position(unsigned axis,float value,float variance,float& ratio);
-    bool velocity(unsigned axis,float value,float variance,float& ratio);
+    // Optional gate: existing ground/other callers retain their 5-sigma gate.
+    bool velocity(unsigned axis,float value,float variance,float& ratio,float gateSigma=5.0f);
     // Optional final argument preserves existing four-argument callers.
     bool barometer(float height,float variance,float& ratio,float gateSigma=5.0f);
     bool range(float slant,float variance,float& ratio);

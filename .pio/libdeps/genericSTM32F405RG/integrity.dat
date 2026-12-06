@@ -1,6 +1,1 @@
-adafruit/Adafruit Unified Sensor
-adafruit/Adafruit BMP3XX Library
 nrf24/RF24@^1.6.1
-adafruit/Adafruit BusIO
-stm32duino/STM32duino STM32SD
-https://github.com/simondlevy/DshotSTM32.git

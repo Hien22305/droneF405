@@ -17,6 +17,7 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
         float rollDps = 0.0f;
         float yawDps = 0.0f;
         float yawDeg = 0.0f;
+        float tiltCos = 1.0f;
     };
 
     static GyroHistorySample gyroHistory[GYRO_HISTORY_SIZE];
@@ -49,7 +50,7 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
         uint32_t timestampUs,
         float pitchDps,
         float rollDps,
-        float yawDps, float yawDeg=0.0f
+        float yawDps, float yawDeg=0.0f, float tiltCos=1.0f
     )
     {
         if (
@@ -75,6 +76,7 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
                 gyroHistory[lastIndex].rollDps = rollDps;
                 gyroHistory[lastIndex].yawDps = yawDps;
                 gyroHistory[lastIndex].yawDeg = yawDeg;
+                gyroHistory[lastIndex].tiltCos = tiltCos;
                 return;
             }
         }
@@ -84,6 +86,7 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
         gyroHistory[gyroHistoryHead].rollDps = rollDps;
         gyroHistory[gyroHistoryHead].yawDps = yawDps;
         gyroHistory[gyroHistoryHead].yawDeg = yawDeg;
+        gyroHistory[gyroHistoryHead].tiltCos = tiltCos;
 
         gyroHistoryHead =
             (gyroHistoryHead + 1U) % GYRO_HISTORY_SIZE;
@@ -110,6 +113,24 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
                 const uint32_t span=uint32_t(b.timestampUs-a.timestampUs);
                 const float u=span?float(uint32_t(time-a.timestampUs))/float(span):0;
                 value=a.yawDeg+wrap180(b.yawDeg-a.yawDeg)*u;return true;
+            }
+        }
+        return false;
+    }
+    bool tiltAt(uint32_t time,float& value){
+        if(gyroHistoryCount){
+            const auto& last=gyroHistoryAt(gyroHistoryCount-1);
+            const int32_t ahead=int32_t(time-last.timestampUs);
+            if(ahead>=0&&uint32_t(ahead)<=YAW_EXTRAPOLATE_US){
+                value=last.tiltCos;return isfinite(value);
+            }
+        }
+        for(uint32_t k=1;k<gyroHistoryCount;++k){
+            const auto& a=gyroHistoryAt(k-1);const auto& b=gyroHistoryAt(k);
+            if(int32_t(time-a.timestampUs)>=0&&int32_t(b.timestampUs-time)>=0){
+                const uint32_t span=uint32_t(b.timestampUs-a.timestampUs);
+                const float u=span?float(uint32_t(time-a.timestampUs))/float(span):0;
+                value=a.tiltCos+(b.tiltCos-a.tiltCos)*u;return isfinite(value);
             }
         }
         return false;
@@ -431,31 +452,84 @@ uint32_t lastImu=0,lastFlow=0,lastFlowTime=0;
 bool flowAllowed=true;
 MtfState flowSample;
 bool haveFlowSample=false,pairedRangeValid=false;
-// Two nominal 50Hz periods, in receiver time (MSP has no sensor epoch).
-constexpr int32_t MAX_FLOW_RANGE_SKEW_MS=40;
+float pairedSlantM=0;
+// Small raw-laser history for timing only. It never substitutes Kalman Z or
+// terrain and never smooths a range jump across two different surfaces.
+constexpr unsigned RANGE_HISTORY_SIZE=8;
+constexpr uint32_t MAX_FLOW_RANGE_SKEW_US=40000;
+struct RangeSample {uint32_t sampleUs=0,receiptMs=0;float slantM=0;};
+RangeSample rangeHistory[RANGE_HISTORY_SIZE];
+unsigned rangeHead=0,rangeCount=0;
+uint32_t lastRangeMs=0;
+bool usableRange(const MtfState& m,uint32_t nowMs){
+    return m.initialized&&m.rangeHealthy&&m.rangeQuality>=25&&m.lastRangeUpdateMs&&
+        uint32_t(nowMs-m.lastRangeUpdateMs)<150&&m.distanceMm>=20&&m.distanceMm<=6000;
 }
-void NavigationMeasurements::begin(){clearGyroHistory();lastImu=lastFlow=lastFlowTime=0;flowAllowed=true;haveFlowSample=pairedRangeValid=false;}
+void rememberRange(const MtfState& m,uint32_t nowUs,uint32_t nowMs){
+    if(!usableRange(m,nowMs)||m.lastRangeUpdateMs==lastRangeMs)return;
+    lastRangeMs=m.lastRangeUpdateMs;
+    auto& sample=rangeHistory[rangeHead];
+    sample.receiptMs=m.lastRangeUpdateMs;
+    sample.sampleUs=nowUs-uint32_t(nowMs-m.lastRangeUpdateMs)*1000U-
+        NavigationEstimatorConfig::RANGE_DELAY_US;
+    sample.slantM=m.distanceMm*.001f;
+    rangeHead=(rangeHead+1)%RANGE_HISTORY_SIZE;
+    if(rangeCount<RANGE_HISTORY_SIZE)++rangeCount;
+}
+bool rangeAt(uint32_t stamp,uint32_t nowMs,float& slantM){
+    const RangeSample *before=nullptr,*after=nullptr,*nearest=nullptr;
+    uint32_t beforeAge=UINT32_MAX,afterAge=UINT32_MAX,bestAge=UINT32_MAX;
+    for(unsigned k=0;k<rangeCount;++k){
+        const auto& sample=rangeHistory[k];
+        if(uint32_t(nowMs-sample.receiptMs)>=150)continue;
+        const int32_t dt=int32_t(stamp-sample.sampleUs);
+        const uint32_t age=dt<0?uint32_t(-int64_t(dt)):uint32_t(dt);
+        if(age>MAX_FLOW_RANGE_SKEW_US)continue;
+        if(age<bestAge){bestAge=age;nearest=&sample;}
+        if(dt>=0&&age<beforeAge){beforeAge=age;before=&sample;}
+        if(dt<=0&&age<afterAge){afterAge=age;after=&sample;}
+    }
+    if(!nearest)return false;
+    slantM=nearest->slantM;
+    if(before&&after&&before!=after){
+        const uint32_t span=uint32_t(after->sampleUs-before->sampleUs);
+        // Same coherence allowance as range qualification. A terrain edge
+        // keeps a real nearest return instead of inventing an intermediate h.
+        if(span&&span<=MAX_FLOW_RANGE_SKEW_US&&
+           fabsf(after->slantM-before->slantM)<=.04f+2.5f*span*1e-6f){
+            const float u=float(uint32_t(stamp-before->sampleUs))/float(span);
+            slantM=before->slantM+(after->slantM-before->slantM)*u;
+        }
+    }
+    return isfinite(slantM)&&slantM>=.02f&&slantM<=6;
+}
+}
+void NavigationMeasurements::begin(){
+    clearGyroHistory();lastImu=lastFlow=lastFlowTime=lastRangeMs=0;
+    rangeHead=rangeCount=0;pairedSlantM=0;
+    flowAllowed=true;haveFlowSample=pairedRangeValid=false;
+}
 void NavigationMeasurements::update(const ImuState& imu,const MtfState& mtf,PositionControlState& state){
     const auto& e=NavigationEstimator::output();
     if(imu.lastUpdateUs&&imu.lastUpdateUs!=lastImu&&imu.healthy){
-        pushGyroHistory(imu.lastUpdateUs,imu.gyroPitchDps,imu.gyroRollDps,imu.gyroYawDps,imu.yawDeg);
+        const float tiltCos=cosf(imu.rollDeg*PI/180)*cosf(imu.pitchDeg*PI/180);
+        pushGyroHistory(imu.lastUpdateUs,imu.gyroPitchDps,imu.gyroRollDps,imu.gyroYawDps,imu.yawDeg,tiltCos);
         lastImu=imu.lastUpdateUs;
     }
     const uint32_t nowUs=micros(),nowMs=millis();
+    rememberRange(mtf,nowUs,nowMs);
     if(!haveFlowSample||mtf.flowSequence!=flowSample.flowSequence){
         flowSample=mtf;haveFlowSample=true;
-        const uint32_t flowRxMs=nowMs-uint32_t(nowUs-mtf.lastFlowUpdateUs)/1000U;
-        const int32_t skew=int32_t(mtf.lastRangeUpdateMs-flowRxMs);
-        pairedRangeValid=mtf.initialized&&mtf.rangeHealthy&&mtf.rangeQuality>=25&&
-            mtf.lastRangeUpdateMs&&uint32_t(nowMs-mtf.lastRangeUpdateMs)<150&&
-            mtf.distanceMm>=20&&mtf.distanceMm<=6000&&
-            skew>=-MAX_FLOW_RANGE_SKEW_MS&&skew<=MAX_FLOW_RANGE_SKEW_MS;
+        const uint32_t stamp=mtf.lastFlowUpdateUs-NavigationEstimatorConfig::FLOW_DELAY_US;
+        pairedRangeValid=usableRange(mtf,nowMs)&&rangeAt(stamp,nowMs,pairedSlantM);
     }
     const auto& sample=flowSample;
     state.flowFresh=sample.initialized&&sample.flowHealthy&&sample.lastFlowUpdateUs&&
         uint32_t(nowUs-sample.lastFlowUpdateUs)<=150000;
-    const float slantM=sample.distanceMm*.001f;
-    const float tiltCos=cosf(imu.rollDeg*PI/180)*cosf(imu.pitchDeg*PI/180);
+    const float slantM=pairedSlantM;
+    const uint32_t stamp=sample.lastFlowUpdateUs-NavigationEstimatorConfig::FLOW_DELAY_US;
+    float tiltCos=0;
+    if(!tiltAt(stamp,tiltCos))return;
     const float height=slantM*tiltCos*100;
     if(height>180||!pairedRangeValid)flowAllowed=false;else if(height<160)flowAllowed=true;
     if(!state.flowFresh||!flowAllowed||!e.healthy||height<5||tiltCos<=.82f||
@@ -464,7 +538,6 @@ void NavigationMeasurements::update(const ImuState& imu,const MtfState& mtf,Posi
     // Camera-plane flow is scaled by slant range, not vertical clearance.
     if(!computeCompensatedFlowVelocityBody(sample,slantM*100,state,bx,by,&yawRadS))return;
     float yaw=0;
-    const uint32_t stamp=sample.lastFlowUpdateUs-NavigationEstimatorConfig::FLOW_DELAY_US;
     if(!yawAt(stamp,yaw))return;
     const float forward=bx/(slantM*100),right=by/(slantM*100);
     // Shared laser uncertainty is rank-one across X/Y. Its largest-eigenvalue

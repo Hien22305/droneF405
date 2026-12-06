@@ -297,9 +297,9 @@ bool Filter::validatePrediction(){
 bool Filter::position(unsigned a,float value,float variance,float& ratio){
     if(a>=3)return false;
     float h[N]={};h[P+a]=1;return scalar(value-x.p[a],h,variance,5,ratio);}
-bool Filter::velocity(unsigned a,float value,float variance,float& ratio){
-    if(a>=3)return false;
-    float h[N]={};h[V+a]=1;return scalar(value-x.v[a],h,variance,5,ratio);}
+bool Filter::velocity(unsigned a,float value,float variance,float& ratio,float gateSigma){
+    if(a>=3||!isfinite(gateSigma)||gateSigma<=0){ratio=INFINITY;return false;}
+    float h[N]={};h[V+a]=1;return scalar(value-x.v[a],h,variance,gateSigma,ratio);}
 bool Filter::barometer(float z,float variance,float& ratio,float gateSigma){
     float h[N]={};h[P+2]=h[BARO]=1;
     barometerDiagnostics.appliedVarianceM2=variance;

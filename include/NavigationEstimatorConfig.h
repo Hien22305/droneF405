@@ -25,11 +25,15 @@ constexpr bool INITIAL_HEADING_VALID=ESKF_INITIAL_HEADING_VALID;
 #endif
 constexpr float INITIAL_TRUE_HEADING_DEG=ESKF_INITIAL_TRUE_HEADING_DEG; // clockwise from true north
 constexpr unsigned FUSION_LAG_US=140000;
-constexpr unsigned GPS_DELAY_US=100000, FLOW_DELAY_US=24000, BARO_DELAY_US=20000;
+constexpr unsigned GPS_DELAY_US=110000, FLOW_DELAY_US=24000, BARO_DELAY_US=20000;// sửa từ 20000 46000
+// Effective laser delay relative to the filtered IMU: sample = receipt-delay.
+// Negative shifts forward (wait for IMU); zero disables the shift; positive
+// shifts backward. -6ms is a timing trial, not a measured physical latency.
+constexpr int RANGE_DELAY_US=-6000;
 constexpr unsigned MAX_UPDATE_US=1200;
 constexpr unsigned MAX_SCALAR_UPDATES_PER_TICK=6;
 constexpr unsigned GROUND_INTERVAL_US=100000;
-constexpr float BARO_STD_M=.2f, RANGE_STD_M=.02f;
+constexpr float BARO_STD_M=.23f, RANGE_STD_M=.02f; //std.2 .189  .02
 // Smooth, sample-time motion scheduling. Gate is a rejection threshold,
 // independent of the adaptive measurement variance below.
 constexpr float BARO_GATE_SIGMA=2.0f; // quiet minimum / robust soft threshold
@@ -37,21 +41,58 @@ constexpr float BARO_GATE_MAX_SIGMA=5.0f;
 constexpr float BARO_GATE_RISE_S=.08f,BARO_GATE_FALL_S=1.0f;
 constexpr float BARO_MOTION_ACCEL_MPS2=2.0f,BARO_MOTION_RATE_RADS=1.0f;
 constexpr float BARO_MOTION_SPEED_MPS=1.5f,BARO_MOTION_VZ_MPS=.8f;
+// Confirm hover using accepted XY/Z support and controller phase. Hysteresis
+// prevents normal velocity noise from switching the hover gate repeatedly.
+constexpr float BARO_QUIET_XY_ENTER_MPS=.20f,BARO_QUIET_XY_EXIT_MPS=.35f;
+constexpr float BARO_QUIET_VZ_ENTER_MPS=.15f,BARO_QUIET_VZ_EXIT_MPS=.25f;
+constexpr float BARO_QUIET_ACCEL_MPS2=.35f,BARO_QUIET_RATE_RADS=.175f;
+constexpr float BARO_QUIET_CONFIRM_S=.5f;
+// ALT uses calibrated airframe angles (same convention as log/TFT), without
+// requiring XY aiding. These schedule dynamics, not proof of zero XY speed.
+constexpr float BARO_ALT_QUIET_ANGLE_DEG=5.0f;
+constexpr float BARO_ALT_QUIET_EXIT_ANGLE_DEG=6.0f;
+constexpr float BARO_ALT_FULL_ANGLE_DEG=10.0f;
 constexpr float BARO_MAX_Z_CORRECTION_M=.08f,BARO_MAX_VZ_CORRECTION_MPS=.15f;
-// Range discontinuities are handled as terrain candidates, never an in-flight Z reset.
+// Relative laser motion is checked against a short, measurement-free IMU
+// prediction. Absolute Z/range disagreement alone NEVER identifies terrain.
 constexpr float TERRAIN_STEP_M=.12f;
 constexpr unsigned TERRAIN_CONFIRM_MS=200;
+constexpr unsigned TERRAIN_WINDOW_US=400000,TERRAIN_MIN_WINDOW_US=120000;
+constexpr unsigned TERRAIN_MAX_PENDING_US=1000000,TERRAIN_RANGE_GAP_US=150000;
+constexpr unsigned RANGE_RECOVERY_CONFIRM_US=300000;
+constexpr float TERRAIN_CHANGE_MIN_M=.06f,TERRAIN_KIN_GATE_SIGMA=2.5f;
+constexpr float TERRAIN_SUSPECT_MIN_M=.04f,TERRAIN_SUSPECT_SIGMA=1.5f;
+constexpr float TERRAIN_VZ_STD_FLOOR_MPS=.06f,TERRAIN_ACCEL_STD_MPS2=.25f;
+constexpr float RANGE_RECOVERY_Z_MPS=.25f,RANGE_RECOVERY_VZ_MPS2=.5f;
 constexpr bool BARO_ADAPTIVE_ENABLED=true;
-// Port of the old 4-state filter's EWMA in SI units. Alpha is per distinct
-// fused barometer sample (~12.5 Hz), never per 500 Hz IMU tick.
-constexpr float BARO_ADAPTIVE_ALPHA=.05f;
-constexpr float BARO_ADAPTIVE_MIN_SIGMA_M=.10f;
-constexpr float BARO_ADAPTIVE_HIGH_SIGMA_M=.30f;
+// Time-based innovation EWMA: alpha = 1-exp(-sample_dt/tau).
+// ~0.05 at 25 Hz; changing the native sample rate does not change its speed.
+constexpr float BARO_ADAPTIVE_TAU_S=.78f;
+// Normal measured noise is the baseline, not a reason to inflate R.
+constexpr float BARO_ADAPTIVE_MIN_SIGMA_M=1.15f*BARO_STD_M;
+constexpr float BARO_ADAPTIVE_HIGH_SIGMA_M=2.0f*BARO_STD_M;
 constexpr float BARO_ADAPTIVE_MAX_VARIANCE_SCALE=4.0f;
 constexpr unsigned BARO_ADAPTIVE_RESET_GAP_US=250000;
 constexpr float FLOW_STD_AT_1M_MPS=.15f, FLOW_STD_FLOOR_MPS=.05f;
 constexpr float GPS_POS_FLOOR_M=2, GPS_POS_SCALE=5;
 constexpr float GPS_VEL_FLOOR_MPS=.06f;
+// GPS XY velocity returns to the fixed 5-sigma gate of the 3/12 baseline.
+// GPS XY position keeps its existing separate 5-sigma gate in the ESKF.
+constexpr float GPS_XY_VEL_GATE_SIGMA=5.0f;
+
+// GPS Vz alone uses this motion schedule. It does not depend on XY speed,
+// XY validity, accepted XY samples, or the horizontal PILOT/BRAKE/HOLD phase.
+// Measurement R and GPS timestamps are unchanged; GPS height Z is not enabled.
+constexpr float GPS_VZ_GATE_MIN_SIGMA=2.0f,GPS_VZ_GATE_MAX_SIGMA=5.0f;
+constexpr float GPS_VZ_GATE_RISE_S=.08f,GPS_VZ_GATE_FALL_S=1.0f;
+constexpr float GPS_VZ_QUIET_CONFIRM_S=.5f;
+constexpr unsigned GPS_VZ_SUPPORT_MAX_AGE_US=FUSION_LAG_US+250000;
+constexpr float GPS_VZ_QUIET_ENTER_MPS=.15f,GPS_VZ_QUIET_EXIT_MPS=.25f;
+constexpr float GPS_VZ_QUIET_ACCEL_MPS2=.35f,GPS_VZ_QUIET_RATE_RADS=.175f;
+constexpr float GPS_VZ_MOTION_MPS=.8f;
+constexpr float GPS_VZ_MOTION_ACCEL_MPS2=2.0f,GPS_VZ_MOTION_RATE_RADS=1.0f;
+constexpr float GPS_VZ_QUIET_ANGLE_DEG=5.0f,GPS_VZ_EXIT_ANGLE_DEG=6.0f;
+constexpr float GPS_VZ_FULL_ANGLE_DEG=10.0f;
 constexpr float GPS_Z_FLOOR_M=3, GPS_Z_SCALE=2;
 constexpr float MAX_YAW_STD_RAD=.35f;
 // Continuous SI densities. Keep the supplied tuning for this comparison.
@@ -66,13 +107,34 @@ constexpr bool USB_DEBUG_DISARM_ONLY=true;
 constexpr unsigned USB_DEBUG_INTERVAL_MS=100;
 static_assert(EKF_PERIOD_US>=2000&&EKF_PERIOD_US<=20000,"EKF batch period invalid");
 static_assert(FUSION_LAG_US>GPS_DELAY_US+20000,"GPS delay requires a longer fusion lag");
+static_assert(FUSION_LAG_US>BARO_DELAY_US+20000&&FUSION_LAG_US>FLOW_DELAY_US+20000,"Measurement delay exceeds fusion history");
+// Keep forward waiting below a 50Hz range period, and retain pairing margin
+// in the existing 40ms FLOW/laser matching window without changing its code.
+static_assert(RANGE_DELAY_US>=-10000&&RANGE_DELAY_US<=40000&&int(FUSION_LAG_US)>RANGE_DELAY_US+20000,"Range delay exceeds current history/pairing budget");
 static_assert(FUSION_LAG_US<175000,"Static IMU queue capacity exceeded");
 static_assert(MAX_SCALAR_UPDATES_PER_TICK>=6,"GPS and ground updates require six scalar slots");
 static_assert(INITIAL_TRUE_HEADING_DEG>=0&&INITIAL_TRUE_HEADING_DEG<360,"Initial heading must be in [0,360)");
 static_assert(GYRO_NOISE>0&&ACCEL_NOISE>0&&RANGE_STD_M>0&&BARO_STD_M>0,"Noise standard deviations must be positive");
 static_assert(BARO_GATE_SIGMA>0&&BARO_GATE_MAX_SIGMA>=BARO_GATE_SIGMA&&BARO_GATE_MAX_SIGMA<=5,"Invalid barometer gate range");
-static_assert(BARO_ADAPTIVE_ALPHA>0&&BARO_ADAPTIVE_ALPHA<=1,"Invalid barometer EWMA alpha");
+static_assert(GPS_XY_VEL_GATE_SIGMA>0&&GPS_XY_VEL_GATE_SIGMA<=5,"Invalid GPS XY velocity gate");
+static_assert(GPS_VZ_GATE_MIN_SIGMA>0&&GPS_VZ_GATE_MAX_SIGMA>=GPS_VZ_GATE_MIN_SIGMA&&GPS_VZ_GATE_MAX_SIGMA<=5,"Invalid GPS Vz gate range");
+static_assert(GPS_VZ_GATE_RISE_S>0&&GPS_VZ_GATE_FALL_S>0&&GPS_VZ_QUIET_CONFIRM_S>0,"Invalid GPS Vz gate timing");
+static_assert(GPS_VZ_SUPPORT_MAX_AGE_US>FUSION_LAG_US+100000&&GPS_VZ_SUPPORT_MAX_AGE_US<1000000,"Invalid GPS Vz gate support age");
+static_assert(GPS_VZ_QUIET_ENTER_MPS>0&&GPS_VZ_QUIET_EXIT_MPS>GPS_VZ_QUIET_ENTER_MPS&&GPS_VZ_MOTION_MPS>GPS_VZ_QUIET_EXIT_MPS,"Invalid GPS Vz hysteresis");
+static_assert(GPS_VZ_QUIET_ACCEL_MPS2>0&&GPS_VZ_MOTION_ACCEL_MPS2>1.5f*GPS_VZ_QUIET_ACCEL_MPS2&&GPS_VZ_QUIET_RATE_RADS>0&&GPS_VZ_MOTION_RATE_RADS>1.5f*GPS_VZ_QUIET_RATE_RADS,"Invalid GPS Vz motion thresholds");
+static_assert(GPS_VZ_QUIET_ANGLE_DEG>1&&GPS_VZ_EXIT_ANGLE_DEG>GPS_VZ_QUIET_ANGLE_DEG&&GPS_VZ_FULL_ANGLE_DEG>GPS_VZ_EXIT_ANGLE_DEG,"Invalid GPS Vz angle thresholds");
+static_assert(BARO_ADAPTIVE_TAU_S>0,"Invalid barometer EWMA time constant");
+static_assert(BARO_QUIET_XY_ENTER_MPS>0&&BARO_QUIET_XY_EXIT_MPS>BARO_QUIET_XY_ENTER_MPS,"Invalid hover XY hysteresis");
+static_assert(BARO_QUIET_VZ_ENTER_MPS>0&&BARO_QUIET_VZ_EXIT_MPS>BARO_QUIET_VZ_ENTER_MPS,"Invalid hover Vz hysteresis");
+static_assert(BARO_QUIET_ACCEL_MPS2>0&&BARO_QUIET_ACCEL_MPS2<BARO_MOTION_ACCEL_MPS2&&BARO_QUIET_RATE_RADS>0&&BARO_QUIET_RATE_RADS<BARO_MOTION_RATE_RADS&&BARO_QUIET_CONFIRM_S>0,"Invalid hover motion thresholds");
+static_assert(BARO_ALT_QUIET_ANGLE_DEG>0&&BARO_ALT_QUIET_EXIT_ANGLE_DEG>BARO_ALT_QUIET_ANGLE_DEG&&BARO_ALT_FULL_ANGLE_DEG>BARO_ALT_QUIET_EXIT_ANGLE_DEG,"Invalid ALT angle thresholds");
 static_assert(BARO_ADAPTIVE_MIN_SIGMA_M>=0&&BARO_ADAPTIVE_HIGH_SIGMA_M>BARO_ADAPTIVE_MIN_SIGMA_M,"Invalid adaptive barometer thresholds");
 static_assert(BARO_ADAPTIVE_MAX_VARIANCE_SCALE>=1&&BARO_ADAPTIVE_MAX_VARIANCE_SCALE<=100,"Invalid adaptive barometer scale");
 static_assert(BARO_ADAPTIVE_RESET_GAP_US>110000&&BARO_ADAPTIVE_RESET_GAP_US<10000000,"Invalid adaptive barometer reset gap");
+static_assert(TERRAIN_MIN_WINDOW_US<TERRAIN_WINDOW_US&&TERRAIN_WINDOW_US<TERRAIN_MAX_PENDING_US,"Invalid terrain observation window");
+static_assert(TERRAIN_CONFIRM_MS>=200&&TERRAIN_CONFIRM_MS*1000U<TERRAIN_MAX_PENDING_US,"Invalid terrain confirmation time");
+static_assert(TERRAIN_CHANGE_MIN_M>0&&TERRAIN_STEP_M>=TERRAIN_CHANGE_MIN_M&&TERRAIN_KIN_GATE_SIGMA>=2,"Invalid terrain motion thresholds");
+static_assert(TERRAIN_SUSPECT_MIN_M>0&&TERRAIN_SUSPECT_MIN_M<=TERRAIN_CHANGE_MIN_M&&TERRAIN_SUSPECT_SIGMA<TERRAIN_KIN_GATE_SIGMA,"Invalid terrain suspicion thresholds");
+static_assert(TERRAIN_VZ_STD_FLOOR_MPS>0&&TERRAIN_ACCEL_STD_MPS2>0&&RANGE_RECOVERY_CONFIRM_US>=TERRAIN_CONFIRM_MS*1000U,"Invalid range recovery evidence");
+static_assert(RANGE_RECOVERY_Z_MPS>0&&RANGE_RECOVERY_VZ_MPS2>0,"Invalid range recovery limits");
 }

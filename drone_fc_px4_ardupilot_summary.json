@@ -1,0 +1,116 @@
+{
+  "meta": {
+    "purpose": "Tóm tắt ngữ cảnh kỹ thuật để chuyển sang đoạn chat mới",
+    "topic": "Tích hợp mã nguồn mở ArduPilot / PX4 hoặc bóc tách thuật toán cho mạch Flight Controller STM32F405RGT6 tự thiết kế & tay điều khiển nRF24L01 tự chế",
+    "scope": "Từ lúc hỏi về mã nguồn mở PX4/ArduPilot đến phần cấu hình môi trường VS Code / PlatformIO"
+  },
+  "hardware_specification": {
+    "mcu": {
+      "model": "STM32F405RGT6",
+      "flash_size": "1MB (1024KB) - chạm ngưỡng tối thiểu cho ArduPilot/PX4 bản tiêu chuẩn, cần bật HAL_MINIMIZE_FEATURES",
+      "clock": "168 MHz (cần xác nhận thạch anh ngoài HSE 8MHz hoặc 24MHz cho OSCILLATOR_HZ)"
+    },
+    "sensors_and_peripherals": {
+      "imu": "ICM-20602 (SPI2)",
+      "barometer": "BMP388 (I2C2)",
+      "optical_flow_and_lidar": "MTF-02P (UART4 - giao thức MAVLink hoặc MSP)",
+      "gps_and_compass": "BZ-251 (GPS qua USART2; La bàn dùng chung I2C2 với BMP388)",
+      "rc_transceiver": "nRF24L01 tự chế (SPI1, không nối chân IRQ, đọc polling thanh ghi STATUS)",
+      "esc_protocol": "DShot300 (4 motor trên TIM4)"
+    },
+    "pinout_from_Pins_h": {
+      "LED_BLUE": "PB2",
+      "nRF24L01_SPI1": {
+        "CE": "PC4",
+        "CSN": "PA4",
+        "SCK": "PA5",
+        "MISO": "PA6",
+        "MOSI": "PA7"
+      },
+      "ICM20602_SPI2": {
+        "CS": "PB12",
+        "SCK": "PB13",
+        "MISO": "PB14",
+        "MOSI": "PB15"
+      },
+      "BMP388_and_Compass_I2C2": {
+        "SDA": "PB11",
+        "SCL": "PB10"
+      },
+      "BZ251_GPS_USART2": {
+        "RX_MCU": "PA3",
+        "TX_MCU": "PA2"
+      },
+      "MTF02P_UART4": {
+        "RX_MCU": "PC11",
+        "TX_MCU": "PC10"
+      },
+      "Motors_DShot300_TIM4": {
+        "MOTOR_1": "PB9 (TIM4_CH4)",
+        "MOTOR_2": "PB7 (TIM4_CH2)",
+        "MOTOR_3": "PB8 (TIM4_CH3)",
+        "MOTOR_4": "PB6 (TIM4_CH1)"
+      },
+      "Battery_ADC1": {
+        "BATTERY_VOLTAGE": "PC0 (ADC1_IN10)",
+        "BATTERY_CURRENT": "PC1 (ADC1_IN11)"
+      }
+    },
+    "pinout_validation_notes": [
+      "Sơ đồ chân hoàn toàn hợp lệ, không trùng bus ngoại vi, có thể port thẳng lên ArduPilot/PX4 mà không cần sửa mạch PCB.",
+      "SPI1 (nRF24L01) tách biệt hoàn toàn với SPI2 (ICM-20602) nên không gây trễ nhịp đọc Gyro.",
+      "PB9 không có DMA riêng theo kênh nhưng cả 4 motor đều nằm trên GPIOB/TIM4 nên xuất DShot300 tốt qua cơ chế Timer Update Burst DMA."
+    ]
+  },
+  "existing_custom_code_analyzed": {
+    "files": [
+      "Pins.h",
+      "Dshot4F405.h",
+      "Dshot4F405.cpp",
+      "EscDshot.h",
+      "EscDshot.cpp"
+    ],
+    "dshot_driver_architecture": {
+      "mechanism": "Bare-metal TIM1 (2.4 MHz, ARR=69 ở 168MHz) kích hoạt DMA2_Stream5 (Channel 6 - TIM1_UP) ở chế độ Double Buffer ghi thẳng vào thanh ghi GPIOB->BSRR.",
+      "timing": "8 ticks/bit (3 ticks = bit 0, 6 ticks = bit 1), 16 bit/frame (128 active slots), tổng 300 slots -> tần số cập nhật 8 kHz.",
+      "strengths": "Lật trạng thái đồng thời cả 4 chân PB6-PB9 với độ lệch pha bằng 0, tính CRC-4 chuẩn, khóa ngắt cục bộ tránh xé frame DMA.",
+      "warnings": [
+        "DMA2_Stream5 dùng chung luồng phần cứng với SPI1_TX (Channel 3) và USART1_RX (Channel 4) -> nếu giữ code bare-metal này thì tuyệt đối không bật DMA cho SPI1 (nRF24L01).",
+        "Trong throttleToDshot(), ngưỡng <1050 trả về 0 nhưng >=1050 bị kẹp lên 1120 rồi map theo dải 1000..2000 -> 48..2047 gây bước nhảy ga khởi động (~12%)."
+      ]
+    }
+  },
+  "open_source_and_toolchain_findings": {
+    "licenses_and_feasibility": {
+      "PX4": "Giấy phép BSD 3-Clause (rất thoáng, cho phép sửa và đóng nguồn). Kiến trúc Pub/Sub qua uORB (bản tin input_rc), dễ bóc tách từng module thuật toán (EKF2, mc_rate_control).",
+      "ArduPilot": "Giấy phép GPLv3 (miễn phí DIY, nếu phân phối thương mại phải mở mã nguồn phần đã sửa). Hỗ trợ ánh xạ chân linh hoạt qua file hwdef.dat của lớp AP_HAL_ChibiOS."
+    },
+    "ardupilot_porting_blueprint": {
+      "step_1_source": "Bắt buộc dùng 'git clone --recurse-submodules https://github.com/ArduPilot/ardupilot.git' trên Linux/WSL2 (không tải ZIP trên web vì sẽ thiếu submodules ChibiOS, MAVLink, waf).",
+      "step_2_hwdef": "Tạo thư mục libraries/AP_HAL_ChibiOS/hwdef/CustomF405/hwdef.dat khai báo STM32F405xx, FLASH_RESERVE_START_KB 0, HAL_MINIMIZE_FEATURES 1, SPIDEV nrf24 (SPI1), SPIDEV icm20602 (SPI2), I2C2 (BMP388 + QMC5883L), SERIAL_ORDER OTG1 USART2 UART4, TIM4 PWM(1..4).",
+      "step_3_custom_rc": "Viết class AP_RCProtocol_NRF24 kế thừa AP_RCProtocol_Backend trong libraries/AP_RCProtocol/, đọc SPI1 ('nrf24'), xuất kênh 1000..2000 và cờ failsafe qua hàm add_input().",
+      "step_4_build_and_flash": "Build bằng './waf configure --board CustomF405 && ./waf copter' -> xuất ra build/CustomF405/bin/arducopter.bin -> nạp qua STM32CubeProgrammer (ST-Link hoặc USB DFU tại 0x08000000).",
+      "step_5_params": "Cấu hình trên Mission Planner: MOT_PWM_TYPE=5 (DShot300), SERIAL2_PROTOCOL=10 hoặc 32, FLOW_TYPE=5 hoặc 6, RNGFND1_TYPE=10 hoặc 32, sau đó chạy AutoTune PID."
+    },
+    "vscode_and_platformio_clarification": {
+      "why_not_platformio_for_full_build": "PlatformIO dùng hệ thống build SCons (cho Arduino/STM32Cube) nên không build trực tiếp được toàn bộ ArduPilot (dùng waf + ChibiOS) hoặc PX4 (dùng CMake + NuttX).",
+      "option_1_full_ardupilot_in_vscode": "Dùng VS Code trên Windows kết nối vào Ubuntu WSL2 thông qua extension 'WSL', mở thư mục ardupilot để có đủ IntelliSense và cấu hình .vscode/tasks.json chạy './waf copter' bằng phím tắt Ctrl+Shift+B.",
+      "option_2_stay_on_platformio": "Giữ nguyên dự án PlatformIO + driver Dshot4F405 hiện tại, chỉ bóc tách lõi toán học C++ thuần túy từ PX4 (như RateControl.cpp) hoặc tham khảo khung firmware dRehmFlight (chạy thuần Arduino/PlatformIO)."
+    }
+  },
+  "chronological_discussion_flow": [
+    "Hỏi về tính mở của PX4/ArduPilot và khả năng lấy thuật toán/thông số tích hợp vào mạch FC tự vẽ.",
+    "Cung cấp cấu hình phần cứng (STM32F405RGT6, ICM20602, BMP388, MTF-02P, BZ251) và được xác nhận có thể tự map chân qua hwdef.dat.",
+    "Hỏi về việc dùng tay điều khiển tự chế giao tiếp sóng nRF24L01 (được hướng dẫn 2 cách: dùng MCU phụ xuất CRSF/MAVLink/i-BUS hoặc viết driver SPI trực tiếp).",
+    "Xác nhận mục tiêu lấy full mã nguồn C++ để tự chế lại phần nhận tay cầm nRF theo ý muốn.",
+    "Gửi file Pins.h để kiểm tra xung đột phần cứng và nhận bản mẫu hwdef.dat khớp 100% mạch.",
+    "Gửi bộ code bare-metal Dshot4F405 & EscDshot tự viết để đánh giá kỹ thuật.",
+    "Hỏi quy trình chi tiết từng bước tải code, sửa, biên dịch, nạp firmware và lý do không tải file ZIP từ web.",
+    "Hỏi về khả năng dùng VS Code + PlatformIO để cài đặt/biên dịch và được phân tích 2 hướng triển khai."
+  ],
+  "next_steps_for_new_chat": [
+    "Xác định rõ hướng đi: (1) Port full ArduPilot qua WSL2 + VS Code hay (2) Giữ firmware tự viết trên PlatformIO và chỉ bóc tách PID/EKF.",
+    "Nếu chọn hướng (1): Cung cấp struct gói tin nRF24L01 và tần số thạch anh trên mạch (8MHz hay 24MHz) để viết hoàn chỉnh driver AP_RCProtocol_NRF24.h/.cpp.",
+    "Nếu chọn hướng (2): Tiếp tục hoàn thiện bộ lọc cảm biến (IMU + Baro + MTF-02P + BZ251) và tích hợp Cascade PID vào khung code PlatformIO hiện tại."
+  ]
+}
