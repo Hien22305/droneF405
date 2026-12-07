@@ -301,9 +301,9 @@ bool BarometerBMP388::begin(BarometerState& state)
     //writeRegister(REG_ODR, 0x04); // 12.5Hz 
     
     // CONFIG: IIR Filter coefficient = 3 (Mã Hex 0x04) 
-     writeRegister(REG_CONFIG, 0x04); // IIR filter coefficient = 3
+    // writeRegister(REG_CONFIG, 0x04); // IIR filter coefficient = 3
     //writeRegister(REG_CONFIG, 0x06); // IIR filter coefficient = 7
-    //writeRegister(REG_CONFIG, 0x00); // IIR filter coefficient = 0
+    writeRegister(REG_CONFIG, 0x00); // IIR filter coefficient = 0
     // PWR_CTRL: Enable Press, Temp, Normal Mode (Đo liên tục)
     writeRegister(REG_PWR_CTRL, 0x33);
 

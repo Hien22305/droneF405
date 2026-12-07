@@ -36,6 +36,11 @@ public:
     float predictionAccelerationZ=0,predictionAccelBiasZ=0;
     bool predictionDiagnosticsValid=false;
     bool healthy=false;
+    // A considered state while BARO is the height reference: retain its
+    // uncertainty/correlations, but do not learn a new offset from itself.
+    // Explicit datum alignment via rebaseBarometer() is still permitted.
+    void setBaroBiasLearning(bool enabled){baroBiasLearning_=enabled;}
+    bool baroBiasLearningEnabled() const{return baroBiasLearning_;}
     uint32_t rejectedNumericUpdates=0;
     uint32_t conditionedPredictions=0;
     // RAM diagnostics: 1 quaternion, 2 nominal/bias/velocity, 3 variance,
@@ -83,6 +88,7 @@ public:
     bool beginMeasurement();
     bool endMeasurement(bool accepted);
 private:
+    bool baroBiasLearning_=false;
     Nominal savedMeasurementState;
     bool measurementOpen=false,measurementFailed=false;
     void restoreMeasurement();

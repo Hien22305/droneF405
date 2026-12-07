@@ -82,6 +82,7 @@ void Filter::reset(const float f[3],float height){
     x=Nominal{};
     rejectedNumericUpdates=conditionedPredictions=0;validationFailure=lastRejectedValidation=0;
     measurementOpen=measurementFailed=false;
+    baroBiasLearning_=false;
     barometerDiagnostics=BarometerDiagnostics{};
     predictionAccelerationZ=predictionAccelBiasZ=0;predictionDiagnosticsValid=false;
     float roll=atan2f(f[1],f[2]),pitch=atan2f(-f[0],hypotf(f[1],f[2]));
@@ -173,7 +174,7 @@ void Filter::predictCovariance(const Nominal& before,const float gyro[3],const f
         covariance[BG+i][BG+i]+=squareValue(noise.gyroBias)*dt;
         covariance[BA+i][BA+i]+=squareValue(noise.accelBias)*dt;
     }
-    covariance[BARO][BARO]+=squareValue(noise.baroBias)*dt;
+    if(baroBiasLearning_)covariance[BARO][BARO]+=squareValue(noise.baroBias)*dt;
     covariance[TERRAIN][TERRAIN]+=squareValue(noise.terrain)*dt;
 }
 void Filter::attitudeError(const Nominal& target,const float referenceQ[4],float error[3]){
@@ -223,7 +224,12 @@ bool Filter::scalar(float residual,const float h[N],float variance,float gate,fl
     if(diagnostics)diagnostics->innovationVarianceM2=s;
     ratio=residual*residual/(gate*gate*s);if(!isfinite(ratio)||ratio>1)return false;
     float dx[N],gain[N];
-    for(unsigned i=0;i<N;++i){gain[i]=ph[i]/s;dx[i]=gain[i]*residual;}
+    for(unsigned i=0;i<N;++i){
+        // Mask K BEFORE both dx and Joseph. Suppressing only injection or Q
+        // would still let another sensor learn bias through cross covariance.
+        gain[i]=(i==BARO&&!baroBiasLearning_)?0.0f:ph[i]/s;
+        dx[i]=gain[i]*residual;
+    }
     saveMeasurement();
     if(diagnostics){diagnostics->gainZ=gain[P+2];diagnostics->gainVz=gain[V+2];
         diagnostics->gainBias=gain[BARO];}

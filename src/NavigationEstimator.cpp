@@ -189,6 +189,54 @@ struct RangeMotion {
         window(epoch,height,velocity,velocityVariance,heightVariance);agreeUs=0;agreeSamples=0;recovery=false;
     }
 } rangeMotion;
+// Height reference for BARO BIAS LEARNING only. This does not choose which
+// sensors fuse height, change the ALT/POS fades, or supply height to FLOW.
+// All transitions use accepted RANGE events on the delayed fusion timeline.
+struct BaroBiasReference {
+    enum class Source { Baro, Range };
+    Source source=Source::Baro;
+    uint32_t lastAcceptedUs=0,stableSinceUs=0;
+    bool haveAccepted=false,acquiring=false,confirmed=false,blocked=true;
+    void reset(){*this=BaroBiasReference{};}
+    void blockRange(){acquiring=confirmed=false;blocked=true;}
+    bool fresh(uint32_t epoch) const {
+        const int32_t age=int32_t(epoch-lastAcceptedUs);
+        return haveAccepted&&age>=0&&uint32_t(age)<BARO_BIAS_RANGE_MAX_GAP_US;
+    }
+    bool learningAt(uint32_t epoch){
+        if(haveAccepted&&int32_t(epoch-lastAcceptedUs)>=0&&!fresh(epoch))reset();
+        return fresh(epoch)&&source==Source::Range&&confirmed&&!blocked;
+    }
+    void acceptRange(uint32_t stamp,uint32_t epoch,bool eligible){
+        if(!eligible||int32_t(epoch-stamp)<0||
+           uint32_t(epoch-stamp)>=BARO_BIAS_RANGE_MAX_GAP_US){blockRange();return;}
+        // A duplicate/old sample cannot acquire authority or refresh its age.
+        if(haveAccepted&&int32_t(stamp-lastAcceptedUs)<=0)return;
+        const bool consecutive=haveAccepted&&
+            uint32_t(stamp-lastAcceptedUs)<BARO_BIAS_RANGE_MAX_GAP_US;
+        if(!acquiring||!consecutive){stableSinceUs=stamp;acquiring=true;confirmed=false;}
+        lastAcceptedUs=stamp;haveAccepted=true;blocked=false;
+        if(uint32_t(stamp-stableSinceUs)>=BARO_BIAS_RANGE_CONFIRM_US){
+            confirmed=true;source=Source::Range;
+        }
+    }
+    void acceptGroundDatum(uint32_t stamp,uint32_t epoch){
+        // The existing stationary DISARM constraint has already confirmed
+        // this range datum. No new in-flight zero-velocity assumption.
+        reset();acceptRange(stamp,epoch,true);
+        if(fresh(epoch)){source=Source::Range;confirmed=true;}
+    }
+} baroBiasReference;
+void applyBaroBiasReference(uint32_t epoch){
+    ekf.setBaroBiasLearning(baroBiasReference.learningAt(epoch));
+}
+// void applyBaroBiasReference(uint32_t epoch){
+//     (void)epoch;
+//     ekf.setBaroBiasLearning(true);
+// }
+void blockBaroBiasRange(){
+    baroBiasReference.blockRange();applyBaroBiasReference(coreUs);
+}
 struct BaroMotion {
     float gate=BARO_GATE_MAX_SIGMA,quietTime=0;
     bool quiet=false,wasPosition=false;
@@ -503,7 +551,7 @@ float groundStableHeight=0,groundOutputHeight=0;
 // constexpr unsigned BARO_SAMPLE_MIN_MS=20, BARO_SAMPLE_MAX_MS=70;
 // constexpr unsigned BARO_IIR_COEFFICIENT=7;
 // constexpr unsigned BARO_SAMPLE_MIN_MS=55, BARO_SAMPLE_MAX_MS=110;
-constexpr unsigned BARO_IIR_COEFFICIENT=3;
+constexpr unsigned BARO_IIR_COEFFICIENT=0;
 constexpr unsigned BARO_SAMPLE_MIN_MS=20, BARO_SAMPLE_MAX_MS=70;
 // BMP388's data registers already contain the hardware IIR response:
 // y[k] = (C*y[k-1] + u[k])/(C+1). Recover u[k] before assigning the
@@ -616,7 +664,7 @@ struct BaroAdaptive {
         return baseVariance*scale;
     }
 } baroAdaptive;
-constexpr bool BARO_SHORT_GUARD_ENABLED = true; // true để chạy thử
+constexpr bool BARO_SHORT_GUARD_ENABLED = false; // true để chạy thử
 
 struct BaroShortGuard {
     bool active = false, flagged = false;
@@ -753,6 +801,7 @@ void independentHeightState(unsigned index,float value,float variance){
 bool updateBaroBiasOnly(float measurement,float variance,float gate,float& ratio){
     // Range owns low POS height. Baro may learn its bias, but its innovation
     // must not move Z/Vz/XY/attitude. A restricted Joseph update keeps PSD.
+    if(!ekf.baroBiasLearningEnabled()){ratio=INFINITY;return false;}
     const float p=ekf.covariance[BARO][BARO];
     const float effectiveR=variance+ekf.covariance[P+2][P+2];
     const float innovation=measurement-ekf.x.p[2]-ekf.x.baroBias,s=p+effectiveR;
@@ -776,6 +825,8 @@ bool recoverRangeSlowly(const Event& e){
     for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)ph[i]+=ekf.covariance[i][j]*h[j];
     for(unsigned j=0;j<N;++j)s+=h[j]*ph[j];
     if(!isfinite(s)||s<=0||!isfinite(residual)||fabsf(residual)<1e-6f)return false;
+    // Explicit RANGE datum realignment, not ordinary baro-bias learning:
+    // retain the coupled Z/bias Joseph update even while learning is held.
     // Recovery needs continuous relative laser/IMU agreement, not baro moving
     // in the same direction. Preserve Z+baroBias and XY/attitude means.
     // At 50Hz these time-based limits retain the old 5mm / 1cm/s caps.
@@ -817,7 +868,10 @@ bool aidingSaysStationary(const DroneState& s,uint32_t now){
     return (flow||gps)&&(!flow||flowStill)&&(!gps||gpsStill);
 }
 void drop(){if(out.dropped<65535)++out.dropped;}
-void fail(uint32_t reason){fault=true;out.faultMask|=reason;out.lastFaultMask|=reason;imuVertical.reset();}
+void fail(uint32_t reason){
+    fault=true;out.faultMask|=reason;out.lastFaultMask|=reason;imuVertical.reset();
+    baroBiasReference.reset();ekf.setBaroBiasLearning(false);
+}
 void invalidate(DroneState& s){
     out.healthy=out.heightValid=out.xyValid=out.headingValid=out.attitudeValid=false;
     out.flowHeightValid=false;out.altitudeSourceFlags=0;acceptedFlowSlantM=0;
@@ -1081,6 +1135,7 @@ bool updateTerrainFromRange(float delta,float variance){
 }
 void fuse(const Event& e){
     float ratio=0;
+    applyBaroBiasReference(coreUs);
     if(e.kind==BAROMETER){
         const bool attempt=beginSource(Source::Barometer,e.t);
         const uint32_t numericBefore=ekf.rejectedNumericUpdates;
@@ -1117,7 +1172,12 @@ void fuse(const Event& e){
 
         bool ok=false;
         if(attempt){
-            ok=biasOnly?updateBaroBiasOnly(measurement,measurementVariance,gate,ratio):
+            if(biasOnly&&!ekf.baroBiasLearningEnabled()){
+                // No fictitious bias-only acceptance while learning is held.
+                // A requested datum change is different: rebaseBarometer()
+                // above is an explicit, covariance-consistent alignment.
+                ok=datum;ratio=datum?0.0f:INFINITY;
+            }else ok=biasOnly?updateBaroBiasOnly(measurement,measurementVariance,gate,ratio):
                 robustBarometer(measurement,measurementVariance,gate,ratio,checkBaro);
             ok=finishSource(Source::Barometer,e.t,ok,numericBefore);
         }
@@ -1141,7 +1201,9 @@ void fuse(const Event& e){
         debug.sequence=altitudeFusionSequence;
     }else if(e.kind==RANGE){
         float r[3][3];Filter::rotation(ekf.x,r);
-        if(!isfinite(e.z[0])||e.z[0]<.019f||e.z[0]>6||!isfinite(r[2][2])||r[2][2]<.7f)return;
+        if(!isfinite(e.z[0])||e.z[0]<.019f||e.z[0]>6||!isfinite(r[2][2])||r[2][2]<.7f){
+            blockBaroBiasRange();return;
+        }
         const float height=e.z[0]*r[2][2];
         const float j0=e.z[0]*r[2][1],j1=-e.z[0]*r[2][0];
         const float tiltVariance=j0*j0*ekf.covariance[TH][TH]+
@@ -1160,14 +1222,15 @@ void fuse(const Event& e){
         if(decision==RangeDecision::Pending){
             // Waiting for geometric evidence is not a numerical sensor fault.
             // Leave source ages honest; FLOW continues using its own raw pair.
-            out.rangeRatio=INFINITY;return;
+            blockBaroBiasRange();out.rangeRatio=INFINITY;return;
         }
         const bool terrainEvent=decision==RangeDecision::Terrain;
         if(!terrainEvent)terrainRangeMode=false;
         // Above the existing ALT/POS height envelope, returns are used only
         // for motion classification. They must not silently extend Z aiding.
-        if(!terrainEvent&&e.z[2]<=0)return;
-        bool ok=false;
+        if(!terrainEvent&&e.z[2]<=0){blockBaroBiasRange();return;}
+        if(terrainEvent||e.z[4]<=.5f)blockBaroBiasRange();
+        bool ok=false,recovered=false;
         if(beginSource(Source::Range,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
             if(terrainEvent){
@@ -1175,7 +1238,9 @@ void fuse(const Event& e){
                 ok=updateTerrainFromRange(rangeMotion.delta,rangeMotion.deltaVariance);
             }else {
                 ok=ekf.range(e.z[0],e.z[1],ratio);
-                if(!ok&&isfinite(ratio)&&ratio>1)ok=recoverRangeSlowly(e);
+                if(!ok&&isfinite(ratio)&&ratio>1){
+                    ok=recoverRangeSlowly(e);recovered=ok;
+                }
             }
             ok=finishSource(Source::Range,e.t,ok,numericBefore);
         }
@@ -1189,6 +1254,12 @@ void fuse(const Event& e){
             }
             else {if(rangeGood<5)++rangeGood;out.heightUs=out.rangeHeightUs=e.t;if(rangeGood>=5)out.rangeUs=e.t;}
         }else rangeGood=0;
+        // A terrain-only or realignment update must not masquerade as an
+        // independent, settled Z reference for learning barometer bias.
+        if(ok&&!terrainEvent&&!recovered)
+            baroBiasReference.acceptRange(e.t,coreUs,e.z[2]>0&&e.z[4]>.5f);
+        else baroBiasReference.blockRange();
+        applyBaroBiasReference(coreUs);
         out.rangeRatio=ratio;
     }else if(e.kind==FLOW){
         if(flowAcquired&&out.flowUs&&uint32_t(e.t-out.flowUs)>=FLOW_CONTROL_MAX_AGE_US){
@@ -1311,6 +1382,7 @@ void fuse(const Event& e){
                 if(events[j].kind==GPS&&isfinite(events[j].z[2]))events[j].z[2]+=dz;
         }
         haveGroundDatum=true;groundDatumHeld=true;
+        baroBiasReference.acceptGroundDatum(e.t,coreUs);applyBaroBiasReference(coreUs);
         // This existing constraint has confirmed a stationary DISARM datum.
         imuVertical.seed(ekf.x.p[2],0,coreUs);
         groundOutputHeight=e.z[0];snapGroundOutput=true;
@@ -1444,6 +1516,7 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
 }
 void begin(){
     baroShort.reset();imuVertical.reset();
+    baroBiasReference.reset();ekf.setBaroBiasLearning(false);
     posDiagnostics=PositionDiagnostics{};currentWaitReasons=waitEventCounter=0;
     out=Output{};head=count=eventCount=0;lastImu=coreUs=startUs=0;
     frameHeadingDeg=INITIAL_TRUE_HEADING_DEG;headingCandidate=0;headingAligned=INITIAL_HEADING_VALID;
@@ -1522,6 +1595,7 @@ bool submitFlow(uint32_t t,float forward,float right,float slantM,float rangeNoi
 }
 void barometerDatumChanged(uint32_t previousSampleMs){
     baroShort.reset();imuVertical.reset();
+    baroBiasReference.reset();ekf.setBaroBiasLearning(false);
     // Recalibration finishes AFTER ARM. The vertical ESKF datum is unchanged;
     // only the barometer reference/bias is rebased. Restart the logging-only
     // IMU integral at the CURRENT delayed core epoch so it keeps running during
@@ -1794,6 +1868,7 @@ void update(DroneState& s){
     }
     if (wasArmed != s.altitude.armed) {
         baroShort.reset();
+        baroBiasReference.reset();ekf.setBaroBiasLearning(false);
         rangeMotion.reset();terrainCandidate=terrainRangeMode=false;
         // One ESKF seed per ARM/DISARM transition, at the delayed core epoch.
         // No airborne re-anchoring on target changes, ALT/POS changes or aids.
@@ -1827,6 +1902,9 @@ void update(DroneState& s){
             if(uint32_t(end-coreUs)>=EKF_PERIOD_US)break;
         }
         if(!n||uint32_t(end-coreUs)<EKF_PERIOD_US)break;
+        // Expire learning BEFORE propagation too; absent RANGE events must
+        // not keep injecting bias random walk. Use delayed batch time only.
+        applyBaroBiasReference(end);
         const float zBefore = ekf.x.p[2], vzBefore = ekf.x.v[2];
         if(!ekf.predictBatch(batch,n)){fail(CORE_INVALID);break;}
         float imuPredictionDt=0;

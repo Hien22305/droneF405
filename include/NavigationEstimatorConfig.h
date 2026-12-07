@@ -25,7 +25,7 @@ constexpr bool INITIAL_HEADING_VALID=ESKF_INITIAL_HEADING_VALID;
 #endif
 constexpr float INITIAL_TRUE_HEADING_DEG=ESKF_INITIAL_TRUE_HEADING_DEG; // clockwise from true north
 constexpr unsigned FUSION_LAG_US=140000;
-constexpr unsigned GPS_DELAY_US=100000, FLOW_DELAY_US=24000, BARO_DELAY_US=100000;// sửa từ 20000 46000
+constexpr unsigned GPS_DELAY_US=100000, FLOW_DELAY_US=24000, BARO_DELAY_US=30000;// sửa từ 20000 46000
 // Effective laser delay relative to the filtered IMU: sample = receipt-delay.
 // Negative shifts forward (wait for IMU); zero disables the shift; positive
 // shifts backward. -6ms is a timing trial, not a measured physical latency.
@@ -33,7 +33,7 @@ constexpr int RANGE_DELAY_US=-6000;
 constexpr unsigned MAX_UPDATE_US=1200;
 constexpr unsigned MAX_SCALAR_UPDATES_PER_TICK=6;
 constexpr unsigned GROUND_INTERVAL_US=100000;
-constexpr float BARO_STD_M=.16f, RANGE_STD_M=.02f; //std.2 .189  .02
+constexpr float BARO_STD_M=.25f, RANGE_STD_M=.02f; //std.2 .189  .02
 // Smooth, sample-time motion scheduling. Gate is a rejection threshold,
 // independent of the adaptive measurement variance below.
 constexpr float BARO_GATE_SIGMA=2.0f; // quiet minimum / robust soft threshold
@@ -60,6 +60,11 @@ constexpr unsigned TERRAIN_CONFIRM_MS=200;
 constexpr unsigned TERRAIN_WINDOW_US=400000,TERRAIN_MIN_WINDOW_US=120000;
 constexpr unsigned TERRAIN_MAX_PENDING_US=1000000,TERRAIN_RANGE_GAP_US=150000;
 constexpr unsigned RANGE_RECOVERY_CONFIRM_US=300000;
+// Bias-learning authority only; the existing ALT/POS fusion weights, range
+// envelopes, Q/R, delays and controller tuning are unchanged. Reuse the
+// existing range recovery dwell and range gap rather than add a new tune.
+constexpr unsigned BARO_BIAS_RANGE_CONFIRM_US=1000000;         //RANGE_RECOVERY_CONFIRM_US;
+constexpr unsigned BARO_BIAS_RANGE_MAX_GAP_US=TERRAIN_RANGE_GAP_US;
 constexpr float TERRAIN_CHANGE_MIN_M=.06f,TERRAIN_KIN_GATE_SIGMA=2.5f;
 constexpr float TERRAIN_SUSPECT_MIN_M=.04f,TERRAIN_SUSPECT_SIGMA=1.5f;
 constexpr float TERRAIN_VZ_STD_FLOOR_MPS=.06f,TERRAIN_ACCEL_STD_MPS2=.25f;
@@ -101,7 +106,7 @@ constexpr float MAX_YAW_STD_RAD=.35f;
 // copied here by converting cm to m alone. Bias random walks use sigma^2*dt.
 constexpr float GYRO_NOISE=.0012f,ACCEL_NOISE=.035f;
 constexpr float GYRO_BIAS_RW=.00005f,ACCEL_BIAS_RW=.0005f;
-constexpr float BARO_BIAS_RW=.025f,TERRAIN_RW=.01f;
+constexpr float BARO_BIAS_RW=.005f,TERRAIN_RW=.01f;
 constexpr bool USB_DEBUG=true;
 constexpr bool USB_DEBUG_DISARM_ONLY=true;
 constexpr unsigned USB_DEBUG_INTERVAL_MS=100;
@@ -137,4 +142,7 @@ static_assert(TERRAIN_CHANGE_MIN_M>0&&TERRAIN_STEP_M>=TERRAIN_CHANGE_MIN_M&&TERR
 static_assert(TERRAIN_SUSPECT_MIN_M>0&&TERRAIN_SUSPECT_MIN_M<=TERRAIN_CHANGE_MIN_M&&TERRAIN_SUSPECT_SIGMA<TERRAIN_KIN_GATE_SIGMA,"Invalid terrain suspicion thresholds");
 static_assert(TERRAIN_VZ_STD_FLOOR_MPS>0&&TERRAIN_ACCEL_STD_MPS2>0&&RANGE_RECOVERY_CONFIRM_US>=TERRAIN_CONFIRM_MS*1000U,"Invalid range recovery evidence");
 static_assert(RANGE_RECOVERY_Z_MPS>0&&RANGE_RECOVERY_VZ_MPS2>0,"Invalid range recovery limits");
+static_assert(BARO_BIAS_RANGE_CONFIRM_US>=BARO_BIAS_RANGE_MAX_GAP_US&&
+    BARO_BIAS_RANGE_MAX_GAP_US>EKF_PERIOD_US+20000&&
+    BARO_BIAS_RANGE_CONFIRM_US<2000000,"Invalid barometer bias reference timing");
 }
