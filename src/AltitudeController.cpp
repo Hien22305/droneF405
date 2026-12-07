@@ -4,7 +4,7 @@
 #include "AltitudeControlConfig.h"
 namespace {using namespace AltitudeControlConfig;
     RadioProtocol::AltitudeConfigPacket applied {
-        RadioProtocol::ALT_CONFIG_MAGIC, 0, KP_POS_Z, KP_VEL_Z, KI_VEL_Z, KD_VEL_Z, .80f, .80f
+        RadioProtocol::ALT_CONFIG_MAGIC, 0, KP_POS_Z, KP_VEL_Z, KI_VEL_Z, KD_VEL_Z, 1.0f, 1.0f
     };
     float baroBlend=0.0f;
     bool blendInitialized=false;

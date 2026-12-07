@@ -28,8 +28,8 @@ namespace
     // --------------------------------------------------------
     // CẤU HÌNH TEST - CHỈ SỬA 3 GIÁ TRỊ NÀY
     // --------------------------------------------------------
-    constexpr uint8_t TEST_OSR_X = 8;       // 4 / 8 / 16 / 32*
-    constexpr uint8_t TEST_IIR_COEF = 0;    // 0 / 1 / 3 / 7
+    constexpr uint8_t TEST_OSR_X = 16;       // 4 / 8 / 16 / 32*
+    constexpr uint8_t TEST_IIR_COEF = 3;    // 0 / 1 / 3 / 7
     constexpr uint32_t TEST_ODR_HZ = 25;      // 50 / 25 / 12 (12 = 12.5 Hz)
     constexpr uint32_t SERIAL_BAUD = 230400;
 

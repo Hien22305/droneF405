@@ -25,7 +25,7 @@ constexpr bool INITIAL_HEADING_VALID=ESKF_INITIAL_HEADING_VALID;
 #endif
 constexpr float INITIAL_TRUE_HEADING_DEG=ESKF_INITIAL_TRUE_HEADING_DEG; // clockwise from true north
 constexpr unsigned FUSION_LAG_US=140000;
-constexpr unsigned GPS_DELAY_US=110000, FLOW_DELAY_US=24000, BARO_DELAY_US=20000;// sửa từ 20000 46000
+constexpr unsigned GPS_DELAY_US=100000, FLOW_DELAY_US=24000, BARO_DELAY_US=100000;// sửa từ 20000 46000
 // Effective laser delay relative to the filtered IMU: sample = receipt-delay.
 // Negative shifts forward (wait for IMU); zero disables the shift; positive
 // shifts backward. -6ms is a timing trial, not a measured physical latency.
@@ -33,7 +33,7 @@ constexpr int RANGE_DELAY_US=-6000;
 constexpr unsigned MAX_UPDATE_US=1200;
 constexpr unsigned MAX_SCALAR_UPDATES_PER_TICK=6;
 constexpr unsigned GROUND_INTERVAL_US=100000;
-constexpr float BARO_STD_M=.23f, RANGE_STD_M=.02f; //std.2 .189  .02
+constexpr float BARO_STD_M=.16f, RANGE_STD_M=.02f; //std.2 .189  .02
 // Smooth, sample-time motion scheduling. Gate is a rejection threshold,
 // independent of the adaptive measurement variance below.
 constexpr float BARO_GATE_SIGMA=2.0f; // quiet minimum / robust soft threshold
@@ -83,7 +83,7 @@ constexpr float GPS_XY_VEL_GATE_SIGMA=5.0f;
 // GPS Vz alone uses this motion schedule. It does not depend on XY speed,
 // XY validity, accepted XY samples, or the horizontal PILOT/BRAKE/HOLD phase.
 // Measurement R and GPS timestamps are unchanged; GPS height Z is not enabled.
-constexpr float GPS_VZ_GATE_MIN_SIGMA=2.0f,GPS_VZ_GATE_MAX_SIGMA=5.0f;
+constexpr float GPS_VZ_GATE_MIN_SIGMA=5.0f,GPS_VZ_GATE_MAX_SIGMA=5.0f;
 constexpr float GPS_VZ_GATE_RISE_S=.08f,GPS_VZ_GATE_FALL_S=1.0f;
 constexpr float GPS_VZ_QUIET_CONFIRM_S=.5f;
 constexpr unsigned GPS_VZ_SUPPORT_MAX_AGE_US=FUSION_LAG_US+250000;

@@ -22,7 +22,7 @@ struct Snapshot {float q[4]={1,0,0,0},p[3]={},v[3]={};};
 constexpr float FLOW_GATE_MIN=3.0f,FLOW_GATE_MAX=5.0f;
 constexpr bool GPS_VZ_FUSION_ENABLED = true;
 
-constexpr float GPS_VZ_STD_FLOOR_MPS = 0.4f;
+constexpr float GPS_VZ_STD_FLOOR_MPS = 0.3f;
 constexpr float GPS_VZ_STD_SCALE = 2.0f;
 struct Imu : ImuSample {uint32_t end=0;float baroGate=BARO_GATE_MAX_SIGMA,flowGate=FLOW_GATE_MAX;
     float gpsVzGate=GPS_VZ_GATE_MAX_SIGMA;Snapshot output;};
@@ -499,10 +499,12 @@ uint32_t groundStableSince=0,lastGroundDatumMs=0;
 float groundStableHeight=0,groundOutputHeight=0;
 // Match the BMP388 with hardware IIR disabled. Keep these inputs local to
 // preserve the airframe's tuned Q/R/bias header.
-constexpr unsigned BARO_IIR_COEFFICIENT=0;
-constexpr unsigned BARO_SAMPLE_MIN_MS=20, BARO_SAMPLE_MAX_MS=70;    
+// constexpr unsigned BARO_IIR_COEFFICIENT=0;
+// constexpr unsigned BARO_SAMPLE_MIN_MS=20, BARO_SAMPLE_MAX_MS=70;
 // constexpr unsigned BARO_IIR_COEFFICIENT=7;
-// constexpr unsigned BARO_SAMPLE_MIN_MS=55, BARO_SAMPLE_MAX_MS=110;  
+// constexpr unsigned BARO_SAMPLE_MIN_MS=55, BARO_SAMPLE_MAX_MS=110;
+constexpr unsigned BARO_IIR_COEFFICIENT=3;
+constexpr unsigned BARO_SAMPLE_MIN_MS=20, BARO_SAMPLE_MAX_MS=70;
 // BMP388's data registers already contain the hardware IIR response:
 // y[k] = (C*y[k-1] + u[k])/(C+1). Recover u[k] before assigning the
 // acquisition timestamp. Otherwise the ESKF mistakes past motion for height
