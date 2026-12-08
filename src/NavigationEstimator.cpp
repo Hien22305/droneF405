@@ -1748,6 +1748,17 @@ void update(DroneState& s){
                 }
                 if(sourceHeight<1.5f)e.z[3]=.04f*(1-sourceHeight/1.5f);
             }
+            // }else if(!s.control.positionHoldEnabled){
+            //     const bool laserActive = qualifiedRange && sourceHeight < 1.2f;
+            //     if(!laserActive){
+            //         if(sourceHeight<.5f)e.z[1]=fmaxf(e.z[1],.25f);
+            //         else if(sourceHeight<1){
+            //             const float low=fmaxf(e.z[1],.25f),high=e.z[1]*.9f;
+            //             e.z[1]=low+(high-low)*(sourceHeight-.5f)/.5f;
+            //         }
+            //     }
+            //     if(sourceHeight<1.5f)e.z[3]=.04f*(1-sourceHeight/1.5f);
+            // }
             inputStatus(queue(e)?3:6);
         }
     }else if(!baroFresh(s,now)){baroInput.reset();inputStatus(5);}

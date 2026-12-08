@@ -33,7 +33,7 @@ constexpr int RANGE_DELAY_US=-6000;
 constexpr unsigned MAX_UPDATE_US=1200;
 constexpr unsigned MAX_SCALAR_UPDATES_PER_TICK=6;
 constexpr unsigned GROUND_INTERVAL_US=100000;
-constexpr float BARO_STD_M=.25f, RANGE_STD_M=.02f; //std.2 .189  .02
+constexpr float BARO_STD_M=0.25f, RANGE_STD_M=.02f; //std.2 .189  .02
 // Smooth, sample-time motion scheduling. Gate is a rejection threshold,
 // independent of the adaptive measurement variance below.
 constexpr float BARO_GATE_SIGMA=2.0f; // quiet minimum / robust soft threshold
@@ -79,8 +79,8 @@ constexpr float BARO_ADAPTIVE_HIGH_SIGMA_M=2.0f*BARO_STD_M;
 constexpr float BARO_ADAPTIVE_MAX_VARIANCE_SCALE=4.0f;
 constexpr unsigned BARO_ADAPTIVE_RESET_GAP_US=250000;
 constexpr float FLOW_STD_AT_1M_MPS=.15f, FLOW_STD_FLOOR_MPS=.05f;
-constexpr float GPS_POS_FLOOR_M=2, GPS_POS_SCALE=5;
-constexpr float GPS_VEL_FLOOR_MPS=.06f;
+constexpr float GPS_POS_FLOOR_M=1, GPS_POS_SCALE=1.5;
+constexpr float GPS_VEL_FLOOR_MPS=.05f;
 // GPS XY velocity returns to the fixed 5-sigma gate of the 3/12 baseline.
 // GPS XY position keeps its existing separate 5-sigma gate in the ESKF.
 constexpr float GPS_XY_VEL_GATE_SIGMA=5.0f;
