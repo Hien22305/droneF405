@@ -372,18 +372,30 @@ bool legacyProfile(const GnssConfig& original, char selected) {
         uint8_t* b = next.p+4+8*i; const unsigned id = b[0];
         if (id == 0 || id == 1 || id == 2 || id == 3 || id == 5 || id == 6) {
             uint32_t flags = get32(b+4);
-            if (desired(id, selected)) { flags |= 1; if (!(flags&0xffff0000UL)) flags |= 0x00010000UL; }
+            if (desired(id, selected)) {
+                flags |= 1;
+                // sigCfgMask occupies bits 16..23 only. Bit 24 can be set
+                // on an inactive system and does NOT enable its L1 signal.
+                if (id == 6 || !(flags & 0x00ff0000UL)) flags |= 0x00010000UL;
+            }
             else flags &= ~1UL;
             put32(b+4, flags);
         }
     }
     const bool ack = transact(6, 0x3e, next.p, next.n, true, 1200);
+    if (!ack) emit("WARN", "CFG_GNSS_WRITE_%s", response.nak ? "NAK" : "TIMEOUT_OR_STOP");
     emit("SETTING", "GNSS_PROFILE,ACK,%u", unsigned(ack)); serviceFor(900);
     GnssConfig actual;
     if (!legacyRead(actual, "AFTER")) { emit("ERROR", "GNSS_READBACK_FAILED"); return false; }
     bool match = true;
     for (unsigned id : {0U, 1U, 2U, 3U, 5U, 6U}) {
         if (enableAt(original, id) >= 0 && enableAt(actual, id) != int(desired(id, selected))) match = false;
+    }
+    if (selected == 'B') for (unsigned i = 0; i < actual.p[3]; ++i) {
+        const uint8_t* b = actual.p+4+8*i;
+        if (b[0] == 6 && !(get32(b+4) & 0x00010000UL)) {
+            emit("WARN", "GLONASS_L1_NOT_ENABLED_AFTER_CFG_GNSS"); match = false;
+        }
     }
     return match && enableAt(actual, target) == 1;
 }
@@ -409,7 +421,9 @@ bool modernProfile(char selected) {
     }
     uint32_t b1c = 0; const bool haveB1c = valGet(0x1031000fUL, b1c);
     if (haveB1c) values.add(0x1031000fUL, 0); // BZ251 datasheet specifies B1I.
-    const bool ack = values.apply(); emit("SETTING", "GNSS_PROFILE,ACK,%u", unsigned(ack)); serviceFor(900);
+    const bool ack = values.apply();
+    if (!ack) emit("WARN", "VALSET_GNSS_WRITE_%s", response.nak ? "NAK" : "TIMEOUT_OR_STOP");
+    emit("SETTING", "GNSS_PROFILE,ACK,%u", unsigned(ack)); serviceFor(900);
     bool match = true;
     for (unsigned i = 0; i < 6; ++i) if (known[i]) {
         uint32_t value = 0; const bool read = valGet(ENABLE_KEYS[i], value);
@@ -441,7 +455,13 @@ void run(char selected) {
     upgradeBaud(); versionInfo(); configureStream();
     emit("PHASE", "READ_AND_CONFIGURE_GNSS");
     GnssConfig before; bool verified;
-    if (legacyRead(before, "BEFORE")) verified = selected == 'I' || legacyProfile(before, selected);
+    if (legacyRead(before, "BEFORE")) {
+        verified = selected == 'I' || legacyProfile(before, selected);
+        if (!verified && !stopRequested) {
+            emit("WARN", "CFG_GNSS_PROFILE_FAILED_TRY_VALSET_VALGET");
+            verified = modernProfile(selected);
+        }
+    }
     else { emit("WARN", "CFG_GNSS_UNAVAILABLE_TRY_VALGET"); verified = modernProfile(selected); }
     if (stopRequested) { emit("PROFILE", "%c,STOPPED", selected); busy = false; return; }
     readFilters();

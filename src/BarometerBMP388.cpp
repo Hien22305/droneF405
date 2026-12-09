@@ -289,7 +289,8 @@ bool BarometerBMP388::begin(BarometerState& state)
     // OSR: Pressure x4 (010), Temp x1 (000) -> Mã Hex là 0x10
     // Cấu hình này cực nhẹ, chip dư sức tính toán trong 20ms
     //writeRegister(REG_OSR, 0x10); //x4
-    writeRegister(REG_OSR, 0x04); //x16
+    //writeRegister(REG_OSR, 0x04); //x16
+    writeRegister(REG_OSR, 0x0C); // Pressure ×16, Temperature ×2
     //writeRegister(REG_OSR, 0x05); //x32
     //writeRegister(REG_OSR, 0x03); //x8
     // Pressure OSR ×8, Temperature ×1

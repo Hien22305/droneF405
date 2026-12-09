@@ -29,7 +29,7 @@ namespace
     // CẤU HÌNH TEST - CHỈ SỬA 3 GIÁ TRỊ NÀY
     // --------------------------------------------------------
     constexpr uint8_t TEST_OSR_X = 16;       // 4 / 8 / 16 / 32*
-    constexpr uint8_t TEST_IIR_COEF = 3;    // 0 / 1 / 3 / 7
+    constexpr uint8_t TEST_IIR_COEF = 0;    // 0 / 1 / 3 / 7
     constexpr uint32_t TEST_ODR_HZ = 25;      // 50 / 25 / 12 (12 = 12.5 Hz)
     constexpr uint32_t SERIAL_BAUD = 230400;
 
@@ -366,7 +366,7 @@ namespace
         delay(5);
 
         // Pressure OSR = x4/x8/x16/x32, temperature OSR = x1.
-        if (!writeRegister(REG_OSR, osrRegisterValue(TEST_OSR_X)))
+        if (!writeRegister(REG_OSR, osrRegisterValue(TEST_OSR_X) | 0x08))
         {
             return false;
         }

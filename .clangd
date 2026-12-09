@@ -1,0 +1,4 @@
+CompileFlags:
+  Add:
+    - --target=arm-none-eabi
+    - -fgnuc-version=12.3.1

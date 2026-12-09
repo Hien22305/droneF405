@@ -1,0 +1,7 @@
+{
+    "clangd.arguments": [
+        "--compile-commands-dir=${workspaceFolder}",
+        "--query-driver=C:/Users/Admin/.platformio/packages/toolchain-gccarmnoneeabi/bin/arm-none-eabi-*",
+        "\"clangd.arguments\": [     \"--query-driver=C:\\\\Users\\\\Admin\\\\.platformio\\\\packages\\\\toolchain-gccarmnoneeabi\\\\bin\\\\arm-none-eabi-*\",     \"--compile-commands-dir=${workspaceFolder}\",     \"--header-insertion=never\" ]"
+    ]
+}

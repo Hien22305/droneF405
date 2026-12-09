@@ -19,7 +19,6 @@
 #include "MotionMonitor.h"
 #include "Debug.h"
 #include "Telemetry.h"
-//testvscode
 namespace {
 // Polling does not transmit extra telemetry: RadioLink keeps its existing
 // per-received-packet scheduler and RF configuration. RC arrives at 100Hz.
