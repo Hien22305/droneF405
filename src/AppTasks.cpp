@@ -72,20 +72,25 @@ void sensorCall(AppMessages::SensorJob job,bool startup=false){
 void uartTask(void*)
 {
     AppMessages::UartRequest request;
-    // MTF's parser keeps a targetState pointer: it must point to this stable
-    // worker storage, never a stack temporary or the control-owner snapshot.
     static AppMessages::UartResponse response;
-    for(;;){
+    bool gpsReady=false,mtfReady=false;
+    while(!gpsReady||!mtfReady){
         AppExchange::receive(request);
-        switch(request.job){
-        case AppMessages::UartJob::BeginGps:GpsReader::begin(response.gps);break;
-        case AppMessages::UartJob::BeginMtf:OpticalFlowMTF::begin(response.mtf);break;
-        case AppMessages::UartJob::Gps:
-            GpsReader::update(response.gps,request.allowConfiguration,request.budgetUs);break;
-        case AppMessages::UartJob::Mtf:OpticalFlowMTF::update(response.mtf);break;
-        default:appRtosFailure();
-        }
-        AppExchange::reply(response);
+        if(request.job==AppMessages::UartJob::BeginGps){GpsReader::begin(response.gps);gpsReady=true;}
+        else if(request.job==AppMessages::UartJob::BeginMtf){OpticalFlowMTF::begin(response.mtf);mtfReady=true;}
+        else appRtosFailure();
+        AppExchange::publish(response);AppExchange::reply(response);
+    }
+    static AppMessages::FlightState flight;
+    TickType_t wake=xTaskGetTickCount();
+    for(;;){
+        AppExchange::read(flight);
+        const bool allow=!flight.drone.altitude.armed&&!flight.drone.control.armSwitchEnabled&&
+            uint32_t(micros()-flight.publishedUs)<100000U;
+        GpsReader::update(response.gps,allow,180);
+        OpticalFlowMTF::update(response.mtf);
+        AppExchange::publish(response);
+        vTaskDelayUntil(&wake,pdMS_TO_TICKS(2));
     }
 }
 AppMessages::UartRequest uartRequest;
@@ -241,13 +246,11 @@ void beginMtf(MtfState& s){
     AppExchange::call(uartRequest,uartResponse,true);s=uartResponse.mtf;
 }
 void serviceGps(GpsData& s,bool allowConfiguration,uint32_t budgetUs){
-    uartRequest.job=AppMessages::UartJob::Gps;
-    uartRequest.allowConfiguration=allowConfiguration;uartRequest.budgetUs=budgetUs;
-    AppExchange::call(uartRequest,uartResponse);s=uartResponse.gps;
+    (void)allowConfiguration;(void)budgetUs;
+    if(AppExchange::read(uartResponse))s=uartResponse.gps;
 }
 void serviceMtf(MtfState& s){
-    uartRequest.job=AppMessages::UartJob::Mtf;
-    AppExchange::call(uartRequest,uartResponse);s=uartResponse.mtf;
+    if(AppExchange::read(uartResponse))s=uartResponse.mtf;
 }
 void beginPower(PowerState& s){sensorCall(AppMessages::SensorJob::BeginPower,true);s=sensorResponse.power;}
 void beginBarometer(BarometerState& s){sensorCall(AppMessages::SensorJob::BeginBarometer,true);s=sensorResponse.barometer;}
