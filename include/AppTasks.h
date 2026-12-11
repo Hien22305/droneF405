@@ -2,13 +2,16 @@
 #include "DroneState.h"
 
 namespace AppTasks {
-// Control keeps the legacy release slots through group 5. I/O workers receive
-// value messages and return before the next legacy operation is dispatched.
+// Group 6: Rate is released every 2 ms; delayed ESKF and I/O run independently.
+// begin* functions are startup-only. service* reads completed mailbox values.
 [[noreturn]] void start();
 
-// Original function bodies remain in main.cpp without algorithm changes.
-void legacySetup();
-void legacyLoop();
+// Startup and the non-blocking 500 Hz control cycle are defined in main.cpp.
+void initializeFlight();
+void runFlightCycle();
+void notifyEstimator();
+void recordTiming(uint32_t costUs,uint32_t intervalUs);
+void publishFlight(const DroneState&);
 void beginRadio(DroneState&);
 void serviceRadio(DroneState&);
 void captureBarometer(const DroneState&);

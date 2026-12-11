@@ -875,7 +875,7 @@ void Telemetry::captureBarometer(const Snapshot& view){
       (n.gpsUs&&uint32_t(p.captureUs-n.gpsUs)<600000?1024U:0U);
 }
 
-void Telemetry::captureSnapshot(Snapshot& view,const DroneState& s,bool captureWait){
+void Telemetry::captureSnapshot(Snapshot& view,const DroneState& s,bool captureWait,const RadioProtocol::AltitudeConfigPacket* tuning){
     view.drone=s;
     view.estimate=NavigationEstimator::output();
     view.altitude=NavigationEstimator::altitudeDiagnostics(micros());
@@ -889,7 +889,7 @@ void Telemetry::captureSnapshot(Snapshot& view,const DroneState& s,bool captureW
     view.wind=NavigationEstimator::windTuneSnapshot();
     view.windDiag=NavigationEstimator::windTuneDiagnostics();
     view.home=HomeReference::state();view.motion=MotionMonitor::state();
-    view.altitudeTuning=AltitudeController::tuning();
+    view.altitudeTuning=tuning?*tuning:AltitudeController::tuning();
 }
 Telemetry::Receipts Telemetry::takeReceipts(){auto result=receipts;receipts={};return result;}
 Telemetry::Profile Telemetry::profile(){return logProfile;}

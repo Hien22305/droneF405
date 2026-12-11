@@ -1,12 +1,13 @@
 #pragma once
 #include "AppMessages.h"
+#include <atomic>
 
 namespace AppExchange {
-// One request and one reply per channel, copied by FreeRTOS static queues.
-// Groups 2-5 retain legacy service slots: only the control owner can submit,
-// and it parks until the worker returns. No pointers into live DroneState.
+// Request/reply is startup-only. After closeStartup(), Rate uses only the
+// zero-wait runtime topics below; no peripheral can hold up a runtime reply.
 void begin();
 void bindControlOwner();
+void closeStartup();
 void call(const AppMessages::RadioRequest&,AppMessages::RadioResponse&,bool startup=false);
 void call(const AppMessages::UartRequest&,AppMessages::UartResponse&,bool startup=false);
 void call(const AppMessages::SensorRequest&,AppMessages::SensorResponse&,bool startup=false);
@@ -44,6 +45,8 @@ bool take(AppMessages::TuningAck&);
 bool take(AppMessages::BarometerCommand&);
 bool take(AppMessages::EstimatorInput&);
 bool take(AppMessages::EstimatorCommand&);
-struct RuntimeDiagnostics { uint32_t inputOverflow=0,commandOverflow=0,tuningOverflow=0; };
+struct RuntimeDiagnostics {
+    std::atomic<uint32_t> inputOverflow{0},commandOverflow{0},tuningOverflow{0};
+};
 const RuntimeDiagnostics& runtimeDiagnostics();
 }

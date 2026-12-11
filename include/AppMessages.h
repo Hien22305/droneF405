@@ -56,7 +56,13 @@ struct SensorResponse {
 };
 // Runtime topics are independent from the startup request/reply channels.
 // Mailboxes have one writer and any number of non-consuming readers.
-struct FlightState { DroneState drone; uint32_t publishedUs=0; };
+struct RateTiming {
+    uint32_t samples=0,windowUs=0,dtMin=UINT32_MAX,dtMax=0,workMax=0,late=0;
+};
+struct FlightState {
+    DroneState drone; RadioProtocol::AltitudeConfigPacket altitudeTuning{};
+    RateTiming timing; uint32_t publishedUs=0;
+};
 struct TelemetryState { Telemetry::Snapshot snapshot; };
 struct TuningAck { bool pid=false,position=false,altitude=false; };
 struct BarometerCommand { uint32_t revision=0; };

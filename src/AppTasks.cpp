@@ -12,6 +12,12 @@
 #include "Magnetometer.h"
 #include "PowerMonitor.h"
 #include "AppConfig.h"
+#include "NavigationRuntime.h"
+#include "NavigationMeasurements.h"
+#include "HomeReference.h"
+#include "MotionMonitor.h"
+#include "AltitudeController.h"
+#include <stdio.h>
 
 #if (__CORTEX_M != 4U) || (__FPU_PRESENT != 1U) || (__FPU_USED != 1U)
 #error "LegacyMainTask requires Cortex-M4 with hardware FPU (ARM_CM4F port)."
@@ -26,18 +32,48 @@ static_assert(USBD_IRQ_PRIO >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY,
               "USB allocator locks require an RTOS-safe IRQ priority");
 
 namespace {
-constexpr uint32_t LEGACY_STACK_WORDS = 4096; // 16 KiB, including FPU context.
-constexpr UBaseType_t LEGACY_PRIORITY = tskIDLE_PRIORITY + 3;
-StaticTask_t legacyTaskStorage;
-StackType_t legacyStack[LEGACY_STACK_WORDS];
+constexpr uint32_t RATE_STACK_WORDS = 2048; // 16 KiB, including FPU context.
+constexpr UBaseType_t RATE_PRIORITY = tskIDLE_PRIORITY + 5;
+StaticTask_t rateTaskStorage;
+StackType_t rateStack[RATE_STACK_WORDS];
 StaticTask_t idleTaskStorage;
 StackType_t idleStack[configMINIMAL_STACK_SIZE];
 StaticTask_t radioTaskStorage;
-StackType_t radioStack[2048];
+StackType_t radioStack[1024];
 StaticTask_t uartTaskStorage;
-StackType_t uartStack[2048];
+StackType_t uartStack[1536];
 StaticTask_t sensorTaskStorage;
-StackType_t sensorStack[2048];
+StackType_t sensorStack[1024];
+
+StaticTask_t estimatorTaskStorage;
+StackType_t estimatorStack[1536];
+TaskHandle_t estimatorHandle=nullptr;
+void estimatorTask(void*);
+
+TaskHandle_t taskHandles[5]={}; // Rate, delayed ESKF, radio, UART, I2C
+AppMessages::RateTiming timingWindow,timingPublished;
+uint32_t timingStartUs=0;
+void printTiming(const AppMessages::FlightState& flight){
+    static char line[224];static size_t length=0,offset=0;static uint32_t last=0;
+    if(flight.drone.altitude.armed||!Serial){length=offset=0;return;}
+    if(offset<length){
+        const int room=Serial.availableForWrite();
+        if(room>0){const size_t n=min(size_t(room),length-offset);offset+=Serial.write(
+            reinterpret_cast<const uint8_t*>(line+offset),n);}
+        return;
+    }
+    if(!flight.timing.samples||uint32_t(millis()-last)<500)return;
+    last=millis();const auto& t=flight.timing;
+    unsigned stack[5]={};for(unsigned i=0;i<5;++i)
+        if(taskHandles[i])stack[i]=uxTaskGetStackHighWaterMark(taskHandles[i]);
+    const int count=snprintf(line,sizeof(line),
+        "RTOS n=%lu win=%lu dt=%lu..%lu workMax=%lu late=%lu imuDrop=%lu stackW=%u/%u/%u/%u/%u\n",
+        (unsigned long)t.samples,(unsigned long)t.windowUs,(unsigned long)t.dtMin,
+        (unsigned long)t.dtMax,(unsigned long)t.workMax,(unsigned long)t.late,
+        (unsigned long)AppExchange::runtimeDiagnostics().inputOverflow.load(),
+        stack[0],stack[1],stack[2],stack[3],stack[4]);
+    length=count>0?min(size_t(count),sizeof(line)-1):0;offset=0;
+}
 
 void sensorTask(void*)
 {
@@ -128,7 +164,7 @@ void radioTask(void*)
     AppExchange::publish(response.input);
     AppExchange::reply(response);
     static AppMessages::FlightState flight;
-    static AppMessages::TelemetryState telemetry;
+    static AppMessages::NavigationReport navigation;
     TickType_t wake=xTaskGetTickCount();
     for(;;){
         AppExchange::read(flight);
@@ -142,21 +178,64 @@ void radioTask(void*)
             if(ack.position)Telemetry::requestPositionAck();
             if(ack.altitude)Telemetry::requestAltitudeAck();
         }
-        if(AppExchange::read(telemetry)){
-            Telemetry::captureBarometer(telemetry.snapshot);
-            for(unsigned i=0;i<response.input.exchanges;++i)Telemetry::update(telemetry.snapshot);
+        if(AppExchange::read(navigation)){
+            navigation.snapshot.drone=flight.drone;
+            Telemetry::captureBarometer(navigation.snapshot);
+            for(unsigned i=0;i<response.input.exchanges;++i)Telemetry::update(navigation.snapshot);
         }
         const auto receipts=Telemetry::takeReceipts();
         if(receipts.altitudeQueued)AppExchange::send(AppMessages::EstimatorCommand{
             AppMessages::EstimatorCommandKind::AltitudeReceipt,receipts.altitudeUs});
         if(receipts.waitQueued)AppExchange::send(AppMessages::EstimatorCommand{
             AppMessages::EstimatorCommandKind::WaitReceipt,receipts.waitSequence});
+        printTiming(flight);
         vTaskDelayUntil(&wake,pdMS_TO_TICKS(4));
     }
 }
 AppMessages::RadioRequest radioRequest;
 AppMessages::RadioResponse radioResponse;
 Telemetry::Profile radioProfile=Telemetry::Profile::Position;
+
+void estimatorTask(void*)
+{
+    // All EKF state, aiding history and observation diagnostics have one owner.
+    HomeReference::begin();NavigationEstimator::begin();NavigationMeasurements::begin();MotionMonitor::begin();
+    static DroneState state;
+    static AppMessages::EstimatorInput input;
+    static AppMessages::UartResponse uart;
+    static AppMessages::SensorResponse sensors;
+    static AppMessages::FlightState flight;
+    static AppMessages::NavigationReport report;
+    bool loggingSet=false;
+    for(;;){
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        if(!loggingSet){NavigationEstimator::setWindLogging(radioProfile==Telemetry::Profile::Wind);loggingSet=true;}
+        while(AppExchange::take(input)){
+            AppExchange::read(uart);AppExchange::read(sensors);AppExchange::read(flight);
+            state.imu=input.imu;state.altitude=input.altitude;state.control=input.control;
+            state.gps=uart.gps;state.mtf=uart.mtf;state.mag=sensors.mag;state.barometer=sensors.barometer;
+            state.power=sensors.power;
+            AppMessages::EstimatorCommand command;
+            for(unsigned n=0;n<24&&AppExchange::take(command);++n){
+                switch(command.kind){
+                case AppMessages::EstimatorCommandKind::Datum:NavigationEstimator::barometerDatumChanged(command.value);break;
+                case AppMessages::EstimatorCommandKind::Wait:NavigationEstimator::recordPositionWait(command.value);break;
+                case AppMessages::EstimatorCommandKind::Recovery:NavigationEstimator::recordPositionRecovery(command.value,command.phase);break;
+                case AppMessages::EstimatorCommandKind::AltitudeReceipt:NavigationEstimator::altitudeDiagnosticsQueued(command.value);break;
+                case AppMessages::EstimatorCommandKind::WaitReceipt:NavigationEstimator::positionWaitDebugQueued(command.value);break;
+                }
+            }
+            NavigationEstimator::update(state,input.raw,input.rawHealthy);
+            NavigationMeasurements::update(state.imu,state.mtf,state.position);
+            HomeReference::update(state.imu,state.gps,state.altitude.armed);
+            MotionMonitor::update(state.imu,state.mtf,state.gps,state.barometer,state.altitude,state.position);
+            Telemetry::captureSnapshot(report.snapshot,state,radioProfile==Telemetry::Profile::PositionWaitDebug,&flight.altitudeTuning);
+            NavigationEstimator::correctionState(report.angleRate,report.velocitySum,report.positionSum);
+            report.motorBlocks=NavigationEstimator::motorBlockReasons();
+            AppExchange::publish(report);
+        }
+    }
+}
 
 void checkTimebase()
 {
@@ -181,20 +260,22 @@ void checkTimebase()
                  elapsedUs <= (elapsedTicks + 1U) * 1000U);
 }
 
-void legacyMainTask(void*)
+void rateTask(void*)
 {
     checkTimebase();
     AppExchange::bindControlOwner();
-    AppTasks::legacySetup();
+    AppTasks::initializeFlight();
+    AppExchange::closeStartup();
     configASSERT(NVIC_GetPriority(DMA2_Stream5_IRQn) == 1U);
     configASSERT(NVIC_GetEnableIRQ(DMA2_Stream5_IRQn) != 0U);
 
+    TickType_t wake=xTaskGetTickCount();
     for (;;) {
-        // Intentionally keep the original micros()-based scheduler intact.
-        // No vTaskDelay here: rounding its sub-ms service slots to RTOS ticks
-        // would change IMU/control timing and background sensor service.
-        AppTasks::legacyLoop();
-        serialEventRun(); // Preserve the original Arduino main-loop service.
+        // Highest application priority; sleep only for the next 2 ms release.
+        AppTasks::runFlightCycle();
+        const TickType_t now=xTaskGetTickCount();
+        if(uint32_t(now-wake)>=pdMS_TO_TICKS(2))wake=now; // no catch-up physical reads
+        vTaskDelayUntil(&wake,pdMS_TO_TICKS(2));
     }
 }
 }
@@ -205,28 +286,47 @@ namespace AppTasks {
     // All four NVIC bits are preemption priority bits, as required by CM4F.
     HAL_NVIC_SetPriorityGrouping(NVIC_PRIORITYGROUP_4);
     AppExchange::begin();
-    configASSERT(xTaskCreateStatic(radioTask,"RadioTask",2048,nullptr,
-        tskIDLE_PRIORITY+2,radioStack,&radioTaskStorage));
-    configASSERT(xTaskCreateStatic(uartTask,"UartSensors",2048,nullptr,
-        tskIDLE_PRIORITY+2,uartStack,&uartTaskStorage));
-    configASSERT(xTaskCreateStatic(sensorTask,"I2cPower",2048,nullptr,
-        tskIDLE_PRIORITY+2,sensorStack,&sensorTaskStorage));
-    const TaskHandle_t task = xTaskCreateStatic(legacyMainTask, "LegacyMainTask",
-        LEGACY_STACK_WORDS, nullptr, LEGACY_PRIORITY, legacyStack, &legacyTaskStorage);
-    configASSERT(task != nullptr);
+    estimatorHandle=xTaskCreateStatic(estimatorTask,"DelayedESKF",1536,nullptr,
+        tskIDLE_PRIORITY+3,estimatorStack,&estimatorTaskStorage);
+    taskHandles[1]=estimatorHandle;configASSERT(estimatorHandle);
+    taskHandles[2]=xTaskCreateStatic(radioTask,"RadioTask",1024,nullptr,
+        tskIDLE_PRIORITY+2,radioStack,&radioTaskStorage);
+    taskHandles[3]=xTaskCreateStatic(uartTask,"UartSensors",1536,nullptr,
+        tskIDLE_PRIORITY+2,uartStack,&uartTaskStorage);
+    taskHandles[4]=xTaskCreateStatic(sensorTask,"I2cPower",1024,nullptr,
+        tskIDLE_PRIORITY+1,sensorStack,&sensorTaskStorage);
+    configASSERT(taskHandles[2]&&taskHandles[3]&&taskHandles[4]);
+    const TaskHandle_t task = xTaskCreateStatic(rateTask, "RateTask",
+        RATE_STACK_WORDS, nullptr, RATE_PRIORITY, rateStack, &rateTaskStorage);
+    taskHandles[0]=task;configASSERT(task != nullptr);
     vTaskStartScheduler();
     appRtosFailure(); // A working scheduler must not return to Arduino main().
 }
 
+void notifyEstimator(){xTaskNotifyGive(estimatorHandle);}
+void recordTiming(uint32_t costUs,uint32_t intervalUs){
+    const uint32_t now=micros();if(!timingStartUs)timingStartUs=now;
+    ++timingWindow.samples;
+    timingWindow.dtMin=min(timingWindow.dtMin,intervalUs);timingWindow.dtMax=max(timingWindow.dtMax,intervalUs);
+    timingWindow.workMax=max(timingWindow.workMax,costUs);if(intervalUs>2500)++timingWindow.late;
+    if(uint32_t(now-timingStartUs)>=500000U){
+        timingWindow.windowUs=now-timingStartUs;timingPublished=timingWindow;
+        timingWindow=AppMessages::RateTiming{};timingStartUs=now;
+    }
+}
+void publishFlight(const DroneState& s){
+    static AppMessages::FlightState flight;
+    flight.drone=s;flight.publishedUs=micros();flight.altitudeTuning=AltitudeController::tuning();
+    flight.timing=timingPublished;
+    AppExchange::publish(flight);
+}
 void beginRadio(DroneState& s){
     radioRequest.job=AppMessages::RadioJob::Begin;
     AppExchange::call(radioRequest,radioResponse,true);
     s.radio=radioResponse.input.radio;radioProfile=radioResponse.profile;
-    NavigationEstimator::setWindLogging(radioProfile==Telemetry::Profile::Wind);
+
 }
 void serviceRadio(DroneState& s){
-    static AppMessages::FlightState flight;
-    flight.drone=s;flight.publishedUs=micros();AppExchange::publish(flight);
     static AppMessages::RadioInput input;
     if(AppExchange::read(input)){
         s.control=input.control;s.imuTuning=input.imuTuning;s.radio=input.radio;
@@ -246,16 +346,7 @@ void serviceRadio(DroneState& s){
         }
         AppExchange::send(ack);
     }
-    static AppMessages::TelemetryState telemetry;
-    Telemetry::captureSnapshot(telemetry.snapshot,s,radioProfile==Telemetry::Profile::PositionWaitDebug);
-    AppExchange::publish(telemetry);
-    AppMessages::EstimatorCommand command;
-    while(AppExchange::take(command)){
-        if(command.kind==AppMessages::EstimatorCommandKind::AltitudeReceipt)
-            NavigationEstimator::altitudeDiagnosticsQueued(command.value);
-        else if(command.kind==AppMessages::EstimatorCommandKind::WaitReceipt)
-            NavigationEstimator::positionWaitDebugQueued(command.value);
-    }
+
 }
 void captureBarometer(const DroneState&){ /* Captured by radio owner from its snapshot. */ }
 void beginGps(GpsData& s){

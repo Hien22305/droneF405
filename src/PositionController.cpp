@@ -1,7 +1,7 @@
 #include <Arduino.h>
 #include <math.h>
 #include "PositionController.h"
-#include "NavigationEstimator.h"
+#include "NavigationRuntime.h"
 #include "NavigationEstimatorConfig.h"
 #include "FusionStatus.h"
 #include "ControlConfig.h"
@@ -397,7 +397,7 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
 
                 if (
                     speedCms < fmaxf(BRAKE_COMPLETE_SPEED_CMS,
-                        fminf(15.0f,NavigationEstimator::output().velocitySigma*100.0f)) &&
+                        fminf(15.0f,NavigationRuntime::output().velocitySigma*100.0f)) &&
                     targetSpeedCms < BRAKE_COMPLETE_SPEED_CMS
                 )
                 {
@@ -627,7 +627,7 @@ void PositionController::reset(PositionControlState& s){begin(s);}
 void PositionController::update(const ControlState& control,const ImuState& imu,
     const AltitudeControlState& altitude,PositionControlState& state){
     if(!state.initialized)begin(state);
-    const auto& e=NavigationEstimator::output();
+    const auto& e=NavigationRuntime::output();
     const uint32_t now=millis();
     const bool newImu=imu.lastUpdateUs&&imu.lastUpdateUs!=state.lastControlUpdateUs;
     float dt=state.lastControlUpdateUs?uint32_t(imu.lastUpdateUs-state.lastControlUpdateUs)*1e-6f:.002f;
@@ -643,7 +643,7 @@ void PositionController::update(const ControlState& control,const ImuState& imu,
         imu.rawHealthy&&imu.attitudeHealthy&&imu.healthy&&uint32_t(micros()-imu.lastUpdateUs)<10000;
     const bool canControl=baseControl&&e.xyValid;
     const auto recordDebug=[&](){
-        NavigationEstimator::recordPositionRecovery(uint8_t((e.xyValid?1:0)|
+        NavigationRuntime::recordPositionRecovery(uint8_t((e.xyValid?1:0)|
             (state.motionRecoveryPending?2:0)|(state.holdSuspended?4:0)|(state.holdNeedsReengage?8:0)|
             (recoveryTracking?16:0)|(altitude.armed?64:0)|(state.requested?128:0)),uint8_t(state.phase));
     };
@@ -659,7 +659,7 @@ void PositionController::update(const ControlState& control,const ImuState& imu,
         const uint16_t reasons=(!altitude.altitudeHoldActive&&!altitude.altitudeDegraded?NavigationEstimator::WAIT_ALT:0)|
             (!imu.rawHealthy||!imu.attitudeHealthy||!imu.healthy||uint32_t(micros()-imu.lastUpdateUs)>=10000?NavigationEstimator::WAIT_IMU:0)|
             (!altitude.pilotControlEnabled?NavigationEstimator::WAIT_PILOT:0);
-        NavigationEstimator::recordPositionWait(reasons);
+        NavigationRuntime::recordPositionWait(reasons);
         // Only a settled HOLD point may be resumed at its old coordinates.
         // PILOT/BRAKE must instead re-enter from current motion after XY loss.
         if(baseControl&&state.holdTargetValid&&state.phase==PositionPhase::Hold&&

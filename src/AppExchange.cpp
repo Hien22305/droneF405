@@ -28,6 +28,7 @@ Channel<AppMessages::RadioRequest,AppMessages::RadioResponse> radio;
 Channel<AppMessages::UartRequest,AppMessages::UartResponse> uart;
 Channel<AppMessages::SensorRequest,AppMessages::SensorResponse> sensor;
 TaskHandle_t controlOwner=nullptr;
+bool startupClosed=false;
 AppExchange::Diagnostics stats;
 AppExchange::RuntimeDiagnostics runtimeStats;
 template<class T,unsigned Depth=1> struct Topic {
@@ -55,12 +56,12 @@ template<class Request,class Response>
 void call(Channel<Request,Response>& channel,const Request& request,Response& response,
           bool startup,unsigned index) {
     configASSERT(controlOwner&&controlOwner==xTaskGetCurrentTaskHandle());
+    configASSERT(startup&&!startupClosed);
     const uint32_t start=micros();
     configASSERT(xQueueSend(channel.requests,&request,0)==pdPASS);
-    // Startup includes blocking sensor calibration. Runtime timeout is a
-    // fail-stop for a stuck worker, not a claim about the 2 ms flight deadline.
+    // Blocking sensor calibration is permitted before Rate starts, never in flight.
     configASSERT(xQueueReceive(channel.responses,&response,
-                 pdMS_TO_TICKS(startup?15000:50))==pdPASS);
+                 pdMS_TO_TICKS(15000))==pdPASS);
     const uint32_t cost=micros()-start;
     if(!startup){
         ++stats.calls[index];
@@ -71,11 +72,12 @@ void call(Channel<Request,Response>& channel,const Request& request,Response& re
 namespace AppExchange {
 void begin(){
     radio.begin();uart.begin();sensor.begin();
-    flightTopic.begin();telemetryTopic.begin();radioTopic.begin();uartTopic.begin();sensorTopic.begin();
+    flightTopic.begin();radioTopic.begin();uartTopic.begin();sensorTopic.begin();
     barometerTopic.begin();navigationTopic.begin();tuningQueue.begin();ackQueue.begin();
     barometerQueue.begin();imuQueue.begin();estimatorQueue.begin();
 }
 void bindControlOwner(){configASSERT(!controlOwner);controlOwner=xTaskGetCurrentTaskHandle();}
+void closeStartup(){configASSERT(controlOwner==xTaskGetCurrentTaskHandle());startupClosed=true;}
 void call(const AppMessages::RadioRequest& q,AppMessages::RadioResponse& r,bool startup){::call(radio,q,r,startup,0);}
 void call(const AppMessages::UartRequest& q,AppMessages::UartResponse& r,bool startup){::call(uart,q,r,startup,1);}
 void call(const AppMessages::SensorRequest& q,AppMessages::SensorResponse& r,bool startup){::call(sensor,q,r,startup,2);}

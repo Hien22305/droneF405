@@ -62,6 +62,7 @@ struct GpsRestDetector {
 Nominal predictor;
 Snapshot delayedOutput;
 float angleCorrection[3]={};
+double fastVelocitySum[3]={},fastPositionSum[3]={};
 uint32_t lastOutputCorrectionUs=0,recoverySince=0;
 enum Fault : uint32_t {BAD_IMU=1,BAD_DT=2,HISTORY_FULL=4,CORE_INVALID=8,OUTPUT_INVALID=16};
 void snapshot(Snapshot& to,const Nominal& from){
@@ -697,6 +698,7 @@ void correctOutput(uint32_t nowUs){
         const float ev=ekf.x.v[a]-delayedOutput.v[a],ep=ekf.x.p[a]-delayedOutput.p[a];
         ev2+=ev*ev;ep2+=ep*ep;dv[a]=ev*kgV;dp[a]=ep*kgP;
         predictor.v[a]+=dv[a];predictor.p[a]+=dp[a];
+        fastVelocitySum[a]+=dv[a];fastPositionSum[a]+=dp[a];
         delayedOutput.v[a]+=dv[a];delayedOutput.p[a]+=dp[a];
         predictor.bg[a]=ekf.x.bg[a];predictor.ba[a]=ekf.x.ba[a];
     }
@@ -1477,6 +1479,7 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
 }
 }
 void begin(){
+    for(unsigned a=0;a<3;++a)fastVelocitySum[a]=fastPositionSum[a]=0;
     windLog={};windLogDiag={};windBaroInput={};windRangeInput={};windGpsInput={};
     windConsumedHead=windConsumedCount=0;
     windRuntime=WindRuntime{};ekf.resetWind(WIND_INITIAL_STD_MPS);ekf.noise.wind=WIND_NSD;
@@ -1628,9 +1631,19 @@ void barometerDatumChanged(uint32_t previousSampleMs){
     }
 }
 void update(DroneState& s){
-    const uint32_t beginUs=micros(),now=millis();
     ImuICM20602::RawSample raw;
-    if(!ImuICM20602::rawSample(raw)){
+    const bool healthy=ImuICM20602::rawSample(raw);
+    update(s,raw,healthy);
+}
+void correctionState(float angleRate[3],double velocitySum[3],double positionSum[3]){
+    for(unsigned a=0;a<3;++a){
+        angleRate[a]=angleCorrection[a];velocitySum[a]=fastVelocitySum[a];positionSum[a]=fastPositionSum[a];
+    }
+}
+void update(DroneState& s,const ImuICM20602::RawSample& input,bool healthy){
+    const uint32_t beginUs=micros(),now=millis();
+    ImuICM20602::RawSample raw=input;
+    if(!healthy){
         s.imu.rawHealthy=false;
         if(initialized)fail(BAD_IMU);
         recoverySince=0;invalidate(s);return;

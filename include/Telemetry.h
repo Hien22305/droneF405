@@ -28,7 +28,7 @@ using AckWriter=bool(*)(uint8_t,const void*,uint8_t);
 // All producers live in Telemetry.cpp. RadioLink selects the log wire
 // interpretation; UI/IMU/MOT1 and tuning ACKs are common to both profiles.
 enum class Profile : uint8_t { Position, Altitude, BarometerSurvey, PositionWaitDebug, Wind };
-void captureSnapshot(Snapshot&,const DroneState&,bool captureWait=false); // Control task only.
+void captureSnapshot(Snapshot&,const DroneState&,bool captureWait=false,const RadioProtocol::AltitudeConfigPacket* tuning=nullptr); // Estimator owner only.
 void captureBarometer(const Snapshot&); // Radio task only.
 Receipts takeReceipts();
 bool needsWaitSnapshot(); // Radio task only; diagnostic getter consumes counters.
