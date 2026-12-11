@@ -11,6 +11,7 @@
 #include "BarometerBMP388.h"
 #include "Magnetometer.h"
 #include "PowerMonitor.h"
+#include "AppConfig.h"
 
 #if (__CORTEX_M != 4U) || (__FPU_PRESENT != 1U) || (__FPU_USED != 1U)
 #error "LegacyMainTask requires Cortex-M4 with hardware FPU (ARM_CM4F port)."
@@ -92,47 +93,44 @@ AppMessages::UartResponse uartResponse;
 
 void radioTask(void*)
 {
-    // Persistent worker-owned input; no references into the flight state.
-    static AppMessages::RadioRequest request;
+    static AppMessages::RadioRequest startup;
     static AppMessages::RadioResponse response;
+    AppExchange::receive(startup);
+    configASSERT(startup.job==AppMessages::RadioJob::Begin);
+    RadioLink::begin(response.input.radio);
+    response.profile=Telemetry::profile();
+    AppExchange::publish(response.input);
+    AppExchange::reply(response);
+    static AppMessages::FlightState flight;
+    static AppMessages::TelemetryState telemetry;
+    TickType_t wake=xTaskGetTickCount();
     for(;;){
-        AppExchange::receive(request);
-        switch(request.job){
-        case AppMessages::RadioJob::Begin:
-            RadioLink::begin(response.input.radio);
-            response.profile=Telemetry::profile();
-            break;
-        case AppMessages::RadioJob::Poll:
-            RadioLink::poll(response.input,request.snapshot.drone.altitude);
-            break;
-        case AppMessages::RadioJob::Telemetry:
-            if(request.pidAck)Telemetry::requestPidAck();
-            if(request.positionAck)Telemetry::requestPositionAck();
-            if(request.altitudeAck)Telemetry::requestAltitudeAck();
-            for(unsigned n=0;n<request.exchanges;++n)Telemetry::update(request.snapshot);
-            break;
-        case AppMessages::RadioJob::CaptureBarometer:
-            Telemetry::captureBarometer(request.snapshot);
-            break;
-        default:appRtosFailure();
+        AppExchange::read(flight);
+        RadioLink::poll(response.input,flight.drone.altitude);
+        for(unsigned i=0;i<response.input.tuningCount;++i)
+            AppExchange::send(response.input.tuning[i]);
+        AppExchange::publish(response.input);
+        AppMessages::TuningAck ack;
+        while(AppExchange::take(ack)){
+            if(ack.pid)Telemetry::requestPidAck();
+            if(ack.position)Telemetry::requestPositionAck();
+            if(ack.altitude)Telemetry::requestAltitudeAck();
         }
-        response.receipts=Telemetry::takeReceipts();
-        response.needsWaitSnapshot=Telemetry::needsWaitSnapshot();
-        AppExchange::reply(response);
+        if(AppExchange::read(telemetry)){
+            Telemetry::captureBarometer(telemetry.snapshot);
+            for(unsigned i=0;i<response.input.exchanges;++i)Telemetry::update(telemetry.snapshot);
+        }
+        const auto receipts=Telemetry::takeReceipts();
+        if(receipts.altitudeQueued)AppExchange::send(AppMessages::EstimatorCommand{
+            AppMessages::EstimatorCommandKind::AltitudeReceipt,receipts.altitudeUs});
+        if(receipts.waitQueued)AppExchange::send(AppMessages::EstimatorCommand{
+            AppMessages::EstimatorCommandKind::WaitReceipt,receipts.waitSequence});
+        vTaskDelayUntil(&wake,pdMS_TO_TICKS(4));
     }
 }
-
-// Only the control owner prepares jobs and consumes receipts. The radio task
-// never calls into live estimator/controller state, including diagnostic ACKs.
 AppMessages::RadioRequest radioRequest;
 AppMessages::RadioResponse radioResponse;
 Telemetry::Profile radioProfile=Telemetry::Profile::Position;
-void radioCall(bool startup=false){
-    AppExchange::call(radioRequest,radioResponse,startup);
-    const auto& r=radioResponse.receipts;
-    if(r.altitudeQueued)NavigationEstimator::altitudeDiagnosticsQueued(r.altitudeUs);
-    if(r.waitQueued)NavigationEstimator::positionWaitDebugQueued(r.waitSequence);
-}
 
 void checkTimebase()
 {
@@ -196,48 +194,44 @@ namespace AppTasks {
 
 void beginRadio(DroneState& s){
     radioRequest.job=AppMessages::RadioJob::Begin;
-    radioCall(true);
-    s.radio=radioResponse.input.radio;
-    radioProfile=radioResponse.profile;
+    AppExchange::call(radioRequest,radioResponse,true);
+    s.radio=radioResponse.input.radio;radioProfile=radioResponse.profile;
     NavigationEstimator::setWindLogging(radioProfile==Telemetry::Profile::Wind);
 }
 void serviceRadio(DroneState& s){
-    radioRequest.job=AppMessages::RadioJob::Poll;
-    radioRequest.snapshot.drone.altitude=s.altitude; // Poll needs only the ARM gate.
-    radioCall();
-    const auto& input=radioResponse.input;
-    s.control=input.control;s.imuTuning=input.imuTuning;s.radio=input.radio;
-    radioRequest.pidAck=radioRequest.positionAck=radioRequest.altitudeAck=false;
-    // Recheck the latest switch/ARM state at commit, then acknowledge only
-    // changes actually applied. Original validation and coefficient math stay.
-    if(!s.altitude.armed&&!s.control.armSwitchEnabled){
-        for(unsigned i=0;i<input.tuningCount;++i){
-            const auto& t=input.tuning[i];
-            switch(t.kind){
-            case AppMessages::TuningKind::Pid:
-                ParameterManager::applyPidPacket(t.packet.pid,s.pidTuning);
-                radioRequest.pidAck=true;break;
-            case AppMessages::TuningKind::Position:
-                radioRequest.positionAck|=ParameterManager::applyPositionPacket(t.packet.position,s.positionTuning);break;
-            case AppMessages::TuningKind::Altitude:
-                radioRequest.altitudeAck|=ParameterManager::applyAltitudePacket(t.packet.altitude);break;
-            default:appRtosFailure();
-            }
+    static AppMessages::FlightState flight;
+    flight.drone=s;flight.publishedUs=micros();AppExchange::publish(flight);
+    static AppMessages::RadioInput input;
+    if(AppExchange::read(input)){
+        s.control=input.control;s.imuTuning=input.imuTuning;s.radio=input.radio;
+    }
+    // Enforce freshness locally too: a stopped radio worker cannot leave RC live.
+    if(uint32_t(millis()-s.radio.lastPacketTimeMs)>AppConfig::LINK_TIMEOUT_MS){
+        s.radio.linkActive=false;s.control=ControlState{};
+    }
+    AppMessages::TuningRequest t;
+    for(unsigned n=0;n<12&&AppExchange::take(t);++n){
+        if(s.altitude.armed||s.control.armSwitchEnabled)continue;
+        AppMessages::TuningAck ack;
+        switch(t.kind){
+        case AppMessages::TuningKind::Pid:ParameterManager::applyPidPacket(t.packet.pid,s.pidTuning);ack.pid=true;break;
+        case AppMessages::TuningKind::Position:ack.position=ParameterManager::applyPositionPacket(t.packet.position,s.positionTuning);break;
+        case AppMessages::TuningKind::Altitude:ack.altitude=ParameterManager::applyAltitudePacket(t.packet.altitude);break;
         }
+        AppExchange::send(ack);
     }
-    radioRequest.exchanges=input.exchanges;
-    if(radioRequest.exchanges){
-        radioRequest.job=AppMessages::RadioJob::Telemetry;
-        Telemetry::captureSnapshot(radioRequest.snapshot,s,radioResponse.needsWaitSnapshot);
-        radioCall();
+    static AppMessages::TelemetryState telemetry;
+    Telemetry::captureSnapshot(telemetry.snapshot,s,radioProfile==Telemetry::Profile::PositionWaitDebug);
+    AppExchange::publish(telemetry);
+    AppMessages::EstimatorCommand command;
+    while(AppExchange::take(command)){
+        if(command.kind==AppMessages::EstimatorCommandKind::AltitudeReceipt)
+            NavigationEstimator::altitudeDiagnosticsQueued(command.value);
+        else if(command.kind==AppMessages::EstimatorCommandKind::WaitReceipt)
+            NavigationEstimator::positionWaitDebugQueued(command.value);
     }
 }
-void captureBarometer(const DroneState& s){
-    if(radioProfile!=Telemetry::Profile::BarometerSurvey)return;
-    radioRequest.job=AppMessages::RadioJob::CaptureBarometer;
-    Telemetry::captureSnapshot(radioRequest.snapshot,s);
-    radioCall();
-}
+void captureBarometer(const DroneState&){ /* Captured by radio owner from its snapshot. */ }
 void beginGps(GpsData& s){
     uartRequest.job=AppMessages::UartJob::BeginGps;
     AppExchange::call(uartRequest,uartResponse,true);s=uartResponse.gps;

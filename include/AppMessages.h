@@ -26,9 +26,6 @@ struct RadioInput {
 enum class RadioJob : uint8_t { Begin, Poll, Telemetry, CaptureBarometer };
 struct RadioRequest {
     RadioJob job=RadioJob::Poll;
-    Telemetry::Snapshot snapshot;
-    uint8_t exchanges=0;
-    bool pidAck=false,positionAck=false,altitudeAck=false;
 };
 struct RadioResponse {
     RadioInput input;
