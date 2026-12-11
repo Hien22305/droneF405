@@ -43,24 +43,45 @@ void sensorTask(void*)
 {
     AppMessages::SensorRequest request;
     static AppMessages::SensorResponse response;
-    for(;;){
+    bool powerReady=false,baroReady=false,magReady=false;
+    while(!powerReady||!baroReady||!magReady){
         AppExchange::receive(request);
-        response.calibrationComplete=false;
         switch(request.job){
-        case AppMessages::SensorJob::BeginPower:PowerMonitor::begin(response.power);break;
-        case AppMessages::SensorJob::BeginBarometer:BarometerBMP388::begin(response.barometer);break;
-        case AppMessages::SensorJob::BeginMagnetometer:Magnetometer::begin(response.mag);break;
-        case AppMessages::SensorJob::Power:PowerMonitor::update(response.power);break;
-        case AppMessages::SensorJob::Barometer:BarometerBMP388::update(response.barometer);break;
-        case AppMessages::SensorJob::Magnetometer:
-            Magnetometer::update(response.mag,request.allowReconfigure);break;
-        case AppMessages::SensorJob::StartBarometerCalibration:
-            BarometerBMP388::startRecalibration();break;
-        case AppMessages::SensorJob::PollBarometerCalibration:
-            response.calibrationComplete=BarometerBMP388::updateRecalibration(response.barometer);break;
+        case AppMessages::SensorJob::BeginPower:PowerMonitor::begin(response.power);powerReady=true;break;
+        case AppMessages::SensorJob::BeginBarometer:BarometerBMP388::begin(response.barometer);baroReady=true;break;
+        case AppMessages::SensorJob::BeginMagnetometer:Magnetometer::begin(response.mag);magReady=true;break;
         default:appRtosFailure();
         }
-        AppExchange::reply(response);
+        AppExchange::publish(response);AppExchange::reply(response);
+    }
+    static AppMessages::FlightState flight;
+    AppMessages::BarometerStatus calibration;
+    bool calibrating=false;unsigned phase=0;
+    TickType_t wake=xTaskGetTickCount();
+    for(;;){
+        AppExchange::read(flight);
+        AppMessages::BarometerCommand command;
+        if(AppExchange::take(command)){
+            calibration.revision=command.revision;calibration.complete=false;
+            BarometerBMP388::startRecalibration();calibrating=true;
+        }
+        // One scheduled work item per turn. A failed I2C transfer cannot
+        // consume the rest of the queue's jobs through immediate retries.
+        switch(phase){
+        case 0:
+            BarometerBMP388::update(response.barometer);
+            if(calibrating&&BarometerBMP388::updateRecalibration(response.barometer)){
+                calibrating=false;calibration.complete=true;
+            }
+            break;
+        case 1:Magnetometer::update(response.mag,!flight.drone.altitude.armed&&
+            uint32_t(micros()-flight.publishedUs)<100000U);break;
+        case 2:PowerMonitor::update(response.power);break;
+        }
+        phase=(phase+1)%3;
+        calibration.state=response.barometer;
+        AppExchange::publish(calibration);AppExchange::publish(response);
+        vTaskDelayUntil(&wake,pdMS_TO_TICKS(1));
     }
 }
 AppMessages::SensorRequest sensorRequest;
@@ -255,16 +276,20 @@ void serviceMtf(MtfState& s){
 void beginPower(PowerState& s){sensorCall(AppMessages::SensorJob::BeginPower,true);s=sensorResponse.power;}
 void beginBarometer(BarometerState& s){sensorCall(AppMessages::SensorJob::BeginBarometer,true);s=sensorResponse.barometer;}
 void beginMagnetometer(MagData& s){sensorCall(AppMessages::SensorJob::BeginMagnetometer,true);s=sensorResponse.mag;}
-void servicePower(PowerState& s){sensorCall(AppMessages::SensorJob::Power);s=sensorResponse.power;}
-void serviceBarometer(BarometerState& s){sensorCall(AppMessages::SensorJob::Barometer);s=sensorResponse.barometer;}
+void servicePower(PowerState& s){if(AppExchange::read(sensorResponse))s=sensorResponse.power;}
+void serviceBarometer(BarometerState& s){if(AppExchange::read(sensorResponse))s=sensorResponse.barometer;}
+uint32_t calibrationRevision=0;
 void serviceMagnetometer(MagData& s,bool allowReconfigure){
-    sensorRequest.allowReconfigure=allowReconfigure;
-    sensorCall(AppMessages::SensorJob::Magnetometer);s=sensorResponse.mag;
+    (void)allowReconfigure;if(AppExchange::read(sensorResponse))s=sensorResponse.mag;
 }
-void startBarometerCalibration(){sensorCall(AppMessages::SensorJob::StartBarometerCalibration);}
+void startBarometerCalibration(){
+    if(++calibrationRevision==0)++calibrationRevision;
+    configASSERT(AppExchange::send(AppMessages::BarometerCommand{calibrationRevision}));
+}
 bool updateBarometerCalibration(BarometerState& s){
-    sensorCall(AppMessages::SensorJob::PollBarometerCalibration);s=sensorResponse.barometer;
-    return sensorResponse.calibrationComplete;
+    AppMessages::BarometerStatus status;
+    if(!AppExchange::read(status)||status.revision!=calibrationRevision||!status.complete)return false;
+    s=status.state;return true;
 }
 }
 

@@ -107,6 +107,7 @@
                 "USBCON",
                 "SD_BUS_WIDE=SD_BUS_WIDE_1B",
                 "USBD_IRQ_PRIO=6",
+                "I2C_TIMEOUT_TICK=3",
                 "STM32F4xx",
                 "ARDUINO=10808",
                 "ARDUINO_ARCH_STM32",
