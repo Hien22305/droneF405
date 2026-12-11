@@ -3,6 +3,7 @@
 #include "NavigationEskf.h"
 #include "GpsQuality.h"
 #include "PosWaitDebug.h"
+#include "RadioProtocol.h"
 namespace NavigationEstimator {
 // Per-source counters/timestamps only. No quarantine, rejection-count veto,
 // or recovery probes after sensor-level quality qualification.
@@ -116,6 +117,10 @@ struct GpsCoordinates {
     float northM=0,eastM=0,offsetXCm=0,offsetYCm=0;
 };
 void begin();
+// Observation-only: profile selection never enables/disables drag fusion.
+void setWindLogging(bool enabled);
+const WindTune::Fast& windTuneSnapshot();
+const WindTune::Diag& windTuneDiagnostics();
 void update(DroneState&);
 void recordControlTiming(uint32_t elapsedUs,uint32_t sampleIntervalUs);
 void recordBackgroundTiming(uint32_t elapsedUs,unsigned task);

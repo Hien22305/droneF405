@@ -666,6 +666,40 @@ bool queuePidConfigAck(const PidTuningState&);
         ++surveyPart;return true;
     }
 
+    WindTune::Fast windPending{};
+    uint8_t windPart=WindTune::PARTS;
+    uint16_t windSnapshotId=0;
+    uint32_t lastWindMs=0,lastWindDiagMs=0,windQueuedMs=0,windSentSampleUs=0,windDiagSampleUs=0;
+    bool haveWind=false,haveWindDiag=false;
+    uint32_t windInterval(){return exchangeRate>=60?100U:exchangeRate>=35?200U:400U;}
+    bool queueWindFast(){
+        using namespace WindTune;
+        const uint32_t now=millis(),us=micros();
+        if(windPart<PARTS&&(uint32_t(now-windQueuedMs)>=TRANSFER_MS||
+           uint32_t(us-windPending.sampleUs)>=FRESH_MS*1000U))windPart=PARTS;
+        if(windPart>=PARTS){
+            const auto& sample=NavigationEstimator::windTuneSnapshot();
+            if(!sample.sampleUs||sample.sampleUs==windSentSampleUs||
+               uint32_t(us-sample.sampleUs)>=FRESH_MS*1000U||
+               (haveWind&&uint32_t(now-lastWindMs)<windInterval()))return false;
+            windPending=sample;windPart=0;windQueuedMs=now;++windSnapshotId;
+        }
+        RadioProtocol::CompactTelemetryFragment p{};
+        p.magic=FAST_MAGIC;p.snapshotId=windSnapshotId;p.part=windPart;
+        p.age8Ms=uint8_t((uint32_t(us-windPending.sampleUs)+7999U)/8000U);
+        memcpy(p.payload,reinterpret_cast<const uint8_t*>(&windPending)+PART_BYTES*windPart,PART_BYTES);
+        if(!send(1,&p,sizeof(p)))return false;
+        if(windPart==0){lastWindMs=now;windSentSampleUs=windPending.sampleUs;haveWind=true;}
+        ++windPart;return true;
+    }
+    bool queueWindDiag(){
+        const uint32_t now=millis();const auto& d=NavigationEstimator::windTuneDiagnostics();
+        if(!d.sampleUs||d.sampleUs==windDiagSampleUs||
+           uint32_t(micros()-d.sampleUs)>=WindTune::FRESH_MS*1000U||
+           (haveWindDiag&&uint32_t(now-lastWindDiagMs)<1000U))return false;
+        if(!send(1,&d,sizeof(d)))return false;
+        lastWindDiagMs=now;windDiagSampleUs=d.sampleUs;haveWindDiag=true;return true;
+    }
     void queueTelemetry(const PowerState& power,const ImuState& imu,
         const MtfState& mtf,const AltitudeControlState& altitude,
         const PositionControlState& position,const PidTuningState& pid,const PositionTuningState& tuning,
@@ -717,6 +751,13 @@ bool queuePidConfigAck(const PidTuningState&);
         if(queueAltitudeConfigAckNext&&queueAltitudeConfigAck()){queueAltitudeConfigAckNext=false;return;}
         if(queuePositionConfigAckNext&&queuePositionConfigAck(tuning)){
             queuePositionConfigAckNext=false;return;
+        }
+        if(logProfile==Telemetry::Profile::Wind){
+            // Fast data owns the next optional slot whenever due. Diagnostics
+            // use only the gaps, never interrupt an in-flight two-part frame.
+            if(queueWindFast())return;
+            if(windPart>=WindTune::PARTS)queueWindDiag();
+            return;
         }
         if(logProfile==Telemetry::Profile::BarometerSurvey){queueBaroSurvey();return;}
         if(logProfile==Telemetry::Profile::Altitude&&queueAltitudeProfile(imu,mtf,altitude))return;
@@ -771,6 +812,10 @@ bool queuePidConfigAck(const PidTuningState&);
 void Telemetry::begin(AckWriter writer,Profile profile){
     send=writer;
     logProfile=profile;
+    NavigationEstimator::setWindLogging(profile==Profile::Wind);
+    windPending={};windPart=WindTune::PARTS;windSnapshotId=0;
+    lastWindMs=lastWindDiagMs=windQueuedMs=windSentSampleUs=windDiagSampleUs=0;
+    haveWind=haveWindDiag=false;
     waitDebugPending={};waitDebugLastMs=waitDebugSequence=0;waitDebugPart=PosWaitDebug::PARTS;
     surveyPending={};surveyActive={};surveySequence=surveyBaroMs=surveySentSequence=0;
     surveyPart=RadioProtocol::BARO_SURVEY_PARTS;

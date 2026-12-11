@@ -68,7 +68,7 @@ void snapshot(Snapshot& to,const Nominal& from){
     for(unsigned a=0;a<4;++a)to.q[a]=from.q[a];
     for(unsigned a=0;a<3;++a){to.p[a]=from.p[a];to.v[a]=from.v[a];}
 }
-enum Kind {BAROMETER,RANGE,FLOW,GPS,GROUND,GROUND_DATUM,HEADING};
+enum Kind {BAROMETER,RANGE,FLOW,GPS,GROUND,GROUND_DATUM,HEADING,DRAG};
 struct Event {
     uint32_t t=0,sourceMs=0,sequence=0;
     Kind kind=GROUND;
@@ -102,6 +102,23 @@ uint8_t flowGood=0,rangeGood=0;
 constexpr uint32_t FLOW_CONTROL_MAX_AGE_US=430000;
 constexpr uint32_t FLOW_MEASUREMENT_FRESH_US=FUSION_LAG_US+60000;
 bool flowAcquired=false;
+struct WindRuntime {
+    uint32_t firstUs=0,sinceUs=0;
+    float dt=0,offsetTime=0,deltaVelocity[2]={},gyro[3]={},airDensity=1.225f;
+    bool tracking=false;
+    void clearWindow(){firstUs=0;dt=offsetTime=0;deltaVelocity[0]=deltaVelocity[1]=0;}
+} windRuntime;
+bool windLoggingEnabled=false;
+WindTune::Fast windLog{};
+WindTune::Diag windLogDiag{};
+struct WindHeightInput {uint32_t t=0;float height=NAN;bool valid=false;};
+WindHeightInput windBaroInput,windRangeInput;
+struct WindVelocityInput {uint32_t t=0;float velocity[3]={},sAcc=NAN;bool valid=false;};
+WindVelocityInput windGpsInput;
+// Keep 16ms of consumed IMU outputs so a midpoint event can still find its
+// attitude after the core removes that batch from the main history queue.
+struct WindImuOutput {Snapshot output;uint32_t t=0;float gyro[3]={};};
+WindImuOutput windConsumed[8];unsigned windConsumedHead=0,windConsumedCount=0;
 float acceptedFlowSlantM=0;
 int32_t consumedLat=0,consumedLon=0;
 float consumedNorth=0,consumedEast=0,verticalAcceleration=0;
@@ -691,6 +708,7 @@ void correctOutput(uint32_t nowUs){
         for(unsigned a=0;a<3;++a){h.v[a]+=dv[a];h.p[a]+=dp[a];}
     }
     predictor.baroBias=ekf.x.baroBias;predictor.terrain=ekf.x.terrain;
+    for(unsigned a=0;a<2;++a)predictor.wind[a]=ekf.x.wind[a];
     out.trackVelocity=sqrtf(ev2);out.trackPosition=sqrtf(ep2);
 }
 uint32_t asMs(uint32_t t,uint32_t nowUs,uint32_t nowMs){return t?nowMs-uint32_t(nowUs-t)/1000U:0;}
@@ -861,49 +879,176 @@ bool finishSource(Source source,uint32_t stamp,bool candidate,uint32_t numericBe
     else {++h.rejected;if(ekf.rejectedNumericUpdates!=numericBefore)++h.numericRejected;}
     return accepted;
 }
-// ArduPilot-style signed pressure-error coefficients (deltaP / dynamic P).
-// Horizontal only: body forward/back and right/left. A negative coefficient
-// lowers a barometer reading that reports false high. Fit per airframe before
-// enabling; ground velocity is only an airspeed proxy in still air.
-struct BaroWindCoefficients {float forward,back,right,left;};
-constexpr bool BARO_WIND_COMP_ENABLED = true;
-//constexpr BaroWindCoefficients BARO_WIND_COEFF{-0.65f, -0.25f, 0.0f, 0.0f};
-constexpr BaroWindCoefficients BARO_WIND_COEFF{0.0f, 0.0f, 0.0f, 0.0f};
-constexpr float BARO_WIND_MAX_HEIGHT_DELTA_M = 0.35f;
-
-float baroWindHeightDeltaM(const Nominal& state,const BaroWindCoefficients& coeff){
-    float r[3][3];Filter::rotation(state,r);
-    // R maps body to world. Project horizontal world velocity via R^T;
-    // the ESKF's right-handed body Y is left positive.
-    const float forward=r[0][0]*state.v[0]+r[1][0]*state.v[1];
-    const float right=-(r[0][1]*state.v[0]+r[1][1]*state.v[1]);
-    if(!isfinite(forward)||!isfinite(right))return 0;
-    const float cx=forward>=0?coeff.forward:coeff.back;
-    const float cy=right>=0?coeff.right:coeff.left;
-    // delta height = delta pressure/(rho*g), with q = rho*v^2/2.
-    const float delta=(cx*squareValue(forward)+cy*squareValue(right))/(2*9.80665f);
-    return isfinite(delta)?fmaxf(-BARO_WIND_MAX_HEIGHT_DELTA_M,
-        fminf(BARO_WIND_MAX_HEIGHT_DELTA_M,delta)):0;
+bool windAidAt(uint32_t t){
+    const auto fresh=[t](uint32_t stamp,uint32_t limit){
+        const int32_t age=int32_t(t-stamp);
+        return stamp&&age>=0&&uint32_t(age)<limit;
+    };
+    const bool flow=flowAcquired&&fresh(out.flowUs,150000);
+    const bool gps=headingUsable(t)&&fresh(gpsVelocityUs,500000)&&fresh(gpsPositionUs,GPS_POS_VALID_US);
+    const float vx=ekf.covariance[V][V],vy=ekf.covariance[V+1][V+1];
+    return out.ready&&ekf.healthy&&(flow||gps)&&vx>=0&&vx<.25f&&vy>=0&&vy<.25f;
 }
-float baroWindAidWeight(uint32_t t,uint32_t accepted,uint32_t fullUs,uint32_t expiryUs){
-    if(!accepted)return 0;
-    const int32_t age=int32_t(t-accepted);
-    if(age<0||uint32_t(age)>=expiryUs)return 0;
-    if(uint32_t(age)<=fullUs)return 1;
-    return float(expiryUs-uint32_t(age))/float(expiryUs-fullUs);
+bool windValidAt(uint32_t t){
+    const int32_t age=int32_t(t-ekf.windDiagnostics.lastAcceptedUs);
+    const bool fresh=ekf.windDiagnostics.accepted&&age>=0&&uint32_t(age)<WIND_TIMEOUT_US;
+    const bool uncertain=ekf.covariance[WIND][WIND]>squareValue(WIND_MAX_STD_MPS)||
+        ekf.covariance[WIND+1][WIND+1]>squareValue(WIND_MAX_STD_MPS);
+    const bool valid=DRAG_FUSION_ENABLED&&wasArmed&&windAidAt(t)&&fresh&&!uncertain&&
+        windRuntime.tracking&&uint32_t(t-windRuntime.sinceUs)>=WIND_CONFIRM_US;
+    ekf.windDiagnostics.valid=valid;
+    return valid;
+}
+DragModel configuredDrag(){
+    DragModel m;m.ballisticX=DRAG_BCOEF_X;m.ballisticY=DRAG_BCOEF_Y;
+    m.rotor=DRAG_MCOEF;m.variance=DRAG_NOISE_VARIANCE;m.gate=DRAG_GATE_SIGMA;
+    m.airDensity=windRuntime.airDensity;return m;
+}
+void collectDrag(const Imu& sample,bool airborne){
+    if((!DRAG_FUSION_ENABLED&&!windLoggingEnabled)||(!airborne&&!windLoggingEnabled)||sample.accelClippingMask||
+       sample.dt<.001f||sample.dt>.010f){
+        windRuntime.clearWindow();return;
+    }
+    for(unsigned a=0;a<3;++a)if(!isfinite(sample.f[a])||!isfinite(sample.g[a])){
+        windRuntime.clearWindow();return;
+    }
+    if(windRuntime.dt==0)windRuntime.firstUs=sample.end-uint32_t(sample.dt*1e6f+.5f);
+    const float offset=uint32_t(sample.end-windRuntime.firstUs)*1e-6f-.5f*sample.dt;
+    windRuntime.offsetTime+=offset*sample.dt;
+    for(unsigned a=0;a<2;++a)windRuntime.deltaVelocity[a]+=sample.f[a]*sample.dt;
+    windRuntime.dt+=sample.dt;
+    if(windRuntime.dt*1e6f>=DRAG_INTERVAL_US){
+        Event e;e.kind=DRAG;
+        e.t=windRuntime.firstUs+uint32_t(windRuntime.offsetTime/windRuntime.dt*1e6f+.5f);
+        for(unsigned a=0;a<2;++a)e.z[a]=windRuntime.deltaVelocity[a]/windRuntime.dt;
+        e.z[2]=windRuntime.airDensity;
+        e.z[3]=airborne?1:0;e.z[4]=windRuntime.dt;
+        queue(e); // one event per completed window, never a retry/double fusion
+        windRuntime.clearWindow();
+    }
+}
+void fuseDrag(const Event& e){
+    ekf.windDiagnostics.sampleUs=e.t;
+    if(!DRAG_FUSION_ENABLED||!wasArmed||!windAidAt(coreUs)||
+       ekf.accelClippingMask||ekf.accelBiasInhibitMask){
+        ekf.windActive=false;ekf.windDiagnostics.valid=false;return;
+    }
+    if(!ekf.windDiagnostics.accepted||
+       uint32_t(e.t-ekf.windDiagnostics.lastAcceptedUs)>=WIND_TIMEOUT_US)
+        windRuntime.tracking=false;
+    ekf.windActive=true;DragModel model=configuredDrag();model.airDensity=e.z[2];
+    float ratio;
+    if(ekf.drag(e.z,model,ratio)){
+        ekf.windDiagnostics.lastAcceptedUs=e.t;
+        if(!windRuntime.tracking){windRuntime.sinceUs=e.t;windRuntime.tracking=true;}
+    }
+    windValidAt(coreUs);
+}
+void captureWindLog(const Event& e){
+    if(!windLoggingEnabled)return;
+    using namespace WindTune;
+    Fast p{};p.sampleUs=e.t;p.sequence=uint16_t(windLog.sequence+1);
+    p.flags=(wasArmed?ARMED:0)|(out.ready&&ekf.healthy?ESTIMATOR_OK:0)|
+        (DRAG_FUSION_ENABLED?DRAG_ENABLED:0)|(ekf.windDiagnostics.valid?WIND_VALID:0)|
+        (terrainCandidate||terrainRangeMode?TERRAIN_UNCERTAIN:0)|
+        (ekf.accelClippingMask?CLIPPED:0);
+    const auto signedValue=[&](float v,float scale)->int16_t {
+        if(!isfinite(v))return INT16_MIN;
+        const float scaled=v*scale;
+        if(scaled< -32767||scaled>32767){p.flags|=SATURATED;return INT16_MIN;}
+        return int16_t(lroundf(scaled));
+    };
+    const auto unsignedValue=[&](float v,float scale)->uint16_t {
+        if(!isfinite(v)||v<0)return UINT16_MAX;
+        const float scaled=v*scale;
+        if(scaled>65534){p.flags|=SATURATED;return UINT16_MAX;}
+        return uint16_t(lroundf(scaled));
+    };
+    const auto age=[&](uint32_t stamp)->uint16_t {
+        const int32_t delta=int32_t(e.t-stamp);
+        return !stamp||delta<0||delta>=6553400?UINT16_MAX:uint16_t((uint32_t(delta)+50)/100);
+    };
+    // Use the historical output at the mean IMU epoch, not live attitude.
+    // The remaining nearest-sample error is at most 2ms on a healthy FC.
+    const Snapshot* at=nullptr;const float* nearestGyro=nullptr;Nominal state=ekf.x;
+    uint32_t distance=UINT32_MAX;
+    const auto consider=[&](uint32_t t,const Snapshot& output,const float gyro[3]){
+        const int32_t delta=int32_t(t-e.t);
+        const uint32_t d=delta<0?uint32_t(-int64_t(delta)):uint32_t(delta);
+        if(d<distance){distance=d;at=&output;nearestGyro=gyro;}
+    };
+    for(unsigned k=0;k<count;++k){const auto& sample=history[(head+k)%IMUS];
+        consider(sample.end,sample.output,sample.g);
+    }
+    for(unsigned k=0;k<windConsumedCount;++k){const auto& sample=windConsumed[k];
+        consider(sample.t,sample.output,sample.gyro);}
+    const bool attitude=at&&nearestGyro&&distance<=3000;
+    if(attitude){for(unsigned a=0;a<4;++a)state.q[a]=at->q[a];p.flags|=ATTITUDE_OK;}
+    float rotation[3][3];Filter::rotation(state,rotation);
+    const uint16_t gpsAge=age(windGpsInput.t),flowAge=age(out.flowUs);
+    const bool gps=windGpsInput.valid&&gpsAge<3500&&headingUsable(e.t);
+    const bool flow=!gps&&flowAcquired&&flowAge<1500;
+    float velocity[3]={NAN,NAN,NAN};
+    if(gps){for(unsigned a=0;a<3;++a)velocity[a]=windGpsInput.velocity[a];
+        p.flags|=VELOCITY_GPS;p.velocityAge100Us=gpsAge;
+    }else if(flow&&at){for(unsigned a=0;a<3;++a)velocity[a]=at->v[a];
+        p.flags|=VELOCITY_FLOW_EKF;p.velocityAge100Us=flowAge;
+    }else p.velocityAge100Us=UINT16_MAX;
+    if((gps||flow)&&attitude)p.flags|=VELOCITY_OK;
+    for(unsigned a=0;a<3;++a){float body=0;
+        for(unsigned j=0;j<3;++j)body+=rotation[j][a]*velocity[j];
+        p.groundVelocityBodyMmS[a]=signedValue(body,1000);
+    }
+    for(unsigned a=0;a<2;++a){
+        p.specificForceMmSS[a]=signedValue(e.z[a],1000);
+        p.accelBiasMmSS[a]=signedValue(ekf.x.ba[a],1000);
+        p.windWorldMmS[a]=signedValue(ekf.x.wind[a],1000);
+    }
+    if(!(p.flags&CLIPPED)&&isfinite(e.z[0])&&isfinite(e.z[1]))p.flags|=IMU_OK;
+    if(isfinite(ekf.x.ba[0])&&isfinite(ekf.x.ba[1]))p.flags|=BIAS_OK;
+    p.baroAge100Us=age(windBaroInput.t);p.rangeAge100Us=age(windRangeInput.t);
+    const bool baro=windBaroInput.valid&&p.baroAge100Us<2000;
+    const bool range=windRangeInput.valid&&p.rangeAge100Us<1500;
+    p.baroHeightM=baro?windBaroInput.height:NAN;
+    p.rangeVerticalMm=unsignedValue(range?windRangeInput.height:NAN,1000);
+    if(baro)p.flags|=BARO_OK;if(range)p.flags|=RANGE_OK;
+    float roll,pitch,yaw;Filter::euler(state,roll,pitch,yaw);
+    p.eulerCd[0]=signedValue(attitude?roll:NAN,5729.57795f);
+    p.eulerCd[1]=signedValue(attitude?pitch:NAN,5729.57795f);
+    p.eulerCd[2]=signedValue(attitude?yaw:NAN,5729.57795f);
+    float rate=0;
+    if(attitude)for(unsigned a=0;a<3;++a)rate+=squareValue(nearestGyro[a]-ekf.x.bg[a]);
+    rate=attitude?sqrtf(rate):NAN;
+    p.gyroNormMilliRadS=unsignedValue(rate,1000);
+    if(isfinite(rate)&&rate>.5f)p.flags|=ROTATION_FAST;
+    p.airDensityMilliKgM3=unsignedValue(e.z[2],1000);
+    windLog=p;
+    Diag d{};d.magic=DIAG_MAGIC;d.sampleUs=e.t;
+    for(unsigned a=0;a<2;++a){
+        d.windVariance[a]=ekf.covariance[WIND+a][WIND+a];
+        const bool current=DRAG_FUSION_ENABLED&&ekf.windDiagnostics.sampleUs==e.t&&ekf.windActive;
+        d.innovationMmSS[a]=signedValue(current?ekf.windDiagnostics.innovation[a]:NAN,1000);
+        d.testRatioMilli[a]=unsignedValue(current?ekf.windDiagnostics.testRatio[a]:NAN,1000);
+    }
+    d.sAccMmS=unsignedValue(gps?windGpsInput.sAcc:NAN,1000);
+    d.maxUpdateUs=out.maxUpdateUs;d.imuWindowUs=unsignedValue(e.z[4],1e6f);d.session=out.session;
+    windLogDiag=d;
+}
+float baroWindHeightDeltaM(const Nominal& state,const float coefficients[5],
+                          const float gyro[3]){
+    float air[3];Filter::airVelocityBody(state,gyro,IMU_POSITION_BODY_M,air);
+    if(!isfinite(air[0])||!isfinite(air[1])||!isfinite(air[2]))return 0;
+    // Internal body Y is left positive; PCOEF YP denotes RIGHT, as in PX4.
+    const float cx=coefficients[air[0]>=0?0:1],cy=coefficients[air[1]<=0?2:3];
+    const float limit=squareValue(BARO_AIRSPEED_MAX_MPS);
+    return (cx*fminf(squareValue(air[0]),limit)+cy*fminf(squareValue(air[1]),limit)+
+            coefficients[4]*fminf(squareValue(air[2]),limit))/(2*9.80665f);
 }
 float baroWindMeasurement(const Event& e,bool datum){
-    if(!BARO_WIND_COMP_ENABLED||datum||!wasArmed||e.z[6]<=0)return e.z[0];
-    // Both the body attitude and velocity below are at the delayed core
-    // epoch, not the live control output. Age is measured at the baro event.
-    const float vxVar=ekf.covariance[V][V],vyVar=ekf.covariance[V+1][V+1];
-    if(!(vxVar>=0&&vxVar<.25f&&vyVar>=0&&vyVar<.25f))return e.z[0];
-    const float flowWeight=flowAcquired?
-        baroWindAidWeight(e.t,out.flowUs,60000,150000):0;
-    const float gpsWeight=headingUsable(e.t)?
-        baroWindAidWeight(e.t,gpsVelocityUs,200000,500000):0;
-    const float weight=fmaxf(flowWeight,gpsWeight);
-    return weight>0?e.z[0]+weight*baroWindHeightDeltaM(ekf.x,BARO_WIND_COEFF):e.z[0];
+    if(datum||!wasArmed||e.z[6]<=0||!windValidAt(coreUs))return e.z[0];
+    // Correct the acquisition-time measurement before height/bias fusion.
+    // No ground-speed fallback when the air-mass velocity is unknown.
+    return e.z[0]+baroWindHeightDeltaM(ekf.x,BARO_PCOEF,windRuntime.gyro);
 }
 bool updateTerrainFromRange(float delta,float variance){
     // Translate the ESTABLISHED plane by the confirmed relative change only.
@@ -917,7 +1062,13 @@ bool updateTerrainFromRange(float delta,float variance){
 void fuse(const Event& e){
     float ratio=0;
     applyBaroBiasReference(coreUs);
+    if(e.kind==DRAG){
+        // Logging works with drag disabled and on the ground; it never enables fusion.
+        if(e.z[3]>.5f)fuseDrag(e);
+        captureWindLog(e);return;
+    }
     if(e.kind==BAROMETER){
+        if(windLoggingEnabled)windBaroInput={e.t,e.z[0],isfinite(e.z[0])};
         const bool attempt=beginSource(Source::Barometer,e.t);
         const uint32_t numericBefore=ekf.rejectedNumericUpdates;
         const bool datum=baroDatumPending&&attempt&&isfinite(e.z[0]);
@@ -978,6 +1129,8 @@ void fuse(const Event& e){
         debug.sequence=altitudeFusionSequence;
     }else if(e.kind==RANGE){
         float r[3][3];Filter::rotation(ekf.x,r);
+        if(windLoggingEnabled)windRangeInput={e.t,e.z[0]*r[2][2],
+            isfinite(e.z[0])&&e.z[0]>=.02f&&e.z[0]<=RANGE_MAX_DISTANCE_M&&r[2][2]>=.7f};
         if(!isfinite(e.z[0])||e.z[0]<.019f||e.z[0]>RANGE_MAX_DISTANCE_M||!isfinite(r[2][2])||r[2][2]<.7f){
             blockBaroBiasRange();return;
         }
@@ -1105,6 +1258,11 @@ void fuse(const Event& e){
             vel=finishSource(Source::GpsVelocity,e.t,vel,numericBefore);
             if(vel){accepted|=2;gpsVelocityUs=e.t;}
         }else out.gpsVelRatio=NAN;
+        if(windLoggingEnabled){
+            windGpsInput.t=e.t;windGpsInput.valid=vel&&isfinite(e.z[3])&&isfinite(e.z[4])&&isfinite(e.z[5]);
+            for(unsigned a=0;a<3;++a)windGpsInput.velocity[a]=e.z[3+a];
+            windGpsInput.sAcc=e.sAccCms*.01f;
+        }
         if(aligned&&e.positionUpdate&&beginSource(Source::GpsPosition,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
             pos=gpsGate(e,true,squareValue(e.hSigma),ratio);out.gpsPosRatio=ratio;
@@ -1319,6 +1477,9 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
 }
 }
 void begin(){
+    windLog={};windLogDiag={};windBaroInput={};windRangeInput={};windGpsInput={};
+    windConsumedHead=windConsumedCount=0;
+    windRuntime=WindRuntime{};ekf.resetWind(WIND_INITIAL_STD_MPS);ekf.noise.wind=WIND_NSD;
     imuVertical.reset();
     gpsQuality.reset();
     gpsRest=GpsRestDetector{};
@@ -1349,6 +1510,11 @@ void begin(){
     flowGood=rangeGood=0;flowAcquired=false;acceptedFlowSlantM=0;verticalAcceleration=0;
 }
 const Output& output(){return out;}
+void setWindLogging(bool enabled){windLoggingEnabled=enabled;
+    if(!enabled){windLog={};windLogDiag={};windBaroInput={};windRangeInput={};windGpsInput={};
+        windConsumedHead=windConsumedCount=0;}}
+const WindTune::Fast& windTuneSnapshot(){return windLog;}
+const WindTune::Diag& windTuneDiagnostics(){return windLogDiag;}
 GpsQuality::Status gpsQualityStatus(uint32_t nowUs){return gpsQuality.status(nowUs);}
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics(){return altitudeFusionDiag;}
 AltitudeDiagnostics altitudeDiagnostics(uint32_t nowUs){
@@ -1509,7 +1675,7 @@ void update(DroneState& s){
             ekf.noise.gyro=GYRO_NOISE;ekf.noise.accel=ACCEL_NOISE;
             ekf.noise.gyroBias=GYRO_BIAS_RW;ekf.noise.accelBias=ACCEL_BIAS_RW;
             ekf.noise.baroBias=BARO_BIAS_RW;ekf.noise.terrain=0;
-            ekf.reset(sample.f,height);
+            ekf.reset(sample.f,height);ekf.resetWind(WIND_INITIAL_STD_MPS);ekf.noise.wind=WIND_NSD;
             float qnorm=0;for(float q:saved.q)qnorm+=q*q;
             if(isfinite(qnorm)&&qnorm>.5f&&qnorm<1.5f){
                 float r,pitch,y;Filter::euler(saved,r,pitch,y);
@@ -1535,7 +1701,7 @@ void update(DroneState& s){
         ekf.noise.gyro=GYRO_NOISE;ekf.noise.accel=ACCEL_NOISE;
         ekf.noise.gyroBias=GYRO_BIAS_RW;ekf.noise.accelBias=ACCEL_BIAS_RW;
         ekf.noise.baroBias=BARO_BIAS_RW;ekf.noise.terrain=0;
-        ekf.reset(sample.f,height);
+        ekf.reset(sample.f,height);ekf.resetWind(WIND_INITIAL_STD_MPS);ekf.noise.wind=WIND_NSD;
         for(unsigned a=0;a<3;++a){
             const float sigma=raw.gyroCalibrationStdRadS[a];
             if(isfinite(sigma)&&sigma>0)ekf.covariance[BG+a][BG+a]=squareValue(fmaxf(.0005f,fminf(.02f,sigma)));
@@ -1562,6 +1728,10 @@ void update(DroneState& s){
     const bool liveBaro=baroFresh(s,now);
     const float sourceHeight=qualifiedRange?rangeTracker.height:
         fmaxf(0,predictor.p[2]-predictor.terrain);
+    const float temperature=s.barometer.temperatureC+273.15f;
+    const float density=s.barometer.pressureRawHpa*100/(287.05f*temperature);
+    if(isfinite(density)&&density>.1f&&density<2.0f)windRuntime.airDensity=density;
+    collectDrag(sample,s.altitude.armed&&s.altitude.pilotControlEnabled&&sourceHeight>DRAG_MIN_HEIGHT_M);
     // With no independent vertical reference, terrain + Z + barometer bias
     // have a common unobservable translation. Hold the established plane;
     // allow terrain random walk only while independent GPS Z is live.
@@ -1580,7 +1750,7 @@ void update(DroneState& s){
         if(usable){
             Event e;e.kind=BAROMETER;e.t=s.barometer.sampleUs-BARO_DELAY_US;
             e.z[0]=measurement;e.z[1]=squareValue(BARO_STD_M);e.z[2]=1;e.z[4]=inputInterval;
-            if(BARO_WIND_COMP_ENABLED)e.z[6]=s.altitude.armed?1.0f:0.0f;
+            e.z[6]=s.altitude.armed?1.0f:0.0f;
             // Z source selection happens at delayed fusion using accepted
             // RANGE evidence; no ALT/POS-specific height fade or R inflation.
             inputStatus(queue(e)?3:6);
@@ -1712,6 +1882,13 @@ void update(DroneState& s){
         groundDatumPending=false;
     }
     if (wasArmed != s.altitude.armed) {
+        windRuntime=WindRuntime{};ekf.resetWind(WIND_INITIAL_STD_MPS);
+        for(unsigned i=0;i<eventCount;){
+            if(events[i].kind==DRAG){
+                for(unsigned j=i+1;j<eventCount;++j)events[j-1]=events[j];
+                --eventCount;
+            }else ++i;
+        }
         baroBiasReference.reset();ekf.setBaroBiasLearning(false);
         rangeMotion.reset();terrainCandidate=terrainRangeMode=false;
         // One ESKF seed per ARM/DISARM transition, at the delayed core epoch.
@@ -1725,7 +1902,7 @@ void update(DroneState& s){
         bool blocked=false;
         while(eventCount&&int32_t(events[0].t-coreUs)<=0){
             const unsigned cost=events[0].kind==GPS||events[0].kind==GROUND?6:
-                events[0].kind==GROUND_DATUM?3:events[0].kind==FLOW?2:1;
+                events[0].kind==GROUND_DATUM?3:events[0].kind==FLOW||events[0].kind==DRAG?2:1;
             if(cost>updateBudget||uint32_t(micros()-beginUs)>=WORK_BUDGET_US){blocked=true;break;}
             updateBudget-=cost;
             if(uint32_t(coreUs-events[0].t)<=EKF_PERIOD_US+10000){fuse(events[0]);changed=true;}
@@ -1750,8 +1927,11 @@ void update(DroneState& s){
         // Expire learning BEFORE propagation too; absent RANGE events must
         // not keep injecting bias random walk. Use delayed batch time only.
         applyBaroBiasReference(end);
+        ekf.windActive=DRAG_FUSION_ENABLED&&wasArmed&&windAidAt(end);
+        windValidAt(end);
         const float zBefore = ekf.x.p[2], vzBefore = ekf.x.v[2];
         if(!ekf.predictBatch(batch,n)){fail(CORE_INVALID);break;}
+        for(unsigned a=0;a<3;++a)windRuntime.gyro[a]=batch[n-1].g[a];
         float imuPredictionDt=0;
         for(unsigned j=0;j<n;++j)imuPredictionDt+=batch[j].dt;
         imuVertical.predict(coreUs,end,imuPredictionDt,ekf.x.p[2]-zBefore,
@@ -1759,6 +1939,11 @@ void update(DroneState& s){
         rangeMotion.predict(imuPredictionDt,ekf.x.p[2]-zBefore,
                             vzBefore,ekf.x.v[2]-vzBefore);
 
+        if(windLoggingEnabled)for(unsigned k=0;k<n;++k){const auto& h=history[(head+k)%IMUS];
+            auto& saved=windConsumed[windConsumedHead];saved.output=h.output;saved.t=h.end;
+            for(unsigned a=0;a<3;++a)saved.gyro[a]=h.g[a];
+            windConsumedHead=(windConsumedHead+1)%8;if(windConsumedCount<8)++windConsumedCount;
+        }
         delayedOutput=history[(head+n-1)%IMUS].output;
         coreUs=end;head=(head+n)%IMUS;count-=n;
         predicted=changed=true;++out.predictCount;

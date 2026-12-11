@@ -600,3 +600,40 @@ namespace RadioProtocol
     static_assert(POSITION_DEBUG_PART_COUNT==7, "POS debug part count");
     static_assert(sizeof(PositionDebugPacket)==32, "POS debug ACK must be 32 bytes");
 }
+
+// Additive Wind tune wire format. Keep the legacy protocol above unchanged.
+namespace WindTune {
+// WT01: body axes X forward, Y LEFT, Z UP; world is the ESKF local RH frame.
+// Microsecond timestamps wrap naturally; ages are in 0.1ms, 65535 unavailable.
+constexpr uint32_t FAST_MAGIC=0x57544631UL,DIAG_MAGIC=0x57544431UL;
+constexpr uint8_t PARTS=2,PART_BYTES=24,FIELD_COUNT=33;
+constexpr uint32_t TRANSFER_MS=250,FRESH_MS=600,DIAG_FRESH_MS=2500;
+enum Flag : uint16_t {
+    ARMED=1U<<0,ESTIMATOR_OK=1U<<1,ATTITUDE_OK=1U<<2,VELOCITY_OK=1U<<3,
+    BARO_OK=1U<<4,RANGE_OK=1U<<5,IMU_OK=1U<<6,WIND_VALID=1U<<7,
+    VELOCITY_GPS=1U<<8,VELOCITY_FLOW_EKF=1U<<9,DRAG_ENABLED=1U<<10,
+    TERRAIN_UNCERTAIN=1U<<11,BIAS_OK=1U<<12,CLIPPED=1U<<13,
+    ROTATION_FAST=1U<<14,SATURATED=1U<<15
+};
+struct Fast {
+    uint32_t sampleUs;
+    float baroHeightM; // raw pre-dynamic-pressure height, not ESKF Z
+    uint16_t sequence,flags;
+    int16_t groundVelocityBodyMmS[3],specificForceMmSS[2];
+    uint16_t rangeVerticalMm,baroAge100Us,rangeAge100Us,velocityAge100Us;
+    int16_t accelBiasMmSS[2],windWorldMmS[2],eulerCd[3];
+    uint16_t gyroNormMilliRadS,airDensityMilliKgM3;
+};
+struct Diag {
+    uint32_t magic,sampleUs;
+    float windVariance[2];
+    int16_t innovationMmSS[2];
+    uint16_t testRatioMilli[2],sAccMmS,maxUpdateUs,imuWindowUs,session;
+};
+static_assert(sizeof(Fast)==48,"Wind fast: two 24-byte fragments");
+static_assert(sizeof(Diag)==32,"Wind diagnostics: one ACK");
+static_assert(offsetof(Fast,groundVelocityBodyMmS)==12,"Wind wire layout");
+// Fast JSON fields 1..22 follow the struct order, arrays expanded.
+// Slow fields 23..33: time, windVarXY, innovXY, ratioXY, sAcc, maxUpdate,
+// actual IMU averaging window, estimator session. Signed minima are invalid.
+}

@@ -325,7 +325,7 @@ bool RadioLink::begin(RadioState& state)
 
     Telemetry::begin([](uint8_t pipe,const void* data,uint8_t len)->bool{
         return radio.writeAckPayload(pipe,data,len);
-    },Telemetry::Profile::PositionWaitDebug);
+    },Telemetry::Profile::Wind); // Change only this profile selector when switching tune modes.
 
     state.initialized = true;
     state.linkActive = false;

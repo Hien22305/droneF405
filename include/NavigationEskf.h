@@ -7,17 +7,28 @@ namespace NavigationEskf {
 // AlreadyPassed is for an open atomic group whose axes were all gated before
 // corrections. Covariance/state numerical checks still run on every update.
 enum class GateCheck : uint8_t { Required, AlreadyPassed };
-constexpr unsigned N=17;
-enum Index { TH=0, P=3, V=6, BG=9, BA=12, BARO=15, TERRAIN=16 };
+constexpr unsigned N=19;
+enum Index { TH=0, P=3, V=6, BG=9, BA=12, BARO=15, TERRAIN=16, WIND=17 };
 struct Nominal {
     float q[4]={1,0,0,0}, p[3]={}, v[3]={}, bg[3]={}, ba[3]={};
     float baroBias=0, terrain=0;
+    float wind[2]={}; // horizontal air-mass velocity in the local world frame
 };
 struct Noise {
     // Continuous noise densities: rad/s/sqrt(Hz), m/s2/sqrt(Hz),
     // gyro bias rad/s/sqrt(s), accel bias m/s2/sqrt(s), height m/sqrt(s).
     float gyro=.006f, accel=.35f, gyroBias=.00015f, accelBias=.005f;
     float baroBias=.015f, terrain=.01f;
+    float wind=.05f; // m/s/sqrt(s), PX4 parameter default
+};
+struct DragModel {
+    float ballisticX=100,ballisticY=100,rotor=.15f,airDensity=1.225f;
+    float variance=2.5f,gate=5;
+};
+struct WindDiagnostics {
+    uint32_t sampleUs=0,lastAcceptedUs=0,accepted=0,rejected=0;
+    float innovation[2]={},innovationVariance[2]={},testRatio[2]={};
+    bool valid=false; // set by delayed source/age/uncertainty qualification
 };
 struct ImuSample {
     float g[3]={}, f[3]={}, dt=0;
@@ -46,6 +57,14 @@ public:
     // Current delayed prediction: body X/Y/Z masks. Diagnostics/read-only use.
     uint8_t accelClippingMask=0,accelBiasInhibitMask=0;
     BarometerDiagnostics barometerDiagnostics;
+    WindDiagnostics windDiagnostics;
+    bool windActive=false;
+    void resetWind(float initialStd=1.0f);
+    // Raw body XY specific force: the observation includes accel bias.
+    static float dragObservation(const Nominal&,unsigned axis,const DragModel&,float h[N]);
+    bool drag(const float specificForce[2],const DragModel&,float& ratio);
+    static void airVelocityBody(const Nominal&,const float gyro[3],
+                                const float imuPositionBody[3],float velocity[3]);
     // Exact acceleration and body-Z bias used by the last core IMU propagation.
     float predictionAccelerationZ=0,predictionAccelBiasZ=0;
     bool predictionDiagnosticsValid=false;
