@@ -1,0 +1,86 @@
+#pragma once
+#include "Telemetry.h"
+#include <type_traits>
+#include "ImuICM20602.h"
+
+namespace AppMessages {
+constexpr unsigned RADIO_PACKET_BUDGET=6;
+enum class TuningKind : uint8_t { Pid, Position, Altitude };
+struct TuningRequest {
+    TuningKind kind=TuningKind::Pid;
+    // Preserve reception order and the ARM-switch gate at that packet.
+    union Packet {
+        RadioProtocol::PidConfigPacket pid;
+        RadioProtocol::PositionConfigPacket position;
+        RadioProtocol::AltitudeConfigPacket altitude;
+        Packet() : pid{} {}
+    } packet;
+};
+struct RadioInput {
+    ControlState control;
+    ImuTuningState imuTuning;
+    RadioState radio;
+    TuningRequest tuning[RADIO_PACKET_BUDGET];
+    uint8_t tuningCount=0,exchanges=0;
+};
+enum class RadioJob : uint8_t { Begin, Poll, Telemetry, CaptureBarometer };
+struct RadioRequest {
+    RadioJob job=RadioJob::Poll;
+    Telemetry::Snapshot snapshot;
+    uint8_t exchanges=0;
+    bool pidAck=false,positionAck=false,altitudeAck=false;
+};
+struct RadioResponse {
+    RadioInput input;
+    Telemetry::Receipts receipts;
+    Telemetry::Profile profile=Telemetry::Profile::Position;
+    bool needsWaitSnapshot=false;
+};
+enum class UartJob : uint8_t { BeginGps, BeginMtf, Gps, Mtf };
+struct UartRequest {
+    UartJob job=UartJob::Gps;
+    bool allowConfiguration=false;
+    uint32_t budgetUs=180;
+};
+struct UartResponse { GpsData gps; MtfState mtf; };
+enum class SensorJob : uint8_t {
+    BeginPower, BeginBarometer, BeginMagnetometer, Power, Barometer, Magnetometer,
+    StartBarometerCalibration, PollBarometerCalibration
+};
+struct SensorRequest {
+    SensorJob job=SensorJob::Barometer;
+    bool allowReconfigure=false;
+};
+struct SensorResponse {
+    BarometerState barometer;
+    MagData mag;
+    PowerState power;
+    bool calibrationComplete=false;
+};
+// Runtime topics are independent from the startup request/reply channels.
+// Mailboxes have one writer and any number of non-consuming readers.
+struct FlightState { DroneState drone; uint32_t publishedUs=0; };
+struct TelemetryState { Telemetry::Snapshot snapshot; };
+struct TuningAck { bool pid=false,position=false,altitude=false; };
+struct BarometerCommand { uint32_t revision=0; };
+struct BarometerStatus { BarometerState state; uint32_t revision=0; bool complete=false; };
+struct EstimatorInput {
+    ImuICM20602::RawSample raw;
+    ImuState imu;
+    AltitudeControlState altitude;
+    ControlState control;
+    bool rawHealthy=false;
+};
+enum class EstimatorCommandKind : uint8_t { Datum, Wait, Recovery, AltitudeReceipt, WaitReceipt };
+struct EstimatorCommand { EstimatorCommandKind kind; uint32_t value=0; uint8_t phase=0; };
+struct NavigationReport {
+    Telemetry::Snapshot snapshot;
+    float angleRate[3]={};
+    double velocitySum[3]={},positionSum[3]={};
+    uint16_t motorBlocks=2;
+};
+static_assert(std::is_trivially_copyable<RadioRequest>::value, "Queue messages must be values");
+static_assert(std::is_trivially_copyable<RadioResponse>::value, "Queue messages must be values");
+static_assert(std::is_trivially_copyable<UartResponse>::value, "Queue messages must be values");
+static_assert(std::is_trivially_copyable<SensorResponse>::value, "Queue messages must be values");
+}

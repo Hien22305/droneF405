@@ -8,12 +8,13 @@
         {
             "name": "PlatformIO",
             "includePath": [
-                "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/include",
                 "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/src",
                 "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/libraries/Wire/src",
+                "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/STM32duino FreeRTOS/src",
                 "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/RF24",
                 "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/RF24/utility",
                 "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/libraries/SPI/src",
+                "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/include",
                 "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/cores/arduino/avr",
                 "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/cores/arduino/stm32",
                 "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/libraries/SrcWrapper/inc",
@@ -53,12 +54,13 @@
             "browse": {
                 "limitSymbolsToIncludedHeaders": true,
                 "path": [
-                    "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/include",
                     "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/src",
                     "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/libraries/Wire/src",
+                    "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/STM32duino FreeRTOS/src",
                     "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/RF24",
                     "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/.pio/libdeps/genericSTM32F405RG/RF24/utility",
                     "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/libraries/SPI/src",
+                    "C:/Users/Admin/Documents/PlatformIO/Projects/droneF405/include",
                     "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/cores/arduino/avr",
                     "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/cores/arduino/stm32",
                     "C:/Users/Admin/.platformio/packages/framework-arduinoststm32/libraries/SrcWrapper/inc",
@@ -104,6 +106,7 @@
                 "PIO_FRAMEWORK_ARDUINO_ENABLE_CDC",
                 "USBCON",
                 "SD_BUS_WIDE=SD_BUS_WIDE_1B",
+                "USBD_IRQ_PRIO=6",
                 "STM32F4xx",
                 "ARDUINO=10808",
                 "ARDUINO_ARCH_STM32",

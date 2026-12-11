@@ -10,14 +10,6 @@ namespace EscDshot
         EscState& state
     );
 
-    // Hàm test cũ: đặt bốn motor bằng nhau.
-    // AttitudeController không dùng hàm này.
-    void updateThrottle(
-        const ControlState& control,
-        const RadioState& radio,
-        EscState& esc
-    );
-
     // Nhận riêng bốn đầu ra sau mixer, theo đúng thứ tự M1...M4.
     void setMotorMicroseconds(
         EscState& state,

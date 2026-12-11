@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "AppTasks.h"
 #include "Pins.h"
 #include "AppConfig.h"
 #include "DroneState.h"
@@ -35,19 +36,19 @@ unsigned backgroundGuard(uint16_t recentCost){
 }
 }
 DroneState droneState;
-void setup(){
+void AppTasks::legacySetup(){
     pinMode(Pins::LED_BLUE,OUTPUT);digitalWrite(Pins::LED_BLUE,LOW);
     Serial.begin(115200);delay(1000);
-    EscDshot::begin(droneState.esc);PowerMonitor::begin(droneState.power);
+    EscDshot::begin(droneState.esc);AppTasks::beginPower(droneState.power);
     ImuICM20602::begin(droneState.imu);
     FlightManager::begin(droneState.altitude);PositionController::begin(droneState.position);
     AttitudeController::begin(droneState.flight);
-    BarometerBMP388::begin(droneState.barometer);
+    AppTasks::beginBarometer(droneState.barometer);
     HomeReference::begin();NavigationEstimator::begin();NavigationMeasurements::begin();
-    MotionMonitor::begin();GpsReader::begin(droneState.gps);Magnetometer::begin(droneState.mag);
-    OpticalFlowMTF::begin(droneState.mtf);RadioLink::begin(droneState.radio);
+    MotionMonitor::begin();AppTasks::beginGps(droneState.gps);AppTasks::beginMagnetometer(droneState.mag);
+    AppTasks::beginMtf(droneState.mtf);AppTasks::beginRadio(droneState);
 }
-void loop(){
+void AppTasks::legacyLoop(){
     auto& s=droneState;
     static uint32_t lastFastUs=0,nextFastUs=0;
     static bool schedulerStarted=false;
@@ -87,8 +88,7 @@ void loop(){
     // not raise the polling reservation and cause another RX backlog.
     if((!radioStarted||uint32_t(nowUs-lastRadioUs)>=RADIO_SERVICE_US)&&
        remaining>=int32_t(RADIO_GUARD_US)){
-        RadioLink::update(s.control,s.imuTuning,s.pidTuning,s.positionTuning,s.radio,s.power,
-            s.imu,s.mtf,s.altitude,s.position,s.esc,s.gps,s.mag);
+        AppTasks::serviceRadio(s);
         const uint32_t cost=uint32_t(micros()-nowUs);
         lastRadioUs=nowUs;radioStarted=true;
         NavigationEstimator::recordBackgroundTiming(cost,0);return;
@@ -108,16 +108,16 @@ void loop(){
         gpsServiced=true;
         // One bounded slice per fast tick; prioritize an overdue GPS service
         // without letting repeated UART polling starve the sensor jobs.
-        GpsReader::update(s.gps,!s.altitude.armed&&!s.control.armSwitchEnabled,GPS_SLICE_US);
+        AppTasks::serviceGps(s.gps,!s.altitude.armed&&!s.control.armSwitchEnabled,GPS_SLICE_US);
         lastGpsUs=nowUs;gpsStarted=true;
         NavigationEstimator::recordBackgroundTiming(uint32_t(micros()-nowUs),3);return;
     }
     if(selected==8)return;
     switch(selected){
-    case 1:OpticalFlowMTF::update(s.mtf);break;
-    case 2:BarometerBMP388::update(s.barometer);Telemetry::captureBarometer(s);break;
-    case 4:PowerMonitor::update(s.power);break;
-    case 5:Magnetometer::update(s.mag,!s.altitude.armed);break;
+    case 1:AppTasks::serviceMtf(s.mtf);break;
+    case 2:AppTasks::serviceBarometer(s.barometer);AppTasks::captureBarometer(s);break;
+    case 4:AppTasks::servicePower(s.power);break;
+    case 5:AppTasks::serviceMagnetometer(s.mag,!s.altitude.armed);break;
     case 6:HomeReference::update(s.imu,s.gps,s.altitude.armed);
         MotionMonitor::update(s.imu,s.mtf,s.gps,s.barometer,s.altitude,s.position);break;
     }
@@ -125,4 +125,13 @@ void loop(){
     if(cost>backgroundCost[selected])backgroundCost[selected]=uint16_t(
         cost>BACKGROUND_MAX_GUARD_US?BACKGROUND_MAX_GUARD_US:cost);
     NavigationEstimator::recordBackgroundTiming(cost,selected);task=(selected+1)%8;
+}
+
+void setup(){
+    AppTasks::start();
+}
+
+void loop(){
+    // The Arduino entry point never reaches this after the scheduler starts.
+    // All original setup/loop work belongs exclusively to LegacyMainTask.
 }

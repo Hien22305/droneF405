@@ -6,7 +6,7 @@
 #include "FlightManager.h"
 #include "AltitudeControlConfig.h"
 #include "NavigationEstimator.h"
-#include "BarometerBMP388.h"
+#include "AppTasks.h"
 
 namespace
 {
@@ -200,7 +200,7 @@ namespace
         armBaroCalibrationActive = true;
         armBaroCalibrationDone = false;
 
-        BarometerBMP388::startRecalibration();
+        AppTasks::startBarometerCalibration();
     }
 
 }
@@ -369,7 +369,7 @@ void FlightManager::update(
 
     if (armBaroCalibrationActive)
     {
-        if (BarometerBMP388::updateRecalibration(barometer))
+        if (AppTasks::updateBarometerCalibration(barometer))
         {
             NavigationEstimator::barometerDatumChanged(barometer.lastUpdateMs);
             state.baroAltitudeCm=barometer.altitudeFilteredCm;

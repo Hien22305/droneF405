@@ -1,23 +1,7 @@
 #pragma once
-
-#include "DroneState.h"
-
-namespace RadioLink
-{
-    bool begin(RadioState& state);
-    void update(
-        ControlState& control,
-        ImuTuningState& imuTuning,
-        PidTuningState& pidTuning,
-        PositionTuningState& positionTuning,
-        RadioState& radio,
-        const PowerState& power,
-        const ImuState& imu,
-        const MtfState& mtf,
-        const AltitudeControlState& altitude,
-        const PositionControlState& position,
-        const EscState& esc,
-        const GpsData& gps,
-        const MagData& mag
-    );
+#include "AppMessages.h"
+namespace RadioLink {
+bool begin(RadioState&);
+// Radio task decodes into private input. Controller tuning is applied by its owner.
+void poll(AppMessages::RadioInput&,const AltitudeControlState&);
 }
