@@ -55,7 +55,8 @@ class Tracker:
                 return False
             parts = text[2:-2].split(',')
             v = [float(x) for x in parts]
-            if len(v) != 68 or not all(re.fullmatch(r'-?\d+\.\d{7}', parts[i]) for i in (56, 57)):
+            # Debug telemetry appends fields after the original 68 columns.
+            if len(v) not in (68,120) or not all(re.fullmatch(r'-?\d+\.\d{7}', parts[i]) for i in (56, 57)):
                 return False
             # Coordinate rows are already validated/coherent by the new receiver.
             values = [v[i] for i in (0, 1, 2, 32, 50, 52, 56, 57, 58, 59, 60, 61)]

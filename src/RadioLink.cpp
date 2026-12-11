@@ -325,7 +325,7 @@ bool RadioLink::begin(RadioState& state)
 
     Telemetry::begin([](uint8_t pipe,const void* data,uint8_t len)->bool{
         return radio.writeAckPayload(pipe,data,len);
-    },Telemetry::Profile::Altitude);
+    },Telemetry::Profile::PositionWaitDebug);
 
     state.initialized = true;
     state.linkActive = false;

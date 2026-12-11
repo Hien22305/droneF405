@@ -51,6 +51,9 @@ struct BarometerState
     uint8_t address = 0;
     bool initialized = false;
     bool healthy = false;
+    // Midpoint of the BMP388 conversion, in the same micros() clock as the IMU.
+    // lastUpdateMs remains the publication time for sensor freshness checks.
+    uint32_t sampleUs = 0;
     uint32_t lastUpdateMs = 0;
     uint32_t readFailTotal = 0;
     uint16_t readFailStreak = 0;
@@ -144,8 +147,8 @@ struct EscState
 
 struct PositionTuningState
 {
-    float Kp_Pos_XY = 0.8f;
-    float Kp_Vel_XY = 0.35f;
+    float Kp_Pos_XY = 0.5f;
+    float Kp_Vel_XY = 0.38f;
     float Kp_Pilot_Vel_XY = 0.35f;
     float Ki_Vel_XY = 0.05f;
     float Kd_Vel_XY = 0.0003f;
@@ -301,6 +304,9 @@ struct PositionControlState
     uint8_t fusionGpsFix=0,fusionGpsSats=0,fusionGpsAccepted=0;
     uint8_t fusionFlowAcquire=0,fusionFlowBlend=0;
     bool holdTargetValid=false,holdNeedsReengage=false,holdSuspended=false;
+    // PILOT/BRAKE lost XY: resume from current motion after aid recovers,
+    // without returning to an unfinished target or requiring POS off/on.
+    bool motionRecoveryPending=false;
     uint16_t holdTargetSession=0;
     uint32_t holdSuspendedMs=0;
 

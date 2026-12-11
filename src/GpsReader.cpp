@@ -98,7 +98,9 @@ void GpsReader::update(GpsData& state,bool allow,uint32_t budgetUs){
     const uint32_t beginUs=micros();unsigned bytes=0;
     while(bytes<192&&uint32_t(micros()-beginUs)<budgetUs&&gpsSerial.available()){
         const uint32_t previous=parser.data.sequence;
-        const uint32_t now=millis();parser.feed(uint8_t(gpsSerial.read()),now);++bytes;
+        const uint8_t byte=uint8_t(gpsSerial.read());
+        const uint32_t receivedUs=micros(),now=millis();
+        parser.feed(byte,now,receivedUs);++bytes;
         if(parser.data.protocol==2&&parser.data.epochComplete&&parser.data.sequence!=previous){
             if(rawSink)rawSink(parser.data,now);
             break; // one new PVT per fast tick; no silently overwritten epoch

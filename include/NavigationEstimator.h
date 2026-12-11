@@ -1,9 +1,11 @@
 #pragma once
 #include "DroneState.h"
 #include "NavigationEskf.h"
+#include "GpsQuality.h"
+#include "PosWaitDebug.h"
 namespace NavigationEstimator {
 // Per-source counters/timestamps only. No quarantine, rejection-count veto,
-// or recovery probes: a good update can commit immediately.
+// or recovery probes after sensor-level quality qualification.
 enum class Source : uint8_t { Barometer, Range, Flow, GpsPosition, GpsVelocity, Heading, Ground, Count };
 struct SourceHealth {
     uint32_t lastAttemptUs=0,lastAcceptedUs=0,accepted=0,rejected=0,numericRejected=0;
@@ -21,7 +23,14 @@ struct PositionDiagnostics {
     uint16_t epochIntervalMs=0;
 };
 PositionDiagnostics positionDiagnostics();
+// Receiver qualification/failure reasons, independent of HOME and EKF gates.
+// Pass the current FC micros(); kinematicMps is the filtered NE mismatch.
+GpsQuality::Status gpsQualityStatus(uint32_t nowUs);
 void recordPositionWait(uint16_t extraReasons);
+void recordFlowDebugInput(const PosWaitDebug::Input&);
+PosWaitDebug::Snapshot positionWaitDebug();
+void positionWaitDebugQueued(uint32_t eventSequence);
+void recordPositionRecovery(uint8_t flags,uint8_t phase);
 struct Output {
     NavigationEskf::Nominal nominal;
     float acceleration[3]={}, positionSigma=0,velocitySigma=0,yawSigma=0;
@@ -118,7 +127,8 @@ uint16_t motorBlockReasons();
 // Calibrated normalized FLOW, forward/right m/s at 1m; source timestamp.
 // Slant laser distance and extra normalized range-noise variance are frozen
 // with this FLOW sample. There is deliberately no Z/terrain fallback argument.
-bool submitFlow(uint32_t sampleUs,float forward,float right,float slantM,float rangeNoiseVariance);
+bool submitFlow(uint32_t sampleUs,float forward,float right,float slantM,float rangeNoiseVariance,
+                const PosWaitDebug::Input* debug=nullptr);
 void barometerDatumChanged(uint32_t previousSampleMs);
 bool gpsCoordinates(int32_t& lat,int32_t& lon,float& north,float& east);
 bool gpsCoordinates(GpsCoordinates&);

@@ -3,7 +3,6 @@
 #include <math.h>
 
 #include "Pins.h"
-#include "AppConfig.h"
 #include "BarometerBMP388.h"
 #include "SensorI2c.h"
 
@@ -15,14 +14,27 @@ namespace
 
     // Địa chỉ thanh ghi BMP388
     constexpr uint8_t REG_CHIP_ID  = 0x00;
+    constexpr uint8_t REG_ERR      = 0x02;
     constexpr uint8_t REG_STATUS   = 0x03;
     constexpr uint8_t REG_DATA_0   = 0x04; // 0x04..0x06: Pressure, 0x07..0x09: Temp
     constexpr uint8_t REG_PWR_CTRL = 0x1B;
     constexpr uint8_t REG_OSR      = 0x1C;
-    constexpr uint8_t REG_ODR      = 0x1D;
     constexpr uint8_t REG_CONFIG   = 0x1F;
     constexpr uint8_t REG_CALIB    = 0x31; // 21 bytes NVM Calibration
+    constexpr uint8_t REG_CMD      = 0x7E;
     constexpr uint8_t STATUS_DATA_READY = 0x60; // bit 5: pressure, bit 6: temperature
+    constexpr uint8_t STATUS_CMD_READY = 0x10;
+    constexpr uint8_t ERROR_MASK = 0x07; // fatal, command and configuration errors
+    constexpr uint8_t CMD_SOFT_RESET = 0xB6;
+    constexpr uint8_t PWR_SLEEP = 0x03; // pressure + temperature enabled, sleep
+    constexpr uint8_t PWR_FORCED = 0x13; // one conversion, then return to sleep
+    constexpr uint8_t OSR_P16_T2 = 0x0C;
+    constexpr uint8_t IIR_BYPASS = 0x00;
+    // BMP388 x16 pressure / x2 temperature conversion window (same as PX4).
+    constexpr uint32_t CONVERSION_TYP_US = 36900;
+    constexpr uint32_t CONVERSION_MAX_US = 43300;
+    constexpr uint32_t READY_POLL_US = 2000;
+    constexpr uint32_t CONVERSION_TIMEOUT_US = CONVERSION_MAX_US + 5000;
 
     // Hệ số hiệu chuẩn (Calibration Coefficients) đọc từ NVM của chip
     float par_t1, par_t2, par_t3;
@@ -50,7 +62,10 @@ namespace
     float bwY2 = 0.0f;
     bool bwInitialized = false;
 
-    uint32_t lastReadMs = 0;
+    bool conversionPending = false;
+    uint32_t conversionStartUs = 0;
+    uint32_t nextActionUs = 0;
+    enum class MeasurementResult { Pending, Ready, Failed };
     bool recalibrationActive = false;
 
     uint32_t recalibrationStartMs = 0;
@@ -62,12 +77,12 @@ namespace
     constexpr uint32_t RECALIB_WAIT_MS = 250;
     constexpr uint16_t RECALIB_SAMPLES = 16;
 
-    void writeRegister(uint8_t reg, uint8_t val)
+    bool writeRegister(uint8_t reg, uint8_t val)
     {
         wireBmp.beginTransmission(i2cAddress);
         wireBmp.write(reg);
         wireBmp.write(val);
-        wireBmp.endTransmission();
+        return wireBmp.endTransmission() == 0;
     }
 
     bool readRegisters(uint8_t reg, uint8_t* buffer, uint8_t len)
@@ -81,6 +96,30 @@ namespace
             buffer[i] = wireBmp.read();
         }
         return true;
+    }
+
+    bool writeAndVerify(uint8_t reg, uint8_t value)
+    {
+        uint8_t readback = 0;
+        return writeRegister(reg, value) && readRegisters(reg, &readback, 1) && readback == value;
+    }
+
+    MeasurementResult failConversion()
+    {
+        conversionPending = false;
+        // A failed transfer may still have started a conversion. Let it finish
+        // before draining its data and issuing another forced-mode command.
+        nextActionUs = micros() + CONVERSION_TIMEOUT_US;
+        return MeasurementResult::Failed;
+    }
+
+    void recordFailure(BarometerState& state)
+    {
+        state.healthy = false;
+        ++state.readFailTotal;
+        if (state.readFailStreak != UINT16_MAX) ++state.readFailStreak;
+        state.sclLevel = digitalRead(Pins::BMP_SCL);
+        state.sdaLevel = digitalRead(Pins::BMP_SDA);
     }
 
     // Đọc và chuyển đổi hệ số hiệu chuẩn theo chuẩn Bosch BMP388 API
@@ -226,29 +265,66 @@ namespace
         return 4433000.0f * (1.0f - powf(pressureHpa / groundPressureHpa, 0.19029495718363465f));
     }
 
+    MeasurementResult readMeasurement(float& pressureHpa, float& temperatureC, uint32_t& sampleUs)
+    {
+        const uint32_t nowUs = micros();
+        if (int32_t(nowUs - nextActionUs) < 0) return MeasurementResult::Pending;
+
+        if (!conversionPending)
+        {
+            // Discard old DATA/ready bits, including an uncollected conversion
+            // after a bus error. Never attach a new timestamp to old registers.
+            uint8_t stale[6];
+            if (!readRegisters(REG_DATA_0, stale, sizeof(stale)) ||
+                !writeRegister(REG_PWR_CTRL, PWR_FORCED)) return failConversion();
+            conversionStartUs = micros(); // command has reached the sensor
+            conversionPending = true;
+            nextActionUs = conversionStartUs + CONVERSION_TYP_US;
+            return MeasurementResult::Pending;
+        }
+
+        if (uint32_t(nowUs - conversionStartUs) > CONVERSION_TIMEOUT_US) return failConversion();
+        uint8_t status = 0;
+        if (!readRegisters(REG_STATUS, &status, 1)) return failConversion();
+        if ((status & STATUS_DATA_READY) != STATUS_DATA_READY)
+        {
+            nextActionUs = nowUs + READY_POLL_US;
+            return MeasurementResult::Pending;
+        }
+
+        uint8_t data[6];
+        if (!readRegisters(REG_DATA_0, data, sizeof(data))) return failConversion();
+        const uint32_t rawPress = (uint32_t(data[2]) << 16) | (uint32_t(data[1]) << 8) | data[0];
+        const uint32_t rawTemp = (uint32_t(data[5]) << 16) | (uint32_t(data[4]) << 8) | data[3];
+        compensate(rawPress, rawTemp, pressureHpa, temperatureC);
+        sampleUs = conversionStartUs + CONVERSION_TYP_US / 2;
+        conversionPending = false;
+        nextActionUs = micros();
+        if (!isfinite(pressureHpa) || pressureHpa <= 300.0f || pressureHpa >= 1200.0f ||
+            !isfinite(temperatureC)) return failConversion();
+        return MeasurementResult::Ready;
+    }
+
     bool calibrate(BarometerState& state)
     {
         constexpr uint16_t CALIB_SAMPLES = 100;
         float sumPressure = 0.0f;
         uint16_t validSamples = 0;
 
-        for (uint16_t i = 0; i < CALIB_SAMPLES; i++)
+        // Setup only: collect distinct forced conversions through the same
+        // state machine as update(). Runtime update() never waits or delays.
+        for (uint16_t attempts = 0; attempts < CALIB_SAMPLES;)
         {
-            uint8_t data[6];
-            if (readRegisters(REG_DATA_0, data, 6))
+            float p = 0.0f, t = 0.0f;
+            uint32_t sampleUs = 0;
+            const MeasurementResult result = readMeasurement(p, t, sampleUs);
+            if (result == MeasurementResult::Ready)
             {
-                uint32_t rawPress = (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[1]) << 8) | static_cast<uint32_t>(data[0]);
-                uint32_t rawTemp  = (static_cast<uint32_t>(data[5]) << 16) | (static_cast<uint32_t>(data[4]) << 8) | static_cast<uint32_t>(data[3]);
-
-                float p, t;
-                compensate(rawPress, rawTemp, p, t);
-                if (p > 300.0f && p < 1200.0f)
-                {
-                    sumPressure += p;
-                    validSamples++;
-                }
+                sumPressure += p;
+                ++validSamples;
             }
-            delay(10);
+            if (result != MeasurementResult::Pending) ++attempts;
+            delay(1);
         }
 
         if (validSamples < 50) return false;
@@ -261,7 +337,12 @@ namespace
 bool BarometerBMP388::begin(BarometerState& state)
 {
     // No runtime sample has been published after this initialization yet.
+    state.initialized = false;
+    state.healthy = false;
+    state.sampleUs = 0;
     state.lastUpdateMs = 0;
+    conversionPending = false;
+    recalibrationActive = false;
     SensorI2c::begin();
     delay(50);
 
@@ -279,6 +360,12 @@ bool BarometerBMP388::begin(BarometerState& state)
         }
     }
 
+    state.address = i2cAddress;
+    uint8_t status = 0;
+    if (!readRegisters(REG_STATUS, &status, 1) || !(status & STATUS_CMD_READY) ||
+        !writeRegister(REG_CMD, CMD_SOFT_RESET)) return false;
+    delay(5); // setup only: allow reset/NVM reload to complete
+
     // Đọc hệ số hiệu chuẩn từ NVM
     if (!readCalibData())
     {
@@ -286,29 +373,14 @@ bool BarometerBMP388::begin(BarometerState& state)
         state.healthy = false;
         return false;
     }
-    // OSR: Pressure x4 (010), Temp x1 (000) -> Mã Hex là 0x10
-    // Cấu hình này cực nhẹ, chip dư sức tính toán trong 20ms
-    //writeRegister(REG_OSR, 0x10); //x4
-    //writeRegister(REG_OSR, 0x04); //x16
-    writeRegister(REG_OSR, 0x0C); // Pressure ×16, Temperature ×2
-    //writeRegister(REG_OSR, 0x05); //x32
-    //writeRegister(REG_OSR, 0x03); //x8
-    // Pressure OSR ×8, Temperature ×1
-    //writeRegister(REG_OSR, 0x20);
-
-    // ODR 40 Hz
-    //writeRegister(REG_ODR, 0x02); //50hz
-    writeRegister(REG_ODR, 0x03); // 25Hz
-    //writeRegister(REG_ODR, 0x04); // 12.5Hz 
-    
-    // CONFIG: IIR Filter coefficient = 3 (Mã Hex 0x04) 
-    // writeRegister(REG_CONFIG, 0x04); // IIR filter coefficient = 3
-    //writeRegister(REG_CONFIG, 0x06); // IIR filter coefficient = 7
-    writeRegister(REG_CONFIG, 0x00); // IIR filter coefficient = 0
-    // PWR_CTRL: Enable Press, Temp, Normal Mode (Đo liên tục)
-    writeRegister(REG_PWR_CTRL, 0x33);
-
-    delay(50);
+    // Forced mode: ODR does not schedule conversions. Preserve x16/x2 and
+    // bypass IIR; each conversion is explicitly triggered by readMeasurement().
+    uint8_t error = 0;
+    if (!writeAndVerify(REG_PWR_CTRL, PWR_SLEEP) ||
+        !writeAndVerify(REG_OSR, OSR_P16_T2) ||
+        !writeAndVerify(REG_CONFIG, IIR_BYPASS) ||
+        !readRegisters(REG_ERR, &error, 1) || (error & ERROR_MASK)) return false;
+    nextActionUs = micros();
 
     if (!calibrate(state))
     {
@@ -317,7 +389,7 @@ bool BarometerBMP388::begin(BarometerState& state)
         return false;
     }
 
-    lastReadMs = millis();
+    nextActionUs = micros();
     state.initialized = true;
     state.healthy = true;
     return true;
@@ -357,12 +429,15 @@ bool BarometerBMP388::updateRecalibration(
 
     // ---------------------------------------------------------
     // 2. Count distinct DATA_READY samples from update(), not repeated reads.
-    // BMP is configured for 12.5Hz: 16 NEW samples need about 1.28 seconds.
+    // Forced mode supplies roughly 25Hz: count only newly published samples.
     // ---------------------------------------------------------
     if (!state.healthy || !state.lastUpdateMs ||
         state.lastUpdateMs == recalibrationLastSampleMs ||
         uint32_t(nowMs - state.lastUpdateMs) > 200 ||
-        int32_t(state.lastUpdateMs - (recalibrationStartMs + RECALIB_WAIT_MS)) < 0)
+        // The measurement itself, not just its late publication, must lie
+        // after the settling period. Subtract ages to survive micros() wrap.
+        uint32_t(nowMs - recalibrationStartMs) - RECALIB_WAIT_MS <
+            uint32_t(micros() - state.sampleUs) / 1000U)
     {
         return false;
     }
@@ -403,54 +478,22 @@ bool BarometerBMP388::updateRecalibration(
 void BarometerBMP388::update(BarometerState& state)
 {
     if (!state.initialized) return;
-
-    const uint32_t nowMs = millis();
-    if (static_cast<uint32_t>(nowMs - lastReadMs) < AppConfig::BMP_INTERVAL_MS)
+    float pressureHpa = 0.0f, temperatureC = 0.0f;
+    uint32_t sampleUs = 0;
+    const MeasurementResult result = readMeasurement(pressureHpa, temperatureC, sampleUs);
+    if (result == MeasurementResult::Pending) return;
+    if (result == MeasurementResult::Failed)
     {
+        recordFailure(state);
         return;
     }
-    lastReadMs = nowMs;
-
-    uint8_t status = 0;
-    if (!readRegisters(REG_STATUS, &status, 1))
-    {
-        state.healthy = false;
-        state.readFailTotal++;
-        state.readFailStreak++;
-        state.sclLevel = digitalRead(Pins::BMP_SCL);
-        state.sdaLevel = digitalRead(Pins::BMP_SDA);
-        return;
-    }
-
-    // Polling runs faster than the configured 12.5 Hz sensor ODR. Only a new
-    // pressure/temperature pair may advance the sample timestamp. Reading DATA
-    // clears these ready bits; a held register value is not another measurement.
-    if ((status & STATUS_DATA_READY) != STATUS_DATA_READY) return;
-
-    uint8_t data[6];
-    if (!readRegisters(REG_DATA_0, data, 6))
-    {
-        state.healthy = false;
-        state.readFailTotal++;
-        state.readFailStreak++;
-        state.sclLevel = digitalRead(Pins::BMP_SCL);
-        state.sdaLevel = digitalRead(Pins::BMP_SDA);
-        return;
-    }
-
-    uint32_t rawPress = (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[1]) << 8) | static_cast<uint32_t>(data[0]);
-    uint32_t rawTemp  = (static_cast<uint32_t>(data[5]) << 16) | (static_cast<uint32_t>(data[4]) << 8) | static_cast<uint32_t>(data[3]);
-
-    float pressureHpa;
-    float temperatureC;
-    compensate(rawPress, rawTemp, pressureHpa, temperatureC);
     const float altitudeCm = pressureToAltitudeCm(pressureHpa, state.pressureGroundHpa);
     if (!isfinite(pressureHpa) || pressureHpa <= 300.0f || pressureHpa >= 1200.0f ||
         !isfinite(temperatureC) || !isfinite(state.pressureGroundHpa) ||
         state.pressureGroundHpa <= 0.0f || !isfinite(altitudeCm))
     {
         // Preserve the last good sample and its age on invalid compensation.
-        state.healthy = false;
+        recordFailure(state);
         return;
     }
 
@@ -466,7 +509,8 @@ void BarometerBMP388::update(BarometerState& state)
     state.altitudeFilteredCm = altitudeCm;
     state.readFailStreak = 0;
     state.healthy = true;
-    // Commit time only after publishing a complete valid new sample. Consumers
-    // use this to reject stale data and avoid fusing the same sample repeatedly.
+    // Acquisition time and publication time have separate meanings. A late
+    // poll must not move the conversion's timestamp forward.
+    state.sampleUs = sampleUs;
     state.lastUpdateMs = millis();
 }

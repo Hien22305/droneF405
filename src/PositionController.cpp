@@ -2,11 +2,38 @@
 #include <math.h>
 #include "PositionController.h"
 #include "NavigationEstimator.h"
+#include "NavigationEstimatorConfig.h"
 #include "FusionStatus.h"
 #include "ControlConfig.h"
 namespace {
 float holdFrameYawDeg=0;
 bool takeoffHoldPending=true;
+bool recoveryTracking=false;
+uint32_t recoverySinceMs=0,recoveryFirstAidUs=0;
+uint16_t recoverySession=0;
+void resetRecovery(){recoveryTracking=false;recoverySinceMs=recoveryFirstAidUs=0;recoverySession=0;}
+bool recoveryConfirmed(const PositionControlState& state,uint32_t now,bool newImu){
+    if(!newImu||!state.lastObservationUs)return false;
+    if(!recoveryTracking||recoverySession!=state.fusionSession){
+        recoveryTracking=true;recoverySinceMs=now;
+        recoveryFirstAidUs=state.lastObservationUs;recoverySession=state.fusionSession;
+    }
+    // Control time/prediction alone cannot prove recovery. Require a later
+    // accepted horizontal sample and stable XY in the same estimator session.
+    return uint32_t(now-recoverySinceMs)>=NavigationEstimatorConfig::POS_RESUME_STABLE_MS&&
+        int32_t(state.lastObservationUs-recoveryFirstAidUs)>0;
+}
+void cancelHoldTarget(PositionControlState& state,bool requireReengage){
+    state.holdTargetValid=false;state.holdSuspended=false;state.holdSuspendedMs=0;
+    state.motionRecoveryPending=false;
+    state.holdNeedsReengage=requireReengage;resetRecovery();
+}
+void startMotionRecovery(PositionControlState& state){
+    // Losing permission to return to an old HOLD point is not a sensor
+    // fault. Drop that point, then require fresh stable XY before resuming.
+    cancelHoldTarget(state,false);
+    state.motionRecoveryPending=true;
+}
 constexpr float VELOCITY_PID_DEADBAND_CMS=1;
     // The RC packet still carries +/-1500 centidegrees (+/-15 after decode).
     // ALT interprets these as angles. POS interprets the same input as a
@@ -128,7 +155,7 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
         state.targetPositionXCm = state.positionXCm;
         state.targetPositionYCm = state.positionYCm;
         state.holdTargetValid=true;state.holdTargetSession=state.fusionSession;
-        state.holdSuspended=false;
+        state.holdSuspended=false;state.motionRecoveryPending=false;
         state.active = true;
         state.yawPaused = false;
         // If POS is enabled while moving, first stop and capture the final
@@ -493,7 +520,7 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
             state.phase == PositionPhase::Pilot;
         const bool predictionCoast = (state.fusionFlags & FusionStatus::CONTROL_COAST) != 0;
 
-        // During a bounded IMU-only interval, retain the learned trim but
+        // During bounded prediction or partial aiding, retain the learned trim but
         // do not integrate uncertain velocity. Keep braking and its target.
         if (allowIntegral && !predictionCoast)
         {
@@ -594,7 +621,7 @@ void PositionController::setTuning(const PositionTuningState& tuning)
 
 void PositionController::begin(PositionControlState& s){
     s=PositionControlState{};s.initialized=true;velocityTargetInitialized=false;takeoffHoldPending=true;
-    dAccelFilterInitialized=false;holdFrameYawDeg=0;
+    dAccelFilterInitialized=false;holdFrameYawDeg=0;resetRecovery();
 }
 void PositionController::reset(PositionControlState& s){begin(s);}
 void PositionController::update(const ControlState& control,const ImuState& imu,
@@ -606,36 +633,104 @@ void PositionController::update(const ControlState& control,const ImuState& imu,
     float dt=state.lastControlUpdateUs?uint32_t(imu.lastUpdateUs-state.lastControlUpdateUs)*1e-6f:.002f;
     if(dt<.001f||dt>.010f)dt=.002f;
     if(newImu)state.lastControlUpdateUs=imu.lastUpdateUs;
-    if(control.positionHoldEnabled!=state.requested||!control.positionHoldEnabled){
-        state.holdTargetValid=false;state.holdSuspended=false;}
+    if(control.positionHoldEnabled!=state.requested||!control.positionHoldEnabled)
+        cancelHoldTarget(state,false);
     state.requested=control.positionHoldEnabled;
     // Preserve the original takeoff entry; only allow ongoing ALT degradation
     // to keep POS when its own XY and attitude requirements remain valid.
-    const bool canControl=altitude.armed&&altitude.pilotControlEnabled&&
-        (altitude.altitudeHoldActive||altitude.altitudeDegraded)&&e.xyValid&&imu.rawHealthy&&imu.attitudeHealthy&&imu.healthy&&uint32_t(micros()-imu.lastUpdateUs)<10000;
-    if(!altitude.armed){takeoffHoldPending=true;state.holdTargetValid=false;}
-    const bool takeoffStart=takeoffHoldPending&&canControl&&state.requested;
-    if(canControl)takeoffHoldPending=false;
-    if(state.active&&state.requested&&altitude.armed&&!canControl){
+    const bool baseControl=altitude.armed&&altitude.pilotControlEnabled&&
+        (altitude.altitudeHoldActive||altitude.altitudeDegraded)&&e.ready&&e.healthy&&
+        imu.rawHealthy&&imu.attitudeHealthy&&imu.healthy&&uint32_t(micros()-imu.lastUpdateUs)<10000;
+    const bool canControl=baseControl&&e.xyValid;
+    const auto recordDebug=[&](){
+        NavigationEstimator::recordPositionRecovery(uint8_t((e.xyValid?1:0)|
+            (state.motionRecoveryPending?2:0)|(state.holdSuspended?4:0)|(state.holdNeedsReengage?8:0)|
+            (recoveryTracking?16:0)|(altitude.armed?64:0)|(state.requested?128:0)),uint8_t(state.phase));
+    };
+    recordDebug();
+    const bool pilotMoving=fabsf(pilotInputToVelocity(control.pitchAngleTargetDeg))>.1f||
+        fabsf(pilotInputToVelocity(control.rollAngleTargetDeg))>.1f;
+    if(!altitude.armed){takeoffHoldPending=true;cancelHoldTarget(state,false);}
+    // A target belongs to an estimator frame/session. Never return to a target
+    // retained across an ESKF reset, even if the new estimate is already valid.
+    if(state.holdTargetValid&&state.holdTargetSession!=state.fusionSession)
+        cancelHoldTarget(state,state.requested&&altitude.armed);
+    if(state.active&&state.requested&&altitude.armed&&!canControl&&!state.holdNeedsReengage){
         const uint16_t reasons=(!altitude.altitudeHoldActive&&!altitude.altitudeDegraded?NavigationEstimator::WAIT_ALT:0)|
             (!imu.rawHealthy||!imu.attitudeHealthy||!imu.healthy||uint32_t(micros()-imu.lastUpdateUs)>=10000?NavigationEstimator::WAIT_IMU:0)|
             (!altitude.pilotControlEnabled?NavigationEstimator::WAIT_PILOT:0);
         NavigationEstimator::recordPositionWait(reasons);
+        // Only a settled HOLD point may be resumed at its old coordinates.
+        // PILOT/BRAKE must instead re-enter from current motion after XY loss.
+        if(baseControl&&state.holdTargetValid&&state.phase==PositionPhase::Hold&&
+           !state.braking&&!state.stickWasActive&&!pilotMoving){
+            state.holdSuspended=true;state.holdSuspendedMs=now;resetRecovery();
+        }else if(baseControl){
+            // All other XY-only outages resume from current motion,
+            // including an unsettled/invalid HOLD target or yaw pause.
+            startMotionRecovery(state);
+        }else cancelHoldTarget(state,true);
     }
-    if(!canControl||!state.requested){
-        state.active=false;state.holdTargetValid=false;
+    bool resumeOldTarget=false;
+    if(state.holdSuspended){
+        using namespace NavigationEstimatorConfig;
+        const bool targetFinite=isfinite(state.targetPositionXCm)&&isfinite(state.targetPositionYCm);
+        if(!baseControl){
+            cancelHoldTarget(state,true);
+        }else if(pilotMoving||!targetFinite||
+                 uint32_t(now-state.holdSuspendedMs)>=POS_TARGET_MEMORY_MS){
+            // Pilot intervention or target expiry cancels only the OLD
+            // target. Do not require a POS switch cycle for an XY outage.
+            startMotionRecovery(state);
+        }else if(canControl){
+            const float errorCm=hypotf(state.targetPositionXCm-state.positionXCm,
+                                       state.targetPositionYCm-state.positionYCm);
+            if(!isfinite(errorCm)||errorCm>POS_RESUME_MAX_ERROR_M*100.0f){
+                startMotionRecovery(state);
+            }else if(recoveryConfirmed(state,now,newImu)){
+                resumeOldTarget=true;state.holdSuspended=false;state.holdSuspendedMs=0;
+                resetRecovery();
+            }
+        }else resetRecovery();
+    }
+    if(state.motionRecoveryPending){
+        if(!baseControl){
+            // Automatic recovery is for XY-only loss; retain the existing
+            // explicit re-engagement policy for IMU/estimator/ALT failures.
+            cancelHoldTarget(state,state.requested&&altitude.armed);
+        }else if(canControl){
+            if(recoveryConfirmed(state,now,newImu)){
+                state.motionRecoveryPending=false;resetRecovery();
+            }
+        }else resetRecovery();
+        // No old position survives here, so HOLD memory's 5s/3m limits do
+        // not apply. Continue waiting for good XY while POS stays requested.
+    }
+    const bool permitControl=canControl&&!state.holdNeedsReengage&&!state.holdSuspended&&
+        !state.motionRecoveryPending;
+    const bool takeoffStart=takeoffHoldPending&&permitControl&&state.requested;
+    if(permitControl)takeoffHoldPending=false;
+    if(!permitControl||!state.requested){
+        state.active=false;
         state.phase=state.requested?PositionPhase::SensorFallback:PositionPhase::Inactive;
         clearControllerOutput(state);
     }else{
         if(!state.active){
-            clearControllerOutput(state);enterPositionMode(state);
+            clearControllerOutput(state);
+            if(resumeOldTarget){
+                // Preserve the old coordinates. The existing velocity slew
+                // limiter starts from measured motion for a smooth return.
+                state.active=true;state.phase=PositionPhase::Hold;state.yawPaused=false;
+            }else enterPositionMode(state);
             if(takeoffStart){state.braking=false;state.phase=PositionPhase::Hold;}
         }
         if(newImu){updatePilotBrakeHold(control,imu,state,dt);updateVelocityController(imu,state,dt);}
     }
     if(state.active)state.fusionFlags|=FusionStatus::POS_ACTIVE;
     else state.fusionFlags&=uint16_t(~FusionStatus::POS_ACTIVE);
-    if(canControl)state.fusionFlags|=FusionStatus::CONTROL_VALID;
+    if(permitControl)state.fusionFlags|=FusionStatus::CONTROL_VALID;
     else state.fusionFlags&=uint16_t(~FusionStatus::CONTROL_VALID);
-    (void)now;
+    if(state.requested&&state.holdNeedsReengage)state.fusionReasons|=FusionStatus::REENGAGE_REQUIRED;
+    else state.fusionReasons&=uint16_t(~FusionStatus::REENGAGE_REQUIRED);
+    recordDebug();
 }

@@ -44,6 +44,19 @@ bool dop(const char* s, uint16_t& out) {
     double v; if (!number(s, v) || v < 0 || v > 655.34) return false;
     out = uint16_t(lround(v * 100)); return true;
 }
+constexpr uint32_t GPS_WEEK_MS = 604800000UL;
+constexpr uint32_t PVT_TIME_JUMP_TOLERANCE_MS = 2000;
+constexpr uint32_t PVT_RESYNC_OUTAGE_MS = 3000;
+constexpr uint32_t PVT_RESYNC_MAX_GAP_MS = 1500;
+constexpr uint32_t PVT_RESYNC_MIN_SPAN_MS = 200;
+constexpr uint32_t PVT_RESYNC_JITTER_MS = 250;
+uint32_t pvtEpochDelta(uint32_t newer, uint32_t older) {
+    return newer >= older ? newer - older : GPS_WEEK_MS - older + newer;
+}
+bool timeIntervalsAgree(uint32_t epochDelta, uint32_t receiptDelta, uint32_t tolerance) {
+    const int64_t error = int64_t(epochDelta) - receiptDelta;
+    return error >= -int64_t(tolerance) && error <= int64_t(tolerance);
+}
 }
 
 void GpsParser::resetStream() { nmeaActive = false; lineLength = 0; ubxState = 0; }
@@ -161,6 +174,9 @@ void GpsParser::markEpoch(uint32_t epoch, uint8_t protocol) {
     data.epochMs = epoch; data.epochValid = true;
 }
 void GpsParser::feed(uint8_t c, uint32_t now) {
+    feed(c, now, now * 1000U);
+}
+void GpsParser::feed(uint8_t c, uint32_t now, uint32_t receivedUs) {
     ++data.bytes;
     if (uint32_t(now - lastByteMs) > 1000) resetStream();
     lastByteMs = now;
@@ -182,7 +198,7 @@ void GpsParser::feed(uint8_t c, uint32_t now) {
         case 8:
             if (receivedA == ckA && c == ckB) {
                 ++data.frames; data.lastFrameMs = now;
-                if (ubxClass == 1 && ubxId == 7 && (ubxLength == 84 || ubxLength == 92)) parsePvt(now);
+                if (ubxClass == 1 && ubxId == 7 && (ubxLength == 84 || ubxLength == 92)) parsePvt(now, receivedUs);
                 if (ubxClass == 1 && ubxId == 4 && ubxLength == 18) parseDop(now);
                 if (ubxClass == 5 && (ubxId == 0 || ubxId == 1) && ubxLength == 2) {
                     ackClass = payload[0]; ackId = payload[1];
@@ -273,8 +289,54 @@ void GpsParser::parseNmea(uint32_t now) {
         // A no-fix GSA for ONE constellation must not clear a combined GGA/RMC fix.
     }
 }
-void GpsParser::parsePvt(uint32_t now) {
+bool GpsParser::acceptPvtEpoch(uint32_t epoch, uint32_t now) {
+    if (epoch >= GPS_WEEK_MS) {
+        ++data.pvtTimeRejectTotal; candidateEpochCount = 0; return false;
+    }
+    if (!havePvtEpoch) {
+        havePvtEpoch = true; pvtEpochMs = epoch; return true;
+    }
+    const uint32_t delta = pvtEpochDelta(epoch, pvtEpochMs);
+    if (delta == 0) {
+        ++data.pvtDuplicateTotal; return false;
+    }
+    const uint32_t elapsed = uint32_t(now - data.lastPvtMs);
+    // Half-week modular ordering accepts the real Sunday rollover, not an
+    // ordinary backward epoch. Compare intervals only, never GPS and FC origins.
+    if (delta < GPS_WEEK_MS / 2 &&
+        timeIntervalsAgree(delta, elapsed, PVT_TIME_JUMP_TOLERANCE_MS)) {
+        pvtEpochMs = epoch; candidateEpochCount = 0; return true;
+    }
+    ++data.pvtTimeRejectTotal;
+    // An isolated old/jumped packet must not overwrite a live solution. After
+    // a real outage, allow a receiver time reset only once new epochs progress
+    // coherently for >=200ms. Duplicates never count towards this confirmation.
+    if (elapsed < PVT_RESYNC_OUTAGE_MS) { candidateEpochCount = 0; return false; }
+    const uint32_t candidateDelta = pvtEpochDelta(epoch, candidateEpochMs);
+    if (candidateEpochCount && candidateDelta == 0) return false;
+    const bool consecutive = candidateEpochCount && candidateDelta < GPS_WEEK_MS / 2 &&
+        uint32_t(now - candidateLastMs) <= PVT_RESYNC_MAX_GAP_MS &&
+        timeIntervalsAgree(candidateDelta, uint32_t(now - candidateLastMs), PVT_RESYNC_JITTER_MS) &&
+        timeIntervalsAgree(pvtEpochDelta(epoch, candidateFirstEpochMs),
+                           uint32_t(now - candidateFirstMs), PVT_RESYNC_JITTER_MS);
+    if (!consecutive) {
+        candidateFirstEpochMs = epoch; candidateFirstMs = now; candidateEpochCount = 1;
+    } else if (candidateEpochCount < 3) {
+        ++candidateEpochCount;
+    }
+    candidateEpochMs = epoch; candidateLastMs = now;
+    if (candidateEpochCount < 3 || uint32_t(now - candidateFirstMs) < PVT_RESYNC_MIN_SPAN_MS)
+        return false;
+    pvtEpochMs = epoch; candidateEpochCount = 0;
+    haveEpoch = false; // new sequence, no fabricated interval across a time reset
+    ++data.pvtTimeResyncTotal;
+    return true;
+}
+void GpsParser::parsePvt(uint32_t now, uint32_t receivedUs) {
+    const uint32_t epoch = u32(payload);
+    if (!acceptPvtEpoch(epoch, now)) return;
     havePvt = true; data.lastPvtMs = now; data.protocol = 2;
+    data.receivedUs = receivedUs;
     data.fixType = payload[20]; data.satellites = payload[23]; data.quality = 0;
     data.usedValid = true; data.usedMs = now;
     data.fixValid = (payload[21] & 1) && (data.fixType == 2 || data.fixType == 3 || data.fixType == 4);
@@ -299,7 +361,7 @@ void GpsParser::parsePvt(uint32_t now) {
     if (data.positionValid) data.positionMs = now;
     if (data.altitudeValid) data.altitudeMs = now;
     if (data.velocityValid) data.velocityMs = now;
-    markEpoch(u32(payload), 2); data.epochComplete = true;
+    markEpoch(epoch, 2); data.epochComplete = true;
 }
 
 void GpsParser::parseDop(uint32_t now) {

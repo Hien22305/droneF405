@@ -4,6 +4,9 @@
 // Sensor RH axes; world RH XYZ with Z up. Public XY is X,-Y (forward/right).
 // Right multiplicative attitude error: q_true = q * Exp(dtheta).
 namespace NavigationEskf {
+// AlreadyPassed is for an open atomic group whose axes were all gated before
+// corrections. Covariance/state numerical checks still run on every update.
+enum class GateCheck : uint8_t { Required, AlreadyPassed };
 constexpr unsigned N=17;
 enum Index { TH=0, P=3, V=6, BG=9, BA=12, BARO=15, TERRAIN=16 };
 struct Nominal {
@@ -18,6 +21,14 @@ struct Noise {
 };
 struct ImuSample {
     float g[3]={}, f[3]={}, dt=0;
+    uint8_t accelClippingMask=0; // body-axis bits, retained on the delayed timeline
+};
+struct ImuProtection {
+    // PX4 bias-learning envelope thresholds: specific force includes gravity.
+    float accelLimitMps2=25.0f,gyroLimitRadS=3.0f,envelopeTauS=.5f;
+    // Discrete acceleration uncertainty during clipping, NOT a noise density.
+    // Convert using the actual prediction interval before adding to Q.
+    float clippedAccelStdMps2=4.9f;
 };
 // Diagnostics never participate in the state/covariance calculations.
 struct BarometerDiagnostics {
@@ -31,6 +42,9 @@ public:
     Nominal x;
     float covariance[N][N]={};
     Noise noise;
+    ImuProtection imuProtection;
+    // Current delayed prediction: body X/Y/Z masks. Diagnostics/read-only use.
+    uint8_t accelClippingMask=0,accelBiasInhibitMask=0;
     BarometerDiagnostics barometerDiagnostics;
     // Exact acceleration and body-Z bias used by the last core IMU propagation.
     float predictionAccelerationZ=0,predictionAccelBiasZ=0;
@@ -48,7 +62,7 @@ public:
     mutable uint8_t validationFailure=0;
     uint8_t lastRejectedValidation=0;
     void reset(const float specificForce[3], float height=0);
-    bool predict(const float gyro[3],const float force[3],float dt);
+    bool predict(const float gyro[3],const float force[3],float dt,uint8_t clippingMask=0);
     // Integrate EVERY input sample; predict covariance once per short batch.
     bool predictBatch(const ImuSample* samples,unsigned count);
     static bool propagate(Nominal&,const float gyro[3],const float force[3],float dt,
@@ -63,10 +77,11 @@ public:
     static float observation(const Nominal&,unsigned kind,unsigned axis,float h[N]);
     // Measurement variances are SI squared. Ratio = innovation^2/(gate^2*S).
     bool scalar(float residual,const float h[N],float variance,float gate,float& ratio,
-                BarometerDiagnostics* diagnostics=nullptr);
-    bool position(unsigned axis,float value,float variance,float& ratio);
+                BarometerDiagnostics* diagnostics=nullptr,GateCheck gateCheck=GateCheck::Required);
+    bool position(unsigned axis,float value,float variance,float& ratio,GateCheck gateCheck=GateCheck::Required);
     // Optional gate: existing ground/other callers retain their 5-sigma gate.
-    bool velocity(unsigned axis,float value,float variance,float& ratio,float gateSigma=5.0f);
+    bool velocity(unsigned axis,float value,float variance,float& ratio,float gateSigma=5.0f,
+                  GateCheck gateCheck=GateCheck::Required);
     // Optional final argument preserves existing four-argument callers.
     bool barometer(float height,float variance,float& ratio,float gateSigma=5.0f);
     bool range(float slant,float variance,float& ratio);
@@ -75,7 +90,7 @@ public:
     // Independent measured slant range for FLOW only; other sensor models stay unchanged.
     static float flowObservation(const Nominal&,unsigned axis,float slantM,float h[N]);
     bool flowWithRange(unsigned axis,float normalizedVelocity,float slantM,float variance,
-                       float& ratio,float gateSigma);
+                       float& ratio,float gateSigma,GateCheck gateCheck=GateCheck::Required);
     bool gravity(unsigned axis,float specificForce,float variance,float& ratio);
     bool valid(bool checkPsd=true) const;
     void rebaseBarometer(float measurement);
@@ -89,6 +104,9 @@ public:
     bool endMeasurement(bool accepted);
 private:
     bool baroBiasLearning_=false;
+    float accelMagnitudeEnvelope_=0,gyroMagnitudeEnvelope_=0;
+    void updateImuProtection(const Nominal&,const float gyro[3],const float force[3],
+                             float dt,uint8_t clippingMask);
     Nominal savedMeasurementState;
     bool measurementOpen=false,measurementFailed=false;
     void restoreMeasurement();

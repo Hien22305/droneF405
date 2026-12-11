@@ -16,16 +16,49 @@ using namespace NavigationEskf;
 Filter ekf;
 Output out;
 PositionDiagnostics posDiagnostics;
+GpsQuality::Checker gpsQuality;
 uint16_t currentWaitReasons=0,waitEventCounter=0;
+PosWaitDebug::Input flowDebugInput;
+PosWaitDebug::Snapshot flowDebugEvent{};
+bool flowDebugPending=false;
+uint16_t flowDebugDrops=0,flowDebugDropsInFlight=0;
+uint32_t flowDebugSequence=0,waitDebugMs=0;
+uint16_t waitDebugAge=UINT16_MAX;
+uint8_t controlDebugFlags=0,controlDebugPhase=0,waitDebugPhase=0,waitDebugFlags=0;
 constexpr unsigned IMUS=96, EVENTS=64;
 struct Snapshot {float q[4]={1,0,0,0},p[3]={},v[3]={};};
-constexpr float FLOW_GATE_MIN=3.0f,FLOW_GATE_MAX=5.0f;
+constexpr float FLOW_GATE_SIGMA=3.0f;
 constexpr bool GPS_VZ_FUSION_ENABLED = true;
 
 constexpr float GPS_VZ_STD_FLOOR_MPS = 0.3f;
 constexpr float GPS_VZ_STD_SCALE = 2.0f;
-struct Imu : ImuSample {uint32_t end=0;float baroGate=BARO_GATE_MAX_SIGMA,flowGate=FLOW_GATE_MAX;
+struct Imu : ImuSample {uint32_t end=0;
     float gpsVzGate=GPS_VZ_GATE_MAX_SIGMA;Snapshot output;};
+struct GpsRestDetector {
+    bool candidate=false,haveSample=false;
+    uint32_t sinceUs=0,lastUs=0;
+    float anchor[3]={};
+    bool update(const Imu& imu,bool armed,uint32_t nowUs){
+        const uint32_t gap=uint32_t(imu.end-lastUs);
+        const bool adjacent=haveSample&&gap>0&&gap<=10000;
+        haveSample=true;lastUs=imu.end;
+        float force2=0,rate2=0,change2=0;
+        for(unsigned a=0;a<3;++a){
+            force2+=imu.f[a]*imu.f[a];rate2+=imu.g[a]*imu.g[a];
+            change2+=(imu.f[a]-anchor[a])*(imu.f[a]-anchor[a]);
+        }
+        // Independent of GNSS, FLOW, HOME and estimated velocity. DISARM is
+        // our ground proxy; one second of quiet IMU is required after motion.
+        const bool quiet=!armed&&!imu.accelClippingMask&&uint32_t(nowUs-imu.end)<=10000&&
+            isfinite(force2)&&isfinite(rate2)&&fabsf(sqrtf(force2)-9.80665f)<.3f&&rate2<.08f*.08f;
+        if(!quiet){candidate=false;return false;}
+        if(!candidate||!adjacent||!isfinite(change2)||change2>.3f*.3f){
+            candidate=true;sinceUs=imu.end;
+            for(unsigned a=0;a<3;++a)anchor[a]=imu.f[a];
+        }
+        return uint32_t(imu.end-sinceUs)>=1000000;
+    }
+} gpsRest;
 Nominal predictor;
 Snapshot delayedOutput;
 float angleCorrection[3]={};
@@ -60,6 +93,8 @@ bool headingAligned=INITIAL_HEADING_VALID;
 uint8_t headingGood=0;
 uint32_t lastMagSequence=0,headingSinceUs=0,lastHeadingFusionUs=0;
 uint32_t gpsPositionUs=0,gpsVelocityUs=0,gpsVzUs=0;
+uint32_t gpsPartialSinceUs=0;
+bool gpsPartialActive=false;
 uint8_t flowGood=0,rangeGood=0;
 // Five accepted pairs acquire FLOW initially. A rejected pair thereafter
 // must not immediately revoke POS and erase its brake/hold target.
@@ -189,9 +224,9 @@ struct RangeMotion {
         window(epoch,height,velocity,velocityVariance,heightVariance);agreeUs=0;agreeSamples=0;recovery=false;
     }
 } rangeMotion;
-// Height reference for BARO BIAS LEARNING only. This does not choose which
-// sensors fuse height, change the ALT/POS fades, or supply height to FLOW.
-// All transitions use accepted RANGE events on the delayed fusion timeline.
+// Accepted RANGE events acquire the vertical reference and barometer bias
+// learning authority on the delayed timeline, independently of ALT/POS.
+// FLOW keeps its own range pairing and horizontal height envelope.
 struct BaroBiasReference {
     enum class Source { Baro, Range };
     Source source=Source::Baro;
@@ -227,6 +262,11 @@ struct BaroBiasReference {
         if(fresh(epoch)){source=Source::Range;confirmed=true;}
     }
 } baroBiasReference;
+bool rangeOwnsHeightAt(uint32_t epoch){
+    // A driver-valid return alone cannot take height authority from BARO.
+    // Recovery/terrain/rejected samples block learning and release BARO Z.
+    return !terrainCandidate&&!terrainRangeMode&&baroBiasReference.learningAt(epoch);
+}
 void applyBaroBiasReference(uint32_t epoch){
     ekf.setBaroBiasLearning(baroBiasReference.learningAt(epoch));
 }
@@ -237,150 +277,6 @@ void applyBaroBiasReference(uint32_t epoch){
 void blockBaroBiasRange(){
     baroBiasReference.blockRange();applyBaroBiasReference(coreUs);
 }
-struct BaroMotion {
-    float gate=BARO_GATE_MAX_SIGMA,quietTime=0;
-    bool quiet=false,wasPosition=false;
-    void reset(){gate=BARO_GATE_MAX_SIGMA;quietTime=0;quiet=wasPosition=false;}
-    static float activity(float value,float low,float high){
-        if(!isfinite(value))return 1;
-        return fmaxf(0,fminf(1,(value-low)/(high-low)));
-    }
-    void updateAltitude(const DroneState& s,const ImuSample& imu,float rollOffsetDeg,float pitchOffsetDeg){
-        float acceleration[3];Filter::acceleration(predictor,imu.f,acceleration);
-        const float a=hypotf(hypotf(acceleration[0],acceleration[1]),acceleration[2]);
-        const float rate=hypotf(hypotf(imu.g[0],imu.g[1]),imu.g[2]);
-        const float vz=fabsf(predictor.v[2]);
-        const float pilotAngle=hypotf(s.control.pitchAngleTargetDeg,s.control.rollAngleTargetDeg);
-        const float pilotZ=fabsf(s.control.verticalVelocityTargetCms);
-        const float pilotYaw=fabsf(s.control.yawRateTargetDps);
-        // Match the current predictor's roll/pitch to the calibrated airframe
-        // convention published to control/log/TFT; do not retune IMU attitude.
-        float roll,pitch,yaw;Filter::euler(predictor,roll,pitch,yaw);
-        constexpr float rad=.01745329252f;
-        roll-=rollOffsetDeg*rad;pitch-=pitchOffsetDeg*rad;
-        const float tilt=acosf(fmaxf(-1,fminf(1,cosf(roll)*cosf(pitch))))/rad;
-        const bool finite=isfinite(a)&&isfinite(rate)&&isfinite(vz)&&isfinite(roll)&&
-            isfinite(pitch)&&isfinite(tilt)&&isfinite(pilotAngle)&&isfinite(pilotZ)&&isfinite(pilotYaw);
-        const bool supported=s.altitude.armed&&s.altitude.altitudeHoldActive&&out.heightValid;
-        // ALT has no horizontal brake/hold phase. Small angle corrections are
-        // allowed without XY validity. Un-aided XY speed is never used here.
-        const bool neutralZYaw=pilotZ<=5.0f&&pilotYaw<=5.0f;
-        const bool calm=tilt<=BARO_ALT_QUIET_ANGLE_DEG&&pilotAngle<=BARO_ALT_QUIET_ANGLE_DEG&&
-            a<=BARO_QUIET_ACCEL_MPS2&&rate<=BARO_QUIET_RATE_RADS&&vz<=BARO_QUIET_VZ_ENTER_MPS;
-        const bool moving=tilt>BARO_ALT_QUIET_EXIT_ANGLE_DEG||pilotAngle>BARO_ALT_QUIET_EXIT_ANGLE_DEG||
-            a>1.5f*BARO_QUIET_ACCEL_MPS2||rate>1.5f*BARO_QUIET_RATE_RADS||vz>BARO_QUIET_VZ_EXIT_MPS;
-        if(!supported||!finite||!neutralZYaw||moving){quiet=false;quietTime=0;}
-        else if(calm){
-            quietTime=fminf(BARO_QUIET_CONFIRM_S,quietTime+imu.dt);
-            if(quietTime>=BARO_QUIET_CONFIRM_S)quiet=true;
-        }else if(!quiet){
-            // Brief threshold chatter delays confirmation without restarting
-            // the whole dwell; real motion above the exit thresholds resets it.
-            quietTime=fmaxf(0,quietTime-imu.dt);
-        }
-        float score=activity(tilt,BARO_ALT_QUIET_ANGLE_DEG,BARO_ALT_FULL_ANGLE_DEG);
-        score=fmaxf(score,activity(pilotAngle,BARO_ALT_QUIET_ANGLE_DEG,BARO_ALT_FULL_ANGLE_DEG));
-        score=fmaxf(score,activity(a,BARO_QUIET_ACCEL_MPS2,BARO_MOTION_ACCEL_MPS2));
-        score=fmaxf(score,activity(rate,BARO_QUIET_RATE_RADS,BARO_MOTION_RATE_RADS));
-        score=fmaxf(score,activity(vz,BARO_QUIET_VZ_ENTER_MPS,BARO_MOTION_VZ_MPS));
-        score=fmaxf(score,activity(pilotZ,5.0f,80.0f));
-        score=fmaxf(score,activity(pilotYaw,5.0f,60.0f));
-        if(!supported||!finite||!isfinite(score))score=1;
-        const float target=BARO_GATE_SIGMA+(BARO_GATE_MAX_SIGMA-BARO_GATE_SIGMA)*score;
-        // Confirm quiet before starting the final descent to the 2-sigma floor.
-        // Intermediate activity retains its continuous 5..10-degree schedule.
-        if(!quiet&&score==0&&target<gate)return;
-        const float tau=target>gate?BARO_GATE_RISE_S:BARO_GATE_FALL_S;
-        gate+=imu.dt/(tau+imu.dt)*(target-gate);
-        gate=fmaxf(BARO_GATE_SIGMA,fminf(BARO_GATE_MAX_SIGMA,gate));
-    }
-    void update(const DroneState& s,const ImuSample& imu,float rollOffsetDeg=0,float pitchOffsetDeg=0){
-        if(wasPosition!=s.control.positionHoldEnabled){quiet=false;quietTime=0;}
-        wasPosition=s.control.positionHoldEnabled;
-        if(!wasPosition){updateAltitude(s,imu,rollOffsetDeg,pitchOffsetDeg);return;}
-        // POS retains its existing accepted-XY / controller-phase policy.
-        float acceleration[3];Filter::acceleration(predictor,imu.f,acceleration);
-        const float a=hypotf(hypotf(acceleration[0],acceleration[1]),acceleration[2]);
-        const float rate=hypotf(hypotf(imu.g[0],imu.g[1]),imu.g[2]);
-        const float speed=hypotf(predictor.v[0],predictor.v[1]),vz=fabsf(predictor.v[2]);
-        const float pilotAngle=hypotf(s.control.pitchAngleTargetDeg,s.control.rollAngleTargetDeg);
-        const float pilotZ=fabsf(s.control.verticalVelocityTargetCms);
-        const float pilotYaw=fabsf(s.control.yawRateTargetDps);
-        // These are RC requests, not the altitude PID's commanded Vz.
-        // A neutral stick alone never proves hover (wind / braking / falling).
-        const bool neutral=isfinite(pilotAngle)&&isfinite(pilotZ)&&isfinite(pilotYaw)&&
-            pilotAngle<=1.0f&&pilotZ<=5.0f&&pilotYaw<=5.0f;
-        const bool phaseReady=s.altitude.altitudeHoldActive&&!s.altitude.altitudeBraking&&
-            (!s.control.positionHoldEnabled||(s.position.active&&
-             s.position.phase==PositionPhase::Hold&&!s.position.braking&&!s.position.yawPaused));
-        const bool supported=s.altitude.armed&&out.xyValid&&out.heightValid;
-        const bool finite=isfinite(speed)&&isfinite(vz)&&isfinite(a)&&isfinite(rate);
-        const float xyLimit=quiet?BARO_QUIET_XY_EXIT_MPS:BARO_QUIET_XY_ENTER_MPS;
-        const float zLimit=quiet?BARO_QUIET_VZ_EXIT_MPS:BARO_QUIET_VZ_ENTER_MPS;
-        const float motionMargin=quiet?1.5f:1.0f;
-        const bool calm=finite&&speed<=xyLimit&&vz<=zLimit&&
-            a<=motionMargin*BARO_QUIET_ACCEL_MPS2&&rate<=motionMargin*BARO_QUIET_RATE_RADS;
-        if(supported&&phaseReady&&neutral&&calm){
-            quietTime=fminf(BARO_QUIET_CONFIRM_S,quietTime+imu.dt);
-            if(quietTime>=BARO_QUIET_CONFIRM_S)quiet=true;
-        }else {quiet=false;quietTime=0;}
-
-        float score=activity(a,BARO_QUIET_ACCEL_MPS2,BARO_MOTION_ACCEL_MPS2);
-        score=fmaxf(score,activity(rate,BARO_QUIET_RATE_RADS,BARO_MOTION_RATE_RADS));
-        score=fmaxf(score,activity(speed,BARO_QUIET_XY_EXIT_MPS,BARO_MOTION_SPEED_MPS));
-        score=fmaxf(score,activity(vz,BARO_QUIET_VZ_EXIT_MPS,BARO_MOTION_VZ_MPS));
-        score=fmaxf(score,activity(pilotAngle,1.0f,15.0f));
-        score=fmaxf(score,activity(pilotZ,5.0f,80.0f));
-        score=fmaxf(score,activity(pilotYaw,5.0f,60.0f));
-        // Until hover is confirmed, retain room for braking/acquisition.
-        // In confirmed HOLD a steady wind-trim tilt is not itself motion.
-        if(quiet)score=0;
-        else {
-            float r[3][3];Filter::rotation(predictor,r);
-            const float tilt=acosf(fmaxf(-1,fminf(1,r[2][2])));
-            score=fmaxf(score,activity(tilt,.05236f,.35f));
-            score=fmaxf(score,.5f);
-        }
-        if(!supported||!finite||!isfinite(score))score=1;
-        const float target=BARO_GATE_SIGMA+(BARO_GATE_MAX_SIGMA-BARO_GATE_SIGMA)*score;
-        const float tau=target>gate?BARO_GATE_RISE_S:BARO_GATE_FALL_S;
-        gate+=(imu.dt/(tau+imu.dt))*(target-gate);
-        gate=fmaxf(BARO_GATE_SIGMA,fminf(BARO_GATE_MAX_SIGMA,gate));
-    }
-} baroMotion;
-
-// Motion scheduling only: never widen the gate from innovation magnitude.
-// Dead zones keep quiet hover at 3 sigma; dynamics blend continuously to 5.
-struct FlowMotion {
-    float gate=FLOW_GATE_MAX;
-    void reset(){gate=FLOW_GATE_MAX;}
-    static float activity(float value,float quiet,float moving){
-        if(!isfinite(value))return 1.0f;
-        return fmaxf(0,fminf(1,(value-quiet)/(moving-quiet)));
-    }
-    void update(const DroneState& s,const ImuSample& imu){
-        float acceleration[3],r[3][3];
-        Filter::acceleration(predictor,imu.f,acceleration);
-        Filter::rotation(predictor,r);
-        const float tilt=acosf(fmaxf(-1,fminf(1,r[2][2])));
-        const float rate=hypotf(hypotf(imu.g[0],imu.g[1]),imu.g[2]);
-        float score=activity(hypotf(acceleration[0],acceleration[1]),.3f,2.0f);
-        score=fmaxf(score,activity(rate,.175f,1.0f));
-        score=fmaxf(score,activity(tilt,.05236f,.35f));
-        // Requested angle anticipates manoeuvres; acceleration covers braking
-        // after stick release. Absolute horizontal speed is not a trigger.
-        score=fmaxf(score,activity(hypotf(s.control.pitchAngleTargetDeg,
-                                      s.control.rollAngleTargetDeg),1.5f,15.0f));
-        // No reliable XY support: do not interpret a small predicted velocity
-        // as stationary. Permit reacquisition, without bypassing quality gates.
-        if(!out.xyValid)score=1.0f;
-        const float target=FLOW_GATE_MIN+(FLOW_GATE_MAX-FLOW_GATE_MIN)*score;
-        const float tau=target>gate?.08f:1.0f;
-        gate+=imu.dt/(tau+imu.dt)*(target-gate);
-        gate=fmaxf(FLOW_GATE_MIN,fminf(FLOW_GATE_MAX,gate));
-    }
-} flowMotion;
-
 // Schedule GPS Vz independently. GPS XY gates never use this state, and
 // an incoming GPS innovation cannot open its own acceptance threshold.
 struct GpsVzMotion {
@@ -552,7 +448,7 @@ float groundStableHeight=0,groundOutputHeight=0;
 // constexpr unsigned BARO_IIR_COEFFICIENT=7;
 // constexpr unsigned BARO_SAMPLE_MIN_MS=55, BARO_SAMPLE_MAX_MS=110;
 constexpr unsigned BARO_IIR_COEFFICIENT=0;
-constexpr unsigned BARO_SAMPLE_MIN_MS=20, BARO_SAMPLE_MAX_MS=70;
+constexpr unsigned BARO_SAMPLE_MIN_US=20000, BARO_SAMPLE_MAX_US=70000;
 // BMP388's data registers already contain the hardware IIR response:
 // y[k] = (C*y[k-1] + u[k])/(C+1). Recover u[k] before assigning the
 // acquisition timestamp. Otherwise the ESKF mistakes past motion for height
@@ -607,17 +503,17 @@ bool correctionSamples=false;
 void inputStatus(uint8_t status){altitudeDiag.status=(altitudeDiag.status&0xf0)|status;}
 struct BaroInput {
     float previous=0;
-    uint32_t sampleMs=0;
+    uint32_t sampleUs=0;
     bool primed=false;
-    void reset(){primed=false;sampleMs=0;previous=0;}
+    void reset(){primed=false;sampleUs=0;previous=0;}
     bool consume(float filtered,uint32_t stamp,float& measurement){
         if(!isfinite(filtered)){reset();inputStatus(4);return false;}
-        if(primed&&stamp==sampleMs)return false;
+        if(primed&&stamp==sampleUs)return false;
         const bool wasPrimed=primed;
-        const bool consecutive=primed&&uint32_t(stamp-sampleMs)>=BARO_SAMPLE_MIN_MS&&
-            uint32_t(stamp-sampleMs)<=BARO_SAMPLE_MAX_MS;
+        const bool consecutive=primed&&uint32_t(stamp-sampleUs)>=BARO_SAMPLE_MIN_US&&
+            uint32_t(stamp-sampleUs)<=BARO_SAMPLE_MAX_US;
         const float old=previous;
-        previous=filtered;sampleMs=stamp;primed=true;
+        previous=filtered;sampleUs=stamp;primed=true;
         if(BARO_IIR_COEFFICIENT==0){measurement=filtered;return true;}
         if(!consecutive){inputStatus(wasPrimed?2:1);return false;}
         measurement=filtered+float(BARO_IIR_COEFFICIENT)*(filtered-old);
@@ -625,113 +521,6 @@ struct BaroInput {
         return true;
     }
 } baroInput;
-// Innovation variance around its EWMA mean, as in the old AltitudeKalman.
-// A steady offset does not by itself inflate R. There is intentionally no
-// sign-change penalty: the old BARO_OSCILLATION_MAX_BOOST was 1 (inactive).
-struct BaroAdaptive {
-    float mean=0,variance=0,scale=1;
-    uint32_t sampleUs=0;
-    bool primed=false;
-    void reset(){mean=variance=0;scale=1;sampleUs=0;primed=false;}
-    float priorVariance(float baseVariance,uint32_t stamp){
-        if(primed&&(int32_t(stamp-sampleUs)<0||uint32_t(stamp-sampleUs)>BARO_ADAPTIVE_RESET_GAP_US))reset();
-        return baseVariance*(BARO_ADAPTIVE_ENABLED?scale:1.0f);
-    }
-    float measurementVariance(float baseVariance,float innovation,uint32_t stamp){
-        if(!BARO_ADAPTIVE_ENABLED){reset();return baseVariance;}
-        if(!isfinite(baseVariance)||baseVariance<=0||!isfinite(innovation)){
-            reset();return baseVariance;
-        }
-        // Do not learn a discontinuity across a gap or replay the same sample.
-        if(primed&&stamp==sampleUs)return baseVariance*scale;
-        if(primed&&(int32_t(stamp-sampleUs)<0||
-            uint32_t(stamp-sampleUs)>BARO_ADAPTIVE_RESET_GAP_US))reset();
-        if(!primed){mean=innovation;sampleUs=stamp;primed=true;return baseVariance;}
-        const float dt=uint32_t(stamp-sampleUs)*1e-6f;
-        const float alpha=1-expf(-dt/BARO_ADAPTIVE_TAU_S);
-        const float deviation=innovation-mean;
-        const float nextVariance=(1-alpha)*(variance+alpha*deviation*deviation);
-        if(!isfinite(nextVariance)){reset();return baseVariance;}
-        mean+=alpha*deviation;
-        variance=fmaxf(0,nextVariance);sampleUs=stamp;
-        // Keep the same relative thresholds when the existing low-height
-        // policy deliberately increases base R. Do not count that policy twice.
-        const float modeScale=sqrtf(fmaxf(1,baseVariance/(BARO_STD_M*BARO_STD_M)));
-        const float low=modeScale*BARO_ADAPTIVE_MIN_SIGMA_M;
-        const float high=modeScale*BARO_ADAPTIVE_HIGH_SIGMA_M;
-        const float fraction=fmaxf(0,fminf(1,(sqrtf(variance)-low)/(high-low)));
-        scale=1+fraction*(BARO_ADAPTIVE_MAX_VARIANCE_SCALE-1);
-        return baseVariance*scale;
-    }
-} baroAdaptive;
-constexpr bool BARO_SHORT_GUARD_ENABLED = false; // true để chạy thử
-
-struct BaroShortGuard {
-    bool active = false, flagged = false;
-    uint8_t high = 0;
-    uint32_t anchorUs = 0, lastUs = 0, lastBadUs = 0;
-    float anchorM = 0, dz = 0, vz = 0, rScale = 1;
-
-    void reset() { *this = BaroShortGuard{}; }
-
-    void predict(float dt, float coreDz, float coreVz0, float coreDv) {
-        if (!active) return;
-
-        // Dùng phần tăng do IMU, không chép lại Z/Vz sau fusion baro.
-        dz += coreDz + (vz - coreVz0) * dt;
-        vz += coreDv;
-    }
-
-    float observe(uint32_t t, float baroM, float coreVz) {
-        if (!isfinite(baroM) || !isfinite(coreVz) || !isfinite(dz)) {
-            reset();
-            return 1.0f;
-        }
-
-        const uint32_t gap = uint32_t(t - lastUs);
-        if (!active || gap > 100000U) {
-            reset();
-            active = true;
-            anchorUs = lastUs = t;
-            anchorM = baroM;
-            vz = coreVz;
-            return 1.0f;
-        }
-
-        if (!gap) return rScale;
-        lastUs = t;
-
-        const uint32_t age = uint32_t(t - anchorUs);
-        if (age >= 120000U) {
-            if ((baroM - anchorM) - dz > 0.20f) {
-                if (high < 3) ++high;
-                if (high == 3) {
-                    flagged = true;
-                    lastBadUs = t;
-                }
-            } else {
-                high = 0;
-            }
-        }
-
-        if (flagged && uint32_t(t - lastBadUs) > 400000U)
-            flagged = false;
-
-        const float dt = gap * 1e-6f;
-        const float target = flagged ? 4.0f : 1.0f;
-        const float tau = flagged ? 0.10f : 0.75f;
-        rScale += dt / (tau + dt) * (target - rScale);
-
-        if (age >= 500000U) {
-            anchorUs = t;
-            anchorM = baroM;
-            dz = 0;
-            vz = coreVz;
-            high = 0;
-        }
-        return rScale;
-    }
-} baroShort;
 float squareValue(float x){return x*x;}
 float wrapDegrees(float v){v=fmodf(v+180,360);if(v<0)v+=360;return v-180;}
 bool headingUsable(uint32_t t){
@@ -742,7 +531,8 @@ bool headingUsable(uint32_t t){
 bool newer(uint32_t a,uint32_t b){return int32_t(a-b)>0;}
 bool baroFresh(const DroneState& s,uint32_t now){
     return s.barometer.healthy&&s.barometer.lastUpdateMs&&
-        uint32_t(now-s.barometer.lastUpdateMs)<200&&isfinite(s.barometer.altitudeFilteredCm);
+        uint32_t(now-s.barometer.lastUpdateMs)<200&&
+        uint32_t(micros()-s.barometer.sampleUs)<200000&&isfinite(s.barometer.altitudeFilteredCm);
 }
 bool rangeQualified(uint32_t now){
     return rangeTracker.good>=5&&uint32_t(now-rangeTracker.sampleMs)<150&&
@@ -762,7 +552,7 @@ const Snapshot* snapshotAt(uint32_t t){
 void trackRange(const DroneState& s,uint32_t now,uint32_t nowUs){
     const auto& m=s.mtf;
     if(!m.rangeHealthy||m.rangeQuality<25||!m.lastRangeUpdateMs||
-        uint32_t(now-m.lastRangeUpdateMs)>=150||m.distanceMm<20||m.distanceMm>6000){
+        uint32_t(now-m.lastRangeUpdateMs)>=150||m.distanceMm<20||m.distanceMm>RANGE_MAX_DISTANCE_M*1000.0f){
         rangeTracker=RangeTracker{};return;
     }
     if(m.lastRangeUpdateMs==rangeTracker.sampleMs)return;
@@ -786,11 +576,6 @@ void trackRange(const DroneState& s,uint32_t now,uint32_t nowUs){
     rangeTracker.sampleMs=m.lastRangeUpdateMs;rangeTracker.height=height;
     if(rangeTracker.good<255)++rangeTracker.good;
 }
-float heightFade(const DroneState& s,float height){
-    const float start=s.control.positionHoldEnabled?1.8f:.8f;
-    const float end=s.control.positionHoldEnabled?2.0f:1.2f;
-    return fmaxf(0,fminf(1,(height-start)/(end-start)));
-}
 void independentHeightState(unsigned index,float value,float variance){
     for(unsigned j=0;j<N;++j)ekf.covariance[index][j]=ekf.covariance[j][index]=0;
     ekf.covariance[index][index]=variance;
@@ -799,7 +584,7 @@ void independentHeightState(unsigned index,float value,float variance){
     else if(index==TERRAIN)ekf.x.terrain=value;
 }
 bool updateBaroBiasOnly(float measurement,float variance,float gate,float& ratio){
-    // Range owns low POS height. Baro may learn its bias, but its innovation
+    // Qualified range owns height in ALT and POS. Baro may learn its bias, but its innovation
     // must not move Z/Vz/XY/attitude. A restricted Joseph update keeps PSD.
     if(!ekf.baroBiasLearningEnabled()){ratio=INFINITY;return false;}
     const float p=ekf.covariance[BARO][BARO];
@@ -919,27 +704,6 @@ bool queue(const Event& e){
     if(!events[at].t)events[at].t=UINT32_MAX;
     return true;
 }
-// Use motion at acquisition, not the later queue/fusion/control time.
-// Reuse the existing short IMU history; no second estimator or new ring.
-float baroGateAt(uint32_t stamp){
-    uint32_t closest=UINT32_MAX;float gate=BARO_GATE_MAX_SIGMA;
-    for(unsigned k=0;k<count;++k){
-        const auto& h=history[(head+k)%IMUS];
-        const int32_t age=int32_t(stamp-h.end);
-        if(age>=0&&uint32_t(age)<closest){closest=uint32_t(age);gate=h.baroGate;}
-    }
-    return closest<=10000?gate:BARO_GATE_MAX_SIGMA;
-}
-// FLOW stamp already includes sensor delay. Take motion at that stamp.
-float flowGateAt(uint32_t stamp){
-    uint32_t closest=UINT32_MAX;float gate=FLOW_GATE_MAX;
-    for(unsigned k=0;k<count;++k){
-        const auto& h=history[(head+k)%IMUS];
-        const int32_t age=int32_t(stamp-h.end);
-        if(age>=0&&uint32_t(age)<closest){closest=uint32_t(age);gate=h.flowGate;}
-    }
-    return closest<=10000?gate:FLOW_GATE_MAX;
-}
 float gpsVzGateAt(uint32_t stamp){
     uint32_t closest=UINT32_MAX;
     float gate=GPS_VZ_GATE_MAX_SIGMA;
@@ -1022,26 +786,67 @@ void submitCompass(const DroneState& s,const ImuICM20602::RawSample& raw,uint32_
     Event e;e.kind=HEADING;e.t=t;e.z[0]=wrapDegrees(frameHeadingDeg-trueHeading)*rad;
     e.z[1]=squareValue(HEADING_STD_DEG*rad);queue(e);
 }
-// Joint two-axis innovation gate before either scalar correction is applied.
-bool pairGate(const Event& e,bool position,bool optical,float variance,float& ratio,
-              float gpsGateSigma=5.0f){
-    float h[2][N]={},residual[2]={},s[2][2]={{variance,0},{0,variance}};
-    for(unsigned a=0;a<2;++a){
-        float predicted=0;
-        if(optical)predicted=Filter::flowObservation(ekf.x,a,e.z[3],h[a]);
-        else {h[a][(position?P:V)+a]=1;predicted=position?ekf.x.p[a]:ekf.x.v[a];}
-        residual[a]=e.z[(position||optical?0:3)+a]-predicted;
-    }
-    for(unsigned a=0;a<2;++a)for(unsigned b=0;b<2;++b)
-        for(unsigned i=0;i<N;++i)if(h[a][i]!=0)
-            for(unsigned j=0;j<N;++j)s[a][b]+=h[a][i]*ekf.covariance[i][j]*h[b][j];
-    const float determinant=s[0][0]*s[1][1]-s[0][1]*s[1][0];
+// PX4-style FLOW gate: test both marginal innovations at a fixed 3 sigma
+// against the same prior, before either scalar correction changes the state.
+// The existing diagnostic reports the worst axis; any failed axis rejects XY.
+bool flowGate(const Event& e,float variance,float& ratio,PosWaitDebug::Snapshot* debug=nullptr){
     ratio=INFINITY;
-    if(determinant<=0||!isfinite(determinant))return false;
-    const float gateSigma=optical?e.z[2]:gpsGateSigma;
-    if(!isfinite(gateSigma)||gateSigma<=0)return false;
-    ratio=(s[1][1]*squareValue(residual[0])-2*s[0][1]*residual[0]*residual[1]+s[0][0]*squareValue(residual[1]))/(gateSigma * gateSigma * determinant);
-    return isfinite(ratio)&&ratio<=1;
+    if(!isfinite(variance)||variance<=0)return false;
+    float worst=0;
+    for(unsigned a=0;a<2;++a){
+        float h[N];const float predicted=Filter::flowObservation(ekf.x,a,e.z[3],h);
+        const float residual=e.z[a]-predicted;
+        float s=variance;
+        for(unsigned i=0;i<N;++i)if(h[i]!=0)
+            for(unsigned j=0;j<N;++j)s+=h[i]*ekf.covariance[i][j]*h[j];
+        if(!isfinite(residual)||!isfinite(s)||s<variance*.99f)return false;
+        const float axisRatio=squareValue(residual)/(squareValue(FLOW_GATE_SIGMA)*s);
+        if(debug){debug->prediction[a]=predicted;debug->variance[a]=s;debug->ratio[a]=axisRatio;}
+        if(!isfinite(axisRatio))return false;
+        worst=fmaxf(worst,axisRatio);
+    }
+    ratio=worst;
+    return ratio<=1;
+}
+PosWaitDebug::Snapshot flowEvent(const Event& e){
+    PosWaitDebug::Snapshot d{};
+    d.eventSampleUs=e.t;d.eventCoreUs=coreUs;d.eventInputSequence=e.sequence;
+    d.eventQuality=e.fix;
+    d.eventRangeMm=uint16_t(fminf(65534,fmaxf(0,e.z[3]*1000)));
+    d.eventRangeAgeMs=uint16_t(e.east);d.eventRangeSkewMs=int16_t(e.hAccCm);
+    d.eventTiltCos10000=uint16_t(e.north);
+    for(unsigned a=0;a<2;++a){
+        d.measurement[a]=e.z[a];d.prediction[a]=d.variance[a]=d.ratio[a]=NAN;
+        d.raw[a]=int16_t(e.z[a?5:2]);d.comp[a]=int16_t(e.z[6+a]);
+    }
+    return d;
+}
+void retainFlowEvent(PosWaitDebug::Snapshot& d){
+    // Hold the first failure until its complete immutable radio snapshot has
+    // been queued. Accepted samples never erase the last failure evidence.
+    if(flowDebugPending)return;
+    if(d.eventStatus==PosWaitDebug::Accepted&&flowDebugEvent.eventSequence)return;
+    d.eventSequence=++flowDebugSequence;flowDebugEvent=d;
+    flowDebugPending=d.eventStatus!=PosWaitDebug::Accepted;
+}
+// PX4-style GPS gate: test both marginal innovations against the same prior.
+// Any failing axis rejects the group. Keep the existing single diagnostic slot
+// as the maximum axis ratio: <=1 still means the complete XY group passed.
+bool gpsGate(const Event& e,bool position,float variance,float& ratio,float gateSigma=5.0f){
+    ratio=INFINITY;
+    if(!isfinite(variance)||variance<=0||!isfinite(gateSigma)||gateSigma<=0)return false;
+    float worst=0;
+    for(unsigned a=0;a<2;++a){
+        const unsigned state=(position?P:V)+a;
+        const float residual=e.z[(position?0:3)+a]-(position?ekf.x.p[a]:ekf.x.v[a]);
+        const float s=ekf.covariance[state][state]+variance;
+        if(!isfinite(residual)||!isfinite(s)||s<variance*.99f)return false;
+        const float axisRatio=squareValue(residual)/(squareValue(gateSigma)*s);
+        if(!isfinite(axisRatio))return false;
+        worst=fmaxf(worst,axisRatio);
+    }
+    ratio=worst;
+    return ratio<=1;
 }
 bool beginSource(Source source,uint32_t stamp){
     auto& h=out.sources[unsigned(source)];
@@ -1100,30 +905,6 @@ float baroWindMeasurement(const Event& e,bool datum){
     const float weight=fmaxf(flowWeight,gpsWeight);
     return weight>0?e.z[0]+weight*baroWindHeightDeltaM(ekf.x,BARO_WIND_COEFF):e.z[0];
 }
-bool robustBarometer(float measurement, float variance, float gate, float& ratio, bool checkBaro){
-    const float innovation=measurement-ekf.x.p[2]-ekf.x.baroBias;
-    const float phZ=ekf.covariance[P+2][P+2]+ekf.covariance[P+2][BARO];
-    const float phVz=ekf.covariance[V+2][P+2]+ekf.covariance[V+2][BARO];
-    const float projected=phZ+ekf.covariance[BARO][P+2]+ekf.covariance[BARO][BARO];
-    const float originalS=projected+variance;
-    if(!isfinite(originalS)||originalS<=0){ratio=INFINITY;return false;}
-    // The observation must pass the ORIGINAL gate before down-weighting.
-    // A large current innovation cannot widen its own acceptance threshold.
-    ratio=innovation*innovation/(gate*gate*originalS);
-    ekf.barometerDiagnostics.innovationVarianceM2=originalS;
-    if(!isfinite(ratio)||ratio>1)return false;
-    float requiredS=fmaxf(originalS,innovation*innovation/(BARO_GATE_SIGMA*BARO_GATE_SIGMA));
-    requiredS=fmaxf(requiredS,fabsf(phZ*innovation)/BARO_MAX_Z_CORRECTION_M);
-    requiredS=fmaxf(requiredS,fabsf(phVz*innovation)/BARO_MAX_VZ_CORRECTION_MPS);
-    const float rScale = checkBaro
-        ? baroShort.observe(coreUs, measurement, ekf.x.v[2])
-        : 1.0f;
-
-    const float appliedR = (variance + (requiredS - originalS)) *
-        (phZ * innovation > 0.0f ? rScale : 1.0f);
-    float adjustedRatio=0;
-    return ekf.barometer(measurement,appliedR,adjustedRatio,gate);
-}
 bool updateTerrainFromRange(float delta,float variance){
     // Translate the ESTABLISHED plane by the confirmed relative change only.
     // Never absorb an existing Z offset via terrain = Z - current laser.
@@ -1143,14 +924,16 @@ void fuse(const Event& e){
         if(datum)ekf.rebaseBarometer(e.z[0]);
         const float measurement=baroWindMeasurement(e,datum);
         const float innovation=measurement-ekf.x.p[2]-ekf.x.baroBias;
-        const float measurementVariance=baroAdaptive.priorVariance(e.z[1],e.t);
-        const float gate=e.z[5]>=BARO_GATE_SIGMA&&e.z[5]<=BARO_GATE_MAX_SIGMA?e.z[5]:BARO_GATE_MAX_SIGMA;
+        // Fixed sensor R and rejection gate, as in PX4 barometer height fusion.
+        // The joint ESKF observation already includes bias variance via H*P*H'.
+        const float measurementVariance=e.z[1];
+        const float gate=BARO_GATE_SIGMA;
         out.baroGateSigma=gate;
         auto& baroDiag=ekf.barometerDiagnostics;
         baroDiag.gainZ=baroDiag.gainVz=baroDiag.gainBias=0;
         baroDiag.innovationVarianceM2=NAN;
         baroDiag.baseVarianceM2=e.z[1];baroDiag.appliedVarianceM2=measurementVariance;
-        baroDiag.adaptiveScale=baroAdaptive.scale;baroDiag.gateSigma=gate;
+        baroDiag.adaptiveScale=1.0f;baroDiag.gateSigma=gate;
         baroDiag.sampleUs=e.t;
         altitudeDiag.baroMeasurementM=measurement;altitudeDiag.baroInnovationM=innovation;
         altitudeDiag.baroSampleUs=e.t;altitudeDiag.baroIntervalMs=uint16_t(e.z[4]);
@@ -1161,15 +944,10 @@ void fuse(const Event& e){
         imuVertical.capture(debug);
         debug.predictionValid=ekf.predictionDiagnosticsValid?1:0;
         debug.accelerationZ=ekf.predictionAccelerationZ;debug.accelBiasZ=ekf.predictionAccelBiasZ;
-        const bool biasOnly=e.z[2]<=0||(groundDatumHeld&&!wasArmed);
-        const bool rangeFresh = out.rangeHeightUs &&
-            uint32_t(coreUs - out.rangeHeightUs) < 350000U;
-        const bool checkBaro = BARO_SHORT_GUARD_ENABLED && wasArmed &&
-            e.z[7] > 0.5f && out.heightValid &&
-            out.verticalVelocitySigma < 0.25f &&
-            !datum && !biasOnly && !rangeFresh;
-        if (!checkBaro && baroShort.active) baroShort.reset();
-
+        // Evaluate accepted laser authority at fusion time, not queue time.
+        // On loss/rejection, the existing BARO bias and direct Joseph update
+        // resume Z aiding without rebasing Z or the controller target.
+        const bool biasOnly=rangeOwnsHeightAt(coreUs)||(groundDatumHeld&&!wasArmed);
         bool ok=false;
         if(attempt){
             if(biasOnly&&!ekf.baroBiasLearningEnabled()){
@@ -1178,13 +956,12 @@ void fuse(const Event& e){
                 // above is an explicit, covariance-consistent alignment.
                 ok=datum;ratio=datum?0.0f:INFINITY;
             }else ok=biasOnly?updateBaroBiasOnly(measurement,measurementVariance,gate,ratio):
-                robustBarometer(measurement,measurementVariance,gate,ratio,checkBaro);
+                ekf.barometer(measurement,measurementVariance,ratio,gate);
             ok=finishSource(Source::Barometer,e.t,ok,numericBefore);
         }
         uint8_t result=ok?(biasOnly?2:1):4;
         if(ok){
             if(datum)baroDatumPending=false;
-            baroAdaptive.measurementVariance(e.z[1],innovation,e.t);
             if(!biasOnly){out.heightUs=e.t;altitudeDiag.baroHeightAcceptedUs=e.t;}
         }else baroDiag.gainZ=baroDiag.gainVz=baroDiag.gainBias=0;
         // No dead-zone that refreshes age while skipping the covariance update.
@@ -1201,7 +978,7 @@ void fuse(const Event& e){
         debug.sequence=altitudeFusionSequence;
     }else if(e.kind==RANGE){
         float r[3][3];Filter::rotation(ekf.x,r);
-        if(!isfinite(e.z[0])||e.z[0]<.019f||e.z[0]>6||!isfinite(r[2][2])||r[2][2]<.7f){
+        if(!isfinite(e.z[0])||e.z[0]<.019f||e.z[0]>RANGE_MAX_DISTANCE_M||!isfinite(r[2][2])||r[2][2]<.7f){
             blockBaroBiasRange();return;
         }
         const float height=e.z[0]*r[2][2];
@@ -1226,8 +1003,8 @@ void fuse(const Event& e){
         }
         const bool terrainEvent=decision==RangeDecision::Terrain;
         if(!terrainEvent)terrainRangeMode=false;
-        // Above the existing ALT/POS height envelope, returns are used only
-        // for motion classification. They must not silently extend Z aiding.
+        // Vertical eligibility is independent of the horizontal FLOW ceiling.
+        // Keep the event eligibility guard and the existing terrain checks.
         if(!terrainEvent&&e.z[2]<=0){blockBaroBiasRange();return;}
         if(terrainEvent||e.z[4]<=.5f)blockBaroBiasRange();
         bool ok=false,recovered=false;
@@ -1262,6 +1039,7 @@ void fuse(const Event& e){
         applyBaroBiasReference(coreUs);
         out.rangeRatio=ratio;
     }else if(e.kind==FLOW){
+        auto debug=flowEvent(e);
         if(flowAcquired&&out.flowUs&&uint32_t(e.t-out.flowUs)>=FLOW_CONTROL_MAX_AGE_US){
             flowAcquired=false;flowGood=0;
         }
@@ -1271,14 +1049,21 @@ void fuse(const Event& e){
         const float height=e.z[3]*rotation[2][2];
         const float sigma=fmaxf(FLOW_STD_AT_1M_MPS,FLOW_STD_FLOOR_MPS/fmaxf(.05f,height));
         const float variance=squareValue(sigma)+e.z[4];
-        bool ok=rotation[2][2]>.82f&&height>=.05f&&height<=1.85f&&
-            pairGate(e,false,true,variance,ratio);
+        bool ok=rotation[2][2]>.82f&&height>=.05f&&height<=FLOW_MAX_HEIGHT_M&&
+            flowGate(e,variance,ratio,&debug);
+        const bool envelope=rotation[2][2]>.82f&&height>=.05f&&height<=FLOW_MAX_HEIGHT_M;
+        debug.eventStatus=envelope?PosWaitDebug::GateRejected:PosWaitDebug::EnvelopeRejected;
         out.flowRatio=ratio;
         if(beginSource(Source::Flow,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
-            if(ok)for(unsigned a=0;a<2;++a){const bool accepted=ekf.flowWithRange(a,e.z[a],e.z[3],variance,ratio,e.z[2]);ok=accepted&&ok;}
+            // Gate already checked both axes against the prior. Keep numeric
+            // checks/rollback, without re-gating after the first correction.
+            if(ok)for(unsigned a=0;a<2;++a){const bool accepted=ekf.flowWithRange(a,e.z[a],e.z[3],variance,ratio,FLOW_GATE_SIGMA,GateCheck::AlreadyPassed);ok=accepted&&ok;}
             ok=finishSource(Source::Flow,e.t,ok,numericBefore);
-        }else ok=false;
+            if(ekf.rejectedNumericUpdates!=numericBefore)debug.eventStatus=PosWaitDebug::NumericRejected;
+        }else {ok=false;debug.eventStatus=PosWaitDebug::SourceRejected;}
+        if(ok)debug.eventStatus=PosWaitDebug::Accepted;
+        retainFlowEvent(debug);
         if(ok){
             if(flowGood<5)++flowGood;
             if(flowGood>=5)flowAcquired=true;
@@ -1313,15 +1098,17 @@ void fuse(const Event& e){
         bool vel=false,pos=false;
         if(aligned&&beginSource(Source::GpsVelocity,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
-            vel=pairGate(e,false,false,e.z[7],ratio,xyVelocityGate);out.gpsVelRatio=ratio;
-            if(vel)for(unsigned a=0;a<2;++a){const bool ok=ekf.velocity(a,e.z[3+a],e.z[7],ratio,xyVelocityGate);vel=ok&&vel;}
+            vel=gpsGate(e,false,e.z[7],ratio,xyVelocityGate);out.gpsVelRatio=ratio;
+            // Both axes already passed against the prior. Do not gate again
+            // after the first scalar has changed the other axis via covariance.
+            if(vel)for(unsigned a=0;a<2;++a){const bool ok=ekf.velocity(a,e.z[3+a],e.z[7],ratio,xyVelocityGate,GateCheck::AlreadyPassed);vel=ok&&vel;}
             vel=finishSource(Source::GpsVelocity,e.t,vel,numericBefore);
             if(vel){accepted|=2;gpsVelocityUs=e.t;}
         }else out.gpsVelRatio=NAN;
         if(aligned&&e.positionUpdate&&beginSource(Source::GpsPosition,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
-            pos=pairGate(e,true,false,squareValue(e.hSigma),ratio);out.gpsPosRatio=ratio;
-            if(pos)for(unsigned a=0;a<2;++a){const bool ok=ekf.position(a,e.z[a],squareValue(e.hSigma),ratio);pos=ok&&pos;}
+            pos=gpsGate(e,true,squareValue(e.hSigma),ratio);out.gpsPosRatio=ratio;
+            if(pos)for(unsigned a=0;a<2;++a){const bool ok=ekf.position(a,e.z[a],squareValue(e.hSigma),ratio,GateCheck::AlreadyPassed);pos=ok&&pos;}
             pos=finishSource(Source::GpsPosition,e.t,pos,numericBefore);
             if(pos){accepted|=1;gpsPositionUs=e.t;}
         }else if(e.positionUpdate)out.gpsPosRatio=NAN;
@@ -1354,8 +1141,9 @@ void fuse(const Event& e){
         consumedLat=e.lat;consumedLon=e.lon;consumedNorth=e.north;consumedEast=e.east;
         consumedGpsZM=e.z[2];
         consumedGpsVzMps=e.z[5];
-        if(gpsPositionUs&&gpsVelocityUs&&uint32_t(coreUs-gpsPositionUs)<GPS_POS_VALID_US&&
-           uint32_t(coreUs-gpsVelocityUs)<GPS_VEL_VALID_US&&(pos||vel))out.gpsUs=e.t;
+        // Record actual accepted aid independently; rejecting one channel must
+        // not hide a successful update from the other channel.
+        if(pos||vel)out.gpsUs=e.t;
     }else if(e.kind==GROUND){
         if(beginSource(Source::Ground,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;bool ok=true;
@@ -1375,7 +1163,6 @@ void fuse(const Event& e){
         ekf.rebaseBarometer(e.z[1]);
         if(!ekf.endMeasurement(true))return;
         terrainCandidate=terrainRangeMode=false;rangeMotion.reset();
-        baroAdaptive.reset();
         if(gpsDatum){
             gpsZOffset+=dz;
             for(unsigned j=0;j<eventCount;++j)
@@ -1424,17 +1211,17 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
     const bool freshRange=out.rangeUs&&uint32_t(raw.sampleUs-out.rangeUs)<350000;
     const bool laserFresh=s.mtf.initialized&&s.mtf.rangeHealthy&&s.mtf.rangeQuality>=25&&
         s.mtf.lastRangeUpdateMs&&uint32_t(now-s.mtf.lastRangeUpdateMs)<150&&
-        s.mtf.distanceMm>=20&&s.mtf.distanceMm<=6000;
+        s.mtf.distanceMm>=20&&s.mtf.distanceMm<=RANGE_MAX_DISTANCE_M*1000.0f;
     out.flowHeightValid=laserFresh; // independent of Z and terrain acceptance
     // A previously accepted pair may coast only for the existing FLOW age.
     // No new FLOW fusion is permitted without a qualified laser pair.
     const float flowSlant=laserFresh?s.mtf.distanceMm*.001f:acceptedFlowSlantM;
     const float flowHeight=flowSlant*flowRotation[2][2];
-    out.altitudeSourceFlags=uint8_t((out.altitudeSourceFlags&1U)|(terrainCandidate?2U:0U)|
+    out.altitudeSourceFlags=uint8_t((rangeOwnsHeightAt(coreUs)?1U:0U)|(terrainCandidate?2U:0U)|
         (terrainRangeMode?4U:0U)|(freshRange?8U:0U)|
         ((altitudeDiag.status>>4)==2?16U:0U));
     const bool flowEnvelope=flowSlant>0&&out.flowUs&&uint32_t(raw.sampleUs-out.flowUs)<FLOW_CONTROL_MAX_AGE_US&&
-        flowHeight>=.05f&&flowHeight<=1.85f&&flowRotation[2][2]>.82f;
+        flowHeight>=.05f&&flowHeight<=FLOW_MAX_HEIGHT_M&&flowRotation[2][2]>.82f;
     if(flowAcquired&&!flowEnvelope){flowAcquired=false;flowGood=0;}
     out.flowAcquire=flowGood;
     // A previously acquired source resumes on the next accepted pair;
@@ -1442,10 +1229,25 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
     const bool flowLive=flowAcquired&&flowEnvelope&&flowGood>0&&
         uint32_t(raw.sampleUs-out.flowUs)<FLOW_MEASUREMENT_FRESH_US;
     const bool flowCoast=flowAcquired&&flowEnvelope&&!flowLive;
-    const bool gpsLive=out.headingValid&&out.gpsUs&&gpsPositionUs&&gpsVelocityUs&&
-        uint32_t(raw.sampleUs-gpsPositionUs)<GPS_POS_VALID_US&&
+    const bool gpsPositionLive=out.headingValid&&gpsPositionUs&&
+        uint32_t(raw.sampleUs-gpsPositionUs)<GPS_POS_VALID_US;
+    const bool gpsVelocityLive=out.headingValid&&gpsVelocityUs&&
         uint32_t(raw.sampleUs-gpsVelocityUs)<GPS_VEL_VALID_US;
-    out.xyValid=out.ready&&out.healthy&&(flowLive||flowCoast||gpsLive)&&
+    const bool gpsFullAid=gpsPositionLive&&gpsVelocityLive;
+    const bool gpsAnyAid=gpsPositionLive||gpsVelocityLive;
+    // Start once for a degraded interval. A gap or swapping the remaining GPS
+    // channel must not restart this clock and grant indefinite partial aiding.
+    if(gpsFullAid||flowLive){gpsPartialActive=false;gpsPartialSinceUs=0;}
+    else if(gpsAnyAid&&!gpsPartialActive){gpsPartialActive=true;gpsPartialSinceUs=raw.sampleUs;}
+    const bool gpsPartialAid=gpsAnyAid&&!gpsFullAid&&gpsPartialActive&&
+        uint32_t(raw.sampleUs-gpsPartialSinceUs)<GPS_PARTIAL_AID_MAX_US&&
+        out.positionSigma<GPS_PARTIAL_MAX_POS_SIGMA_M;
+    const bool gpsControlAid=gpsFullAid||gpsPartialAid;
+    const bool predictionCoast=!flowLive&&!gpsFullAid&&(flowCoast||gpsPartialAid);
+    uint32_t horizontalAidUs=(flowLive||flowCoast)?out.flowUs:0;
+    if(gpsPositionLive&&(!horizontalAidUs||newer(gpsPositionUs,horizontalAidUs)))horizontalAidUs=gpsPositionUs;
+    if(gpsVelocityLive&&(!horizontalAidUs||newer(gpsVelocityUs,horizontalAidUs)))horizontalAidUs=gpsVelocityUs;
+    out.xyValid=out.ready&&out.healthy&&(flowLive||flowCoast||gpsControlAid)&&
         isfinite(out.nominal.p[0])&&isfinite(out.nominal.p[1])&&
         isfinite(pv[0])&&isfinite(pv[1])&&isfinite(vv[0])&&isfinite(vv[1])&&
         pv[0]>=0&&pv[1]>=0&&vv[0]>=0&&vv[1]>=0&&
@@ -1472,16 +1274,18 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
     p.imuAccelBiasXCms2=bias[0]*100;p.imuAccelBiasYCms2=-bias[1]*100;
     p.estimatorReady=p.velocityEstimatorInitialized=out.ready&&out.healthy;p.observationValid=out.xyValid;
     using namespace FusionStatus;
-    p.fusionFlags=(p.estimatorReady?READY:0)|(flowLive?FLOW_USED:0)|(gpsLive?GPS_VEL_USED|GPS_POS_USED:0)|
+    p.fusionFlags=(p.estimatorReady?READY:0)|(flowLive?FLOW_USED:0)|
+        (gpsPositionLive?GPS_POS_USED:0)|(gpsVelocityLive?GPS_VEL_USED:0)|
         (headingAligned&&out.consumedGpsSampleUs?GPS_ALIGNED:0)|(out.headingValid?HEADING_VALID:0)|
         (s.altitude.armed?ARMED:0)|(!out.healthy?NUMERIC_FAULT:0);
-    if(!flowLive&&!gpsLive)p.fusionFlags|=PREDICTED;
-    if(!out.xyValid||(flowCoast&&!gpsLive))p.fusionFlags|=CONTROL_COAST;
+    if(!flowLive&&!gpsAnyAid)p.fusionFlags|=PREDICTED;
+    if(!out.xyValid||predictionCoast)p.fusionFlags|=CONTROL_COAST;
     if(!flowAcquired)p.fusionFlags|=FLOW_REACQUIRING;
     p.fusionReasons=(!out.ready?WAIT_INITIALIZATION:0)|(!out.heightValid?ALT_INVALID:0)|
-        (!out.headingValid?HEADING_UNAVAILABLE:0)|(!flowLive&&!flowCoast&&!gpsLive?AID_UNAVAILABLE:0)|
-        (flowCoast&&!gpsLive?PREDICTION_COAST|FLOW_ACQUIRING:0)|
-        (out.velocitySigma>=.5f?UNCERTAINTY_HIGH:0)|(!out.healthy?NUMERIC_INVALID:0);
+        (!out.headingValid?HEADING_UNAVAILABLE:0)|(!flowLive&&!flowCoast&&!gpsControlAid?AID_UNAVAILABLE:0)|
+        (predictionCoast?PREDICTION_COAST:0)|(flowCoast&&!gpsFullAid?FLOW_ACQUIRING:0)|
+        (out.velocitySigma>=.5f||(gpsAnyAid&&!gpsFullAid&&out.positionSigma>=GPS_PARTIAL_MAX_POS_SIGMA_M)?UNCERTAINTY_HIGH:0)|
+        (!out.healthy?NUMERIC_INVALID:0);
     posDiagnostics.velocityAcceptedMs=asMs(gpsVelocityUs,nowUs,now);
     posDiagnostics.positionAcceptedMs=asMs(gpsPositionUs,nowUs,now);
     currentWaitReasons=(!gpsVelocityUs?WAIT_VEL_NEVER:
@@ -1494,7 +1298,7 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
         (!out.flowUs||uint32_t(raw.sampleUs-out.flowUs)>=FLOW_CONTROL_MAX_AGE_US?WAIT_FLOW_AGE:0)|
         (!flowAcquired?WAIT_FLOW_ACQUIRE:0)|
         (!out.ready||!out.healthy?WAIT_ESTIMATOR:0)|
-        (!out.xyValid&&gpsLive?WAIT_XY_OTHER:0);
+        (!out.xyValid&&gpsAnyAid?WAIT_XY_OTHER:0);
     const auto& vh=out.sources[unsigned(Source::GpsVelocity)];
     const auto& ph=out.sources[unsigned(Source::GpsPosition)];
     if(vh.lastAttemptUs&&int32_t(vh.lastAttemptUs-vh.lastAcceptedUs)>0)currentWaitReasons|=WAIT_VEL_REJECTED;
@@ -1511,23 +1315,30 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
     p.fusionGpsAccepted=out.gpsAccepted;p.fusionFlowAcquire=flowGood;p.fusionFlowBlend=flowLive?100:0;
     p.fusionFlowRatio=out.flowRatio;p.fusionGpsPosRatio=out.gpsPosRatio;p.fusionGpsVelRatio=out.gpsVelRatio;
     p.fusionTrackVCms=out.trackVelocity*100;p.fusionTrackPCm=out.trackPosition*100;
-    p.lastObservationUs=flowLive?out.flowUs:gpsLive?out.gpsUs:0;p.debugLastFusionUs=p.lastObservationUs;
+    p.lastObservationUs=horizontalAidUs;p.debugLastFusionUs=p.lastObservationUs;
 }
 }
 void begin(){
-    baroShort.reset();imuVertical.reset();
+    imuVertical.reset();
+    gpsQuality.reset();
+    gpsRest=GpsRestDetector{};
     baroBiasReference.reset();ekf.setBaroBiasLearning(false);
     posDiagnostics=PositionDiagnostics{};currentWaitReasons=waitEventCounter=0;
+    flowDebugInput=PosWaitDebug::Input{};flowDebugEvent={};flowDebugPending=false;
+    flowDebugDrops=flowDebugDropsInFlight=0;
+    flowDebugSequence=waitDebugMs=0;waitDebugAge=UINT16_MAX;
+    controlDebugFlags=controlDebugPhase=waitDebugPhase=waitDebugFlags=0;
     out=Output{};head=count=eventCount=0;lastImu=coreUs=startUs=0;
     frameHeadingDeg=INITIAL_TRUE_HEADING_DEG;headingCandidate=0;headingAligned=INITIAL_HEADING_VALID;
     headingGood=0;lastMagSequence=headingSinceUs=lastHeadingFusionUs=0;
     gpsPositionUs=gpsVelocityUs=gpsVzUs=0;
+    gpsPartialSinceUs=0;gpsPartialActive=false;
     altitudeDiag=AltitudeDiagnostics{};altitudeFusionDiag=AltitudeFusionDiagnostics{};correctionPositionSum=correctionVelocitySum=0;
     correctionStartUs=0;correctionSamples=false;
     lastBaro=lastRange=lastGps=lastGround=lastFlowAttempt=groundQuietSince=0;
     initialized=fault=gpsDatum=wasArmed=baroDatumPending=false;
     predictor=Nominal{};delayedOutput=Snapshot{};
-    rangeTracker=RangeTracker{};baroInput.reset();baroAdaptive.reset();baroMotion.reset();flowMotion.reset();
+    rangeTracker=RangeTracker{};baroInput.reset();
     gpsVzMotion.reset();
     terrainCandidate=terrainRangeMode=false;rangeMotion.reset();
     haveGroundDatum=groundDatumPending=snapGroundOutput=false;
@@ -1538,6 +1349,7 @@ void begin(){
     flowGood=rangeGood=0;flowAcquired=false;acceptedFlowSlantM=0;verticalAcceleration=0;
 }
 const Output& output(){return out;}
+GpsQuality::Status gpsQualityStatus(uint32_t nowUs){return gpsQuality.status(nowUs);}
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics(){return altitudeFusionDiag;}
 AltitudeDiagnostics altitudeDiagnostics(uint32_t nowUs){
     AltitudeDiagnostics d=altitudeDiag;
@@ -1572,6 +1384,32 @@ PositionDiagnostics positionDiagnostics(){return posDiagnostics;}
 void recordPositionWait(uint16_t extraReasons){
     ++waitEventCounter;
     posDiagnostics.waitEventWord=(uint32_t(waitEventCounter)<<16)|uint16_t(currentWaitReasons|extraReasons);
+    waitDebugMs=millis();waitDebugPhase=controlDebugPhase;waitDebugFlags=controlDebugFlags|(flowAcquired?32U:0U);
+    const uint32_t age=out.flowUs?uint32_t(micros()-out.flowUs)/1000U:UINT32_MAX;
+    waitDebugAge=uint16_t(age>65534?65535:age);
+}
+void recordFlowDebugInput(const PosWaitDebug::Input& d){
+    flowDebugInput=d;flowDebugDrops|=d.dropMask;
+}
+void recordPositionRecovery(uint8_t flags,uint8_t phase){controlDebugFlags=flags;controlDebugPhase=phase;}
+void positionWaitDebugQueued(uint32_t sequence){
+    if(sequence==flowDebugEvent.eventSequence)flowDebugPending=false;
+    flowDebugDropsInFlight=0; // new drops during transmission remain in flowDebugDrops
+}
+PosWaitDebug::Snapshot positionWaitDebug(){
+    auto d=flowDebugEvent;const auto& i=flowDebugInput;
+    d.captureMs=millis();d.session=out.session;
+    flowDebugDropsInFlight|=flowDebugDrops;flowDebugDrops=0;
+    d.inputSequence=i.sequence;d.inputReceiptUs=i.receiptUs;d.inputDropMask=flowDebugDropsInFlight|i.dropMask;
+    if(!i.receiptUs||uint32_t(micros()-i.receiptUs)>150000U)d.inputDropMask|=PosWaitDebug::INPUT_STALE;
+    d.rangeMm=i.rangeMm;d.rangeAgeMs=i.rangeAgeMs;d.rangeSkewMs=i.rangeSkewMs;
+    d.quality=i.quality;d.rangeQuality=i.rangeQuality;
+    d.controlFlags=controlDebugFlags|(flowAcquired?32U:0U);d.phase=controlDebugPhase;
+    const auto& h=out.sources[unsigned(Source::Flow)];
+    d.accepted=h.accepted;d.rejected=h.rejected;d.numericRejected=h.numericRejected;
+    d.waitMs=waitDebugMs;d.waitWord=posDiagnostics.waitEventWord;d.waitFlowAgeMs=waitDebugAge;
+    d.waitPhase=waitDebugPhase;d.waitControlFlags=waitDebugFlags;
+    return d;
 }
 bool gpsCoordinates(int32_t& lat,int32_t& lon,float& north,float& east){
     if(!out.consumedGpsSampleUs)return false;
@@ -1586,15 +1424,26 @@ bool gpsCoordinates(GpsCoordinates& result){
     result.gpsVzMps=consumedGpsVzMps;
     return true;
 }
-bool submitFlow(uint32_t t,float forward,float right,float slantM,float rangeNoiseVariance){
-    if(!isfinite(forward)||!isfinite(right)||fabsf(forward)>5||fabsf(right)>5||
-       !isfinite(slantM)||slantM<.02f||slantM>6||
+bool submitFlow(uint32_t t,float forward,float right,float slantM,float rangeNoiseVariance,const PosWaitDebug::Input* debug){
+    if(!isfinite(forward)||!isfinite(right)||fabsf(forward)>FLOW_MAX_RATE_RAD_S||fabsf(right)>FLOW_MAX_RATE_RAD_S||
+       !isfinite(slantM)||slantM<.02f||slantM>RANGE_MAX_DISTANCE_M||
        !isfinite(rangeNoiseVariance)||rangeNoiseVariance<0)return false;
-    Event e;e.kind=FLOW;e.t=t;e.z[0]=forward;e.z[1]=right;e.z[2]=flowGateAt(t);
-    e.z[3]=slantM;e.z[4]=rangeNoiseVariance;return queue(e);
+    Event e;e.kind=FLOW;e.t=t;e.z[0]=forward;e.z[1]=right;
+    e.z[3]=slantM;e.z[4]=rangeNoiseVariance;
+    // Reuse fields otherwise used only by GPS; no increase to the event queue.
+    e.east=UINT16_MAX;e.hAccCm=INT16_MIN;e.north=UINT16_MAX;
+    e.z[2]=e.z[5]=e.z[6]=e.z[7]=INT16_MIN;
+    if(debug){
+        e.sequence=debug->sequence;e.sourceMs=debug->receiptUs;
+        e.fix=debug->quality;e.sats=debug->rangeQuality;
+        e.east=debug->rangeAgeMs;e.hAccCm=debug->rangeSkewMs;e.north=debug->tiltCos10000;
+        e.z[2]=debug->raw[0];e.z[5]=debug->raw[1];
+        e.z[6]=debug->comp[0];e.z[7]=debug->comp[1];
+    }
+    return queue(e);
 }
 void barometerDatumChanged(uint32_t previousSampleMs){
-    baroShort.reset();imuVertical.reset();
+    imuVertical.reset();
     baroBiasReference.reset();ekf.setBaroBiasLearning(false);
     // Recalibration finishes AFTER ARM. The vertical ESKF datum is unchanged;
     // only the barometer reference/bias is rebased. Restart the logging-only
@@ -1602,7 +1451,7 @@ void barometerDatumChanged(uint32_t previousSampleMs){
     // flight. Waiting for the next ARM/ground datum would leave ALT76 as NaN.
     if(initialized&&!fault&&ekf.healthy)
         imuVertical.seed(ekf.x.p[2],ekf.x.v[2],coreUs);
-    baroDatumPending=true;lastBaro=previousSampleMs;baroInput.reset();baroAdaptive.reset();
+    baroDatumPending=true;lastBaro=previousSampleMs;baroInput.reset();
     ekf.barometerDiagnostics=BarometerDiagnostics{};
     altitudeFusionDiag=AltitudeFusionDiagnostics{};
     altitudeDiag.baroSampleUs=0;altitudeDiag.baroIntervalMs=0;altitudeDiag.status=0;
@@ -1628,6 +1477,7 @@ void update(DroneState& s){
         return;
     }
     Imu sample;sample.end=raw.sampleUs;
+    sample.accelClippingMask=raw.accelClippingMask;
     for(unsigned a=0;a<3;++a){sample.g[a]=raw.gyroRadS[a];sample.f[a]=raw.forceMps2[a];}
     out.lastImuDtUs=lastImu?uint32_t(sample.end-lastImu):2000;
     if(out.lastImuDtUs>out.maxImuDtUs)out.maxImuDtUs=out.lastImuDtUs;
@@ -1637,7 +1487,7 @@ void update(DroneState& s){
         const float rate=sqrtf(squareValue(sample.g[0])+squareValue(sample.g[1])+squareValue(sample.g[2]));
         // Recover while motors are DISARMED, independent of the RC switch.
         // A switch held ON must not leave a transient boot fault latched.
-        const bool canRecover=!s.altitude.armed&&sample.dt>=.001f&&
+        const bool canRecover=!s.altitude.armed&&!sample.accelClippingMask&&sample.dt>=.001f&&
             sample.dt<=.010f&&fabsf(norm-9.80665f)<.3f&&rate<.2f;
         if(!canRecover)recoverySince=0;
         else if(!recoverySince)recoverySince=sample.end;
@@ -1653,7 +1503,7 @@ void update(DroneState& s){
             // Never seed a fresh filter with the NaN state that faulted it.
             const bool rangeReady=s.mtf.rangeHealthy&&s.mtf.rangeQuality>=25&&
                 s.mtf.lastRangeUpdateMs&&uint32_t(now-s.mtf.lastRangeUpdateMs)<150&&
-                s.mtf.distanceMm>=20&&s.mtf.distanceMm<=6000;
+                s.mtf.distanceMm>=20&&s.mtf.distanceMm<=RANGE_MAX_DISTANCE_M*1000.0f;
             const float height=rangeReady?s.mtf.distanceMm*.001f*
                 fmaxf(0,sample.f[2]/norm):(isfinite(saved.p[2])?saved.p[2]:0);
             ekf.noise.gyro=GYRO_NOISE;ekf.noise.accel=ACCEL_NOISE;
@@ -1679,7 +1529,7 @@ void update(DroneState& s){
     }
     if(!initialized){
         float norm=sqrtf(squareValue(sample.f[0])+squareValue(sample.f[1])+squareValue(sample.f[2]));
-        if(!isfinite(norm)||fabsf(norm-9.80665f)>.6f)return;
+        if(sample.accelClippingMask||!isfinite(norm)||fabsf(norm-9.80665f)>.6f)return;
         float height=s.mtf.rangeHealthy&&s.mtf.rangeQuality>=25&&uint32_t(now-s.mtf.lastRangeUpdateMs)<150?
             s.mtf.distanceMm*.001f*fmaxf(0,sample.f[2]/norm):0;
         ekf.noise.gyro=GYRO_NOISE;ekf.noise.accel=ACCEL_NOISE;
@@ -1703,8 +1553,6 @@ void update(DroneState& s){
     }
     float correction[3];for(unsigned a=0;a<3;++a)correction[a]=angleCorrection[a]*sample.dt;
     Filter::correctAttitude(predictor,correction);
-    baroMotion.update(s,sample,raw.rollOffsetDeg,raw.pitchOffsetDeg);sample.baroGate=baroMotion.gate;
-    flowMotion.update(s,sample);sample.flowGate=flowMotion.gate;
     gpsVzMotion.update(s,sample,raw.rollOffsetDeg,raw.pitchOffsetDeg);
     sample.gpsVzGate=gpsVzMotion.gate;
     snapshot(sample.output,predictor);history[(head+count)%IMUS]=sample;++count;
@@ -1714,64 +1562,39 @@ void update(DroneState& s){
     const bool liveBaro=baroFresh(s,now);
     const float sourceHeight=qualifiedRange?rangeTracker.height:
         fmaxf(0,predictor.p[2]-predictor.terrain);
-    const float fade=heightFade(s,sourceHeight);
-    const bool rangeOwnsHeight=!terrainCandidate&&qualifiedRange&&out.rangeHeightUs&&
-        uint32_t(sample.end-out.rangeHeightUs)<350000&&fade<1;
-    out.altitudeSourceFlags=uint8_t((out.altitudeSourceFlags&~1U)|
-        ((s.control.positionHoldEnabled&&rangeOwnsHeight)?1U:0U));
     // With no independent vertical reference, terrain + Z + barometer bias
     // have a common unobservable translation. Hold the established plane;
     // allow terrain random walk only while independent GPS Z is live.
     ekf.noise.terrain=haveGroundDatum&&(out.gpsVerticalAccepted&1)&&out.gpsUs&&
         uint32_t(sample.end-out.gpsUs)<600000?TERRAIN_RW:0;
-    if(s.barometer.healthy&&s.barometer.lastUpdateMs&&s.barometer.lastUpdateMs!=lastBaro&&
-        uint32_t(now-s.barometer.lastUpdateMs)<200){
+    // Both drivers timestamp with micros(). Preserve the actual acquisition
+    // epoch, including variable time spent waiting for a background read slot.
+    const int32_t baroAgeUs=int32_t(beginUs-s.barometer.sampleUs);
+    if(liveBaro&&s.barometer.lastUpdateMs!=lastBaro&&baroAgeUs>=0&&baroAgeUs<200000){
         float measurement=0;
         const uint32_t inputInterval=baroInput.primed?
-            uint32_t(s.barometer.lastUpdateMs-baroInput.sampleMs):0;
+            uint32_t(s.barometer.sampleUs-baroInput.sampleUs)/1000U:0;
         const bool usable=baroInput.consume(s.barometer.altitudeFilteredCm*.01f,
-            s.barometer.lastUpdateMs,measurement);
+            s.barometer.sampleUs,measurement);
         lastBaro=s.barometer.lastUpdateMs;
         if(usable){
-            Event e;e.kind=BAROMETER;e.t=beginUs-uint32_t(now-s.barometer.lastUpdateMs)*1000U-BARO_DELAY_US;
-            e.z[0]=measurement;e.z[1]=squareValue(BARO_STD_M);e.z[2]=1;e.z[4]=inputInterval;e.z[5]=baroGateAt(e.t);
+            Event e;e.kind=BAROMETER;e.t=s.barometer.sampleUs-BARO_DELAY_US;
+            e.z[0]=measurement;e.z[1]=squareValue(BARO_STD_M);e.z[2]=1;e.z[4]=inputInterval;
             if(BARO_WIND_COMP_ENABLED)e.z[6]=s.altitude.armed?1.0f:0.0f;
-            e.z[7] = s.altitude.altitudeHoldActive ? 1.0f : 0.0f;
-            if(s.control.positionHoldEnabled&&rangeOwnsHeight){
-                e.z[2]=fade;
-                if(fade>0)e.z[1]/=fade; // old POS 1.8..2.0m information fade
-            }else if(!s.control.positionHoldEnabled){
-                if(sourceHeight<.5f)e.z[1]=fmaxf(e.z[1],.25f);
-                else if(sourceHeight<1){
-                    const float low=fmaxf(e.z[1],.25f),high=e.z[1]*.9f;
-                    e.z[1]=low+(high-low)*(sourceHeight-.5f)/.5f;
-                }
-                if(sourceHeight<1.5f)e.z[3]=.04f*(1-sourceHeight/1.5f);
-            }
-            // }else if(!s.control.positionHoldEnabled){
-            //     const bool laserActive = qualifiedRange && sourceHeight < 1.2f;
-            //     if(!laserActive){
-            //         if(sourceHeight<.5f)e.z[1]=fmaxf(e.z[1],.25f);
-            //         else if(sourceHeight<1){
-            //             const float low=fmaxf(e.z[1],.25f),high=e.z[1]*.9f;
-            //             e.z[1]=low+(high-low)*(sourceHeight-.5f)/.5f;
-            //         }
-            //     }
-            //     if(sourceHeight<1.5f)e.z[3]=.04f*(1-sourceHeight/1.5f);
-            // }
+            // Z source selection happens at delayed fusion using accepted
+            // RANGE evidence; no ALT/POS-specific height fade or R inflation.
             inputStatus(queue(e)?3:6);
         }
     }else if(!baroFresh(s,now)){baroInput.reset();inputStatus(5);}
     if(s.mtf.rangeHealthy&&s.mtf.lastRangeUpdateMs!=lastRange&&s.mtf.rangeQuality>=25&&
         uint32_t(now-s.mtf.lastRangeUpdateMs)<150&&
         rangeTracker.sampleMs==s.mtf.lastRangeUpdateMs){
-        const float weight=1-fade;
-        if(qualifiedRange&&(weight>0||s.altitude.armed||(!liveBaro&&s.control.positionHoldEnabled))){
+        if(qualifiedRange){
             Event e;e.kind=RANGE;e.t=beginUs-uint32_t(now-s.mtf.lastRangeUpdateMs)*1000U-RANGE_DELAY_US;
             e.sourceMs=s.mtf.lastRangeUpdateMs;
             e.z[0]=s.mtf.distanceMm*.001f;
-            e.z[1]=squareValue(RANGE_STD_M)/fmaxf(.02f,weight);
-            e.z[2]=(weight>0||(!liveBaro&&s.control.positionHoldEnabled))?1.0f:0.0f;
+            e.z[1]=squareValue(RANGE_STD_M);
+            e.z[2]=1.0f; // laser Z eligibility is the same in ALT and POS
             e.z[3]=s.altitude.armed?1.0f:0.0f;
             // Raw quality is necessary but cannot pre-confirm a NEW change.
             // RangeMotion starts its own dwell at the first motion discrepancy.
@@ -1781,10 +1604,12 @@ void update(DroneState& s){
         lastRange=s.mtf.lastRangeUpdateMs;
     }
     groundDatumEligible=false;
-    if(!s.altitude.armed&&qualifiedRange&&liveBaro&&fade<1){
+    // Stationary ground datum has a separate near-ground bound. Extending
+    // in-flight laser Z must not turn a high DISARM return into a ground datum.
+    if(!s.altitude.armed&&qualifiedRange&&liveBaro&&sourceHeight<GROUND_DATUM_MAX_HEIGHT_M){
         const float norm=sqrtf(squareValue(sample.f[0])+squareValue(sample.f[1])+squareValue(sample.f[2]));
         const float rate=sqrtf(squareValue(sample.g[0])+squareValue(sample.g[1])+squareValue(sample.g[2]));
-        const bool quiet=fabsf(norm-9.80665f)<.3f&&rate<.08f;
+        const bool quiet=!sample.accelClippingMask&&fabsf(norm-9.80665f)<.3f&&rate<.08f;
         if(!quiet||!groundStableSince||fabsf(sourceHeight-groundStableHeight)>.03f){
             groundStableSince=quiet?sample.end:0;groundStableHeight=sourceHeight;
         }
@@ -1802,7 +1627,17 @@ void update(DroneState& s){
     if(!groundDatumEligible)groundDatumHeld=false;
     if(s.gps.protocol==2&&s.gps.epochValid)posDiagnostics.epochIntervalMs=uint16_t(s.gps.intervalMs>65535?65535:s.gps.intervalMs);
     const auto& gps=s.gps;const auto& nav=HomeReference::state();
+    // Qualification is independent of HOME and runs on distinct receiver
+    // epochs even before a local origin exists. Queued events retain the
+    // quality decision for their own sample, never a later sample's decision.
+    const bool gpsAtRest=gpsRest.update(sample,s.altitude.armed,beginUs);
+    const auto gpsQualityState=gpsQuality.update(gps,s.altitude.armed,beginUs,gpsAtRest);
     if(gps.sequence!=lastGps){
+        // Receipt is captured when the parser completes a valid new NAV-PVT.
+        // Zero is a valid micros() wrap value; protocol/epoch checks establish
+        // validity. Do not reconstruct this clock from rounded milliseconds.
+        const int32_t gpsReceiveAgeUs=int32_t(beginUs-gps.receivedUs);
+        const bool gpsRecent=gpsReceiveAgeUs>=0&&gpsReceiveAgeUs<350000;
         const uint16_t flags=GpsReader::flags(gps,now);
         constexpr uint16_t required=RadioProtocol::GPS_FIX|RadioProtocol::GPS_POSITION|
             RadioProtocol::GPS_ACCURACY|RadioProtocol::GPS_NED_VELOCITY;
@@ -1811,13 +1646,12 @@ void update(DroneState& s){
         // its local coordinates now rather than consuming a mismatched pair.
         // The origin remains the existing fixed origin; HomeReference credits
         // each epoch only once, even when its background slot runs later.
-        if(gps.protocol==2&&gps.epochComplete&&uint32_t(now-gps.lastPvtMs)<350&&
+        if(gps.protocol==2&&gps.epochComplete&&gpsRecent&&
            (flags&required)==required&&(nav.flags&RadioProtocol::NAV_ORIGIN_READY)&&
            nav.positionMs!=gps.positionMs)
             HomeReference::update(s.imu,gps,s.altitude.armed);
-        if((flags&required)==required&&gps.protocol==2&&gps.epochComplete&&gps.fixType>=3&&gps.fixType<=4&&
-            gps.satellites>=6&&gps.positionMs==gps.velocityMs&&uint32_t(now-gps.lastPvtMs)<350&&
-            gps.hAccMm>0&&gps.hAccMm<=5000&&gps.sAccMmS>0&&gps.sAccMmS<=1500&&
+        if(gpsQualityState.usable&&(flags&required)==required&&gps.protocol==2&&gps.epochComplete&&
+            gps.positionMs==gps.velocityMs&&gpsRecent&&
             (nav.flags&RadioProtocol::NAV_ORIGIN_READY)&&(nav.flags&RadioProtocol::NAV_POSITION_VALID)&&
             nav.positionMs==gps.positionMs){
             bool vertical=(flags&RadioProtocol::GPS_ALTITUDE)&&(nav.flags&RadioProtocol::NAV_UP_VALID)&&
@@ -1825,9 +1659,9 @@ void update(DroneState& s){
             if(vertical&&!gpsDatum&&!s.altitude.armed){gpsZOffset=out.nominal.p[2]-nav.upM;gpsDatum=true;}
             const float h=frameHeadingDeg*.01745329252f,c=cosf(h),sn=sinf(h);
             Event e;e.kind=GPS;e.sequence=gps.sequence;
-            e.t=beginUs-uint32_t(now-gps.lastPvtMs)*1000U-GPS_DELAY_US;
+            e.t=gps.receivedUs-GPS_DELAY_US;
             e.gpsVzGate=gpsVzGateAt(e.t);
-            e.sourceMs=gps.lastPvtMs-GPS_DELAY_US/1000U;
+            e.sourceMs=asMs(e.t,beginUs,now);
             e.z[0]=c*nav.northM+sn*nav.eastM;e.z[1]=sn*nav.northM-c*nav.eastM;
             e.z[2]=vertical&&gpsDatum?nav.upM+gpsZOffset:NAN;
             e.z[3]=(c*gps.velN+sn*gps.velE)*.001f;e.z[4]=(sn*gps.velN-c*gps.velE)*.001f;e.z[5]=-gps.velD*.001f;
@@ -1853,13 +1687,13 @@ void update(DroneState& s){
             }
         }
         // Terminal stale inputs need no repeated checks; no accepted GPS age
-        // is renewed here. Genuine GPS loss still disables POS after 600ms.
-        if(uint32_t(now-gps.lastPvtMs)>=350)lastGps=gps.sequence;
+        // is renewed here. Control authority uses accepted per-channel ages.
+        if(!gpsQualityState.usable||gpsReceiveAgeUs>=350000)lastGps=gps.sequence;
     }
     if(!s.altitude.armed){
         const float norm=sqrtf(squareValue(sample.f[0])+squareValue(sample.f[1])+squareValue(sample.f[2]));
         const float rate=sqrtf(squareValue(sample.g[0])+squareValue(sample.g[1])+squareValue(sample.g[2]));
-        if(rate<.08f&&fabsf(norm-9.80665f)<.3f&&aidingSaysStationary(s,now)){
+        if(!sample.accelClippingMask&&rate<.08f&&fabsf(norm-9.80665f)<.3f&&aidingSaysStationary(s,now)){
             if(!groundQuietSince)groundQuietSince=sample.end;
             if(uint32_t(sample.end-groundQuietSince)>=500000&&uint32_t(sample.end-lastGround)>=GROUND_INTERVAL_US){
                 Event e;e.kind=GROUND;e.t=sample.end;for(unsigned a=0;a<3;++a)e.z[a]=sample.f[a];
@@ -1878,7 +1712,6 @@ void update(DroneState& s){
         groundDatumPending=false;
     }
     if (wasArmed != s.altitude.armed) {
-        baroShort.reset();
         baroBiasReference.reset();ekf.setBaroBiasLearning(false);
         rangeMotion.reset();terrainCandidate=terrainRangeMode=false;
         // One ESKF seed per ARM/DISARM transition, at the delayed core epoch.
@@ -1898,6 +1731,7 @@ void update(DroneState& s){
             if(uint32_t(coreUs-events[0].t)<=EKF_PERIOD_US+10000){fuse(events[0]);changed=true;}
             else {
                 if(events[0].kind==GROUND_DATUM)groundDatumPending=false;
+                if(events[0].kind==FLOW){auto d=flowEvent(events[0]);d.eventStatus=PosWaitDebug::TooLate;retainFlowEvent(d);}
                 drop();
             }
             for(unsigned j=1;j<eventCount;++j)events[j-1]=events[j];
@@ -1925,12 +1759,6 @@ void update(DroneState& s){
         rangeMotion.predict(imuPredictionDt,ekf.x.p[2]-zBefore,
                             vzBefore,ekf.x.v[2]-vzBefore);
 
-        if (BARO_SHORT_GUARD_ENABLED && baroShort.active) {
-            baroShort.predict(uint32_t(end - coreUs) * 1e-6f,
-                              ekf.x.p[2] - zBefore,
-                              vzBefore,
-                              ekf.x.v[2] - vzBefore);
-        }
         delayedOutput=history[(head+n-1)%IMUS].output;
         coreUs=end;head=(head+n)%IMUS;count-=n;
         predicted=changed=true;++out.predictCount;

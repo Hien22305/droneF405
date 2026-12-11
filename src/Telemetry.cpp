@@ -616,6 +616,29 @@ bool queuePidConfigAck(const PidTuningState&);
         diagSent=true;lastDiagMs=now;return true;
     }
 
+    PosWaitDebug::Snapshot waitDebugPending{};
+    uint32_t waitDebugLastMs=0,waitDebugSequence=0;
+    uint8_t waitDebugPart=PosWaitDebug::PARTS;
+    bool queuePositionWaitDebug(){
+        const uint32_t now=millis();
+        if(waitDebugPart<PosWaitDebug::PARTS&&uint32_t(now-waitDebugPending.captureMs)>=PosWaitDebug::TRANSFER_MS)
+            waitDebugPart=PosWaitDebug::PARTS;
+        if(waitDebugPart>=PosWaitDebug::PARTS){
+            // Five ACKs at 2 Hz on a good link, 1 Hz on a slower link.
+            if(waitDebugSequence&&uint32_t(now-waitDebugLastMs)<(exchangeRate>=60?500U:1000U))return false;
+            waitDebugPending=NavigationEstimator::positionWaitDebug();
+            waitDebugPending.sequence=++waitDebugSequence;waitDebugLastMs=now;waitDebugPart=0;
+        }
+        PosWaitDebug::Fragment p{};p.magic=PosWaitDebug::MAGIC;
+        p.snapshotId=uint16_t(waitDebugPending.sequence);p.part=waitDebugPart;
+        p.age8Ms=uint8_t((uint32_t(now-waitDebugPending.captureMs)+7)/8);
+        memcpy(p.payload,reinterpret_cast<const uint8_t*>(&waitDebugPending)+24U*waitDebugPart,24);
+        if(!send(1,&p,sizeof(p)))return false;
+        if(++waitDebugPart==PosWaitDebug::PARTS)
+            NavigationEstimator::positionWaitDebugQueued(waitDebugPending.eventSequence);
+        return true;
+    }
+
     RadioProtocol::BaroSurveySnapshot surveyPending{},surveyActive{};
     uint32_t surveySequence=0,surveyBaroMs=0,surveySentSequence=0;
     uint8_t surveyPart=RadioProtocol::BARO_SURVEY_PARTS;
@@ -703,6 +726,7 @@ bool queuePidConfigAck(const PidTuningState&);
         // Reserve a bounded diagnostic slot; fast/raw traffic must not
         // postpone the FLOW rejection/bias snapshot indefinitely.
         if(queueFusionDiag(position))return;
+        if(logProfile==Telemetry::Profile::PositionWaitDebug&&queuePositionWaitDebug())return;
         if(queueFast(imu,mtf,altitude,position))return;
         if(queueRawGps(position))return;
         const uint32_t appliedPeriod=exchangeRate>=60?1000U:2000U;
@@ -747,6 +771,7 @@ bool queuePidConfigAck(const PidTuningState&);
 void Telemetry::begin(AckWriter writer,Profile profile){
     send=writer;
     logProfile=profile;
+    waitDebugPending={};waitDebugLastMs=waitDebugSequence=0;waitDebugPart=PosWaitDebug::PARTS;
     surveyPending={};surveyActive={};surveySequence=surveyBaroMs=surveySentSequence=0;
     surveyPart=RadioProtocol::BARO_SURVEY_PARTS;
     haveQueuedAltitudeLog=false;lastAltitudeLogMs=0;

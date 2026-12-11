@@ -8,6 +8,8 @@ namespace ImuICM20602
         float gyroRadS[3]={},forceMps2[3]={},rollOffsetDeg=0,pitchOffsetDeg=0;
         float gyroCalibrationStdRadS[3]={.001f,.001f,.001f};
         uint32_t sampleUs=0;
+        // Body X/Y/Z bits, detected from raw counts before the software LPF.
+        uint8_t accelClippingMask=0;
     };
     bool rawSample(RawSample&);
     // Read-only navigation projection from the SAME internal quaternion and

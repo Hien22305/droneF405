@@ -11,6 +11,10 @@ struct GpsData {
     uint32_t epochMs = 0, sequence = 0, intervalMs = 0;
     uint32_t positionMs = 0, velocityMs = 0, altitudeMs = 0;
     uint32_t fixMs = 0, dopMs = 0, lastFrameMs = 0, lastPvtMs = 0;
+    // FC micros() at the final checksum byte of the last accepted NAV-PVT.
+    // Software receipt time, not PPS-synchronized measurement time.
+    uint32_t receivedUs = 0;
+    uint32_t pvtDuplicateTotal = 0, pvtTimeRejectTotal = 0, pvtTimeResyncTotal = 0;
     uint32_t frames = 0, checksumErrors = 0, bytes = 0;
     uint16_t hdop100 = 0, pdop100 = 0;
     uint32_t usedMs = 0, viewMs = 0;
@@ -30,6 +34,9 @@ public:
     uint8_t ackClass = 0, ackId = 0;
     bool ackAccepted = false;
     void feed(uint8_t c, uint32_t nowMs);
+    // Runtime reader supplies both clocks; the two-argument API retains ms
+    // precision for portable callers/tests that do not have a micros clock.
+    void feed(uint8_t c, uint32_t nowMs, uint32_t receivedUs);
     void resetStream();
     void expire(uint32_t nowMs);
 private:
@@ -61,7 +68,13 @@ private:
     bool haveGga = false;
     void checksum(uint8_t c);
     void parseNmea(uint32_t nowMs);
-    void parsePvt(uint32_t nowMs);
+    void parsePvt(uint32_t nowMs, uint32_t receivedUs);
+    bool acceptPvtEpoch(uint32_t epoch, uint32_t nowMs);
+    bool havePvtEpoch = false;
+    uint32_t pvtEpochMs = 0;
+    uint32_t candidateEpochMs = 0, candidateFirstEpochMs = 0;
+    uint32_t candidateLastMs = 0, candidateFirstMs = 0;
+    uint8_t candidateEpochCount = 0;
     void parseDop(uint32_t nowMs);
     bool haveUbxDop = false;
     uint16_t ubxHdop100 = 0;

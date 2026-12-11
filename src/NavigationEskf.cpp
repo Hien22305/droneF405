@@ -57,10 +57,10 @@ float Filter::flowObservation(const Nominal& x,unsigned axis,float slantM,float 
     // No direct Z/terrain Jacobian: distance comes from this sensor sample.
     return sign*body[axis]/slantM;
 }
-bool Filter::flowWithRange(unsigned axis,float z,float slantM,float variance,float& ratio,float gateSigma){
+bool Filter::flowWithRange(unsigned axis,float z,float slantM,float variance,float& ratio,float gateSigma,GateCheck gateCheck){
     float h[N];const float predicted=flowObservation(x,axis,slantM,h);
     if(!isfinite(z)||!isfinite(predicted)){ratio=INFINITY;return false;}
-    return scalar(z-predicted,h,variance,gateSigma,ratio);
+    return scalar(z-predicted,h,variance,gateSigma,ratio,nullptr,gateCheck);
 }
 void Filter::rotation(const Nominal& x,float r[3][3]){
     const float a=x.q[0],b=x.q[1],c=x.q[2],d=x.q[3];
@@ -83,6 +83,8 @@ void Filter::reset(const float f[3],float height){
     rejectedNumericUpdates=conditionedPredictions=0;validationFailure=lastRejectedValidation=0;
     measurementOpen=measurementFailed=false;
     baroBiasLearning_=false;
+    accelClippingMask=accelBiasInhibitMask=0;
+    accelMagnitudeEnvelope_=gyroMagnitudeEnvelope_=0;
     barometerDiagnostics=BarometerDiagnostics{};
     predictionAccelerationZ=predictionAccelBiasZ=0;predictionDiagnosticsValid=false;
     float roll=atan2f(f[1],f[2]),pitch=atan2f(-f[0],hypotf(f[1],f[2]));
@@ -116,11 +118,25 @@ void Filter::transformCovariance(){
         float v=0;for(unsigned k=0;k<N;++k)if(transition[j][k]!=0)v+=scratch[i][k]*transition[j][k];
         covariance[i][j]=covariance[j][i]=v;}
 }
-bool Filter::predict(const float gyro[3],const float force[3],float dt){
+void Filter::updateImuProtection(const Nominal& before,const float gyro[3],const float force[3],
+                                 float dt,uint8_t clippingMask){
+    float f[3],w[3];
+    for(unsigned a=0;a<3;++a){f[a]=force[a]-before.ba[a];w[a]=gyro[a]-before.bg[a];}
+    // Fast attack, slow release, as in PX4's IMU bias-learning inhibit logic.
+    const float beta=1-fminf(1,dt/fmaxf(imuProtection.envelopeTauS,.001f));
+    accelMagnitudeEnvelope_=fmaxf(hypotf(hypotf(f[0],f[1]),f[2]),beta*accelMagnitudeEnvelope_);
+    gyroMagnitudeEnvelope_=fmaxf(hypotf(hypotf(w[0],w[1]),w[2]),beta*gyroMagnitudeEnvelope_);
+    accelClippingMask=clippingMask&7U;
+    const bool highMotion=accelMagnitudeEnvelope_>imuProtection.accelLimitMps2||
+                          gyroMagnitudeEnvelope_>imuProtection.gyroLimitRadS;
+    accelBiasInhibitMask=highMotion?7U:accelClippingMask;
+}
+bool Filter::predict(const float gyro[3],const float force[3],float dt,uint8_t clippingMask){
     if(!healthy)return false;
     Nominal before=x;
     predictionAccelBiasZ=x.ba[2];
     if(!propagate(x,gyro,force,dt,&predictionAccelerationZ)){healthy=false;return false;}
+    updateImuProtection(before,gyro,force,dt,clippingMask);
     predictionDiagnosticsValid=true;
     predictCovariance(before,gyro,force,dt);
     healthy=validatePrediction();return healthy;
@@ -129,14 +145,21 @@ bool Filter::predictBatch(const ImuSample* samples,unsigned count){
     if(!healthy||!samples||count==0||count>12)return false;
     Nominal midpoint=x;
     float gyro[3]={},force[3]={},dt=0;
+    uint8_t batchClippingMask=0,batchInhibitMask=0;
     for(unsigned k=0;k<count;++k){
         const auto& s=samples[k];
+        const Nominal before=x;
         predictionAccelBiasZ=x.ba[2];
         if(!propagate(x,s.g,s.f,s.dt,&predictionAccelerationZ)){healthy=false;return false;}
+        // Check each sample: averaging the batch could cancel a brief manoeuvre
+        // or hide a single raw clipping warning between otherwise clean samples.
+        updateImuProtection(before,s.g,s.f,s.dt,s.accelClippingMask);
+        batchClippingMask|=accelClippingMask;batchInhibitMask|=accelBiasInhibitMask;
         dt+=s.dt;
         for(unsigned a=0;a<3;++a){gyro[a]+=s.g[a]*s.dt;force[a]+=s.f[a]*s.dt;}
     }
     if(dt<=0||dt>.025f){healthy=false;return false;}
+    accelClippingMask=batchClippingMask;accelBiasInhibitMask=batchInhibitMask;
     // Covariance is linearised at the batch midpoint. The nominal trajectory
     // above retains all 500Hz rotations/accelerations (no discarded samples).
     float dot=0,norm=0;
@@ -172,7 +195,22 @@ void Filter::predictCovariance(const Nominal& before,const float gyro[3],const f
         covariance[P+i][V+i]+=squareValue(noise.accel)*dt*dt/2;
         covariance[V+i][P+i]=covariance[P+i][V+i];
         covariance[BG+i][BG+i]+=squareValue(noise.gyroBias)*dt;
-        covariance[BA+i][BA+i]+=squareValue(noise.accelBias)*dt;
+        if(!(accelBiasInhibitMask&(1U<<i)))covariance[BA+i][BA+i]+=squareValue(noise.accelBias)*dt;
+    }
+    if(accelClippingMask){
+        // PX4 uses discrete acceleration noise for a clipped delta-velocity
+        // interval. Our Q uses densities: equivalent density^2 = sigma^2*dt,
+        // so Qvv >= sigma^2*dt^2, without changing/reducing baseline noise.
+        const float extra=fmaxf(0,squareValue(imuProtection.clippedAccelStdMps2)*dt-squareValue(noise.accel));
+        for(unsigned i=0;i<3;++i)for(unsigned j=0;j<=i;++j){
+            float density=0;
+            for(unsigned a=0;a<3;++a)if(accelClippingMask&(1U<<a))density+=r[i][a]*r[j][a]*extra;
+            const float qv=density*dt,qp=qv*dt*dt/3,qpv=qv*dt/2;
+            covariance[V+i][V+j]+=qv;covariance[V+j][V+i]=covariance[V+i][V+j];
+            covariance[P+i][P+j]+=qp;covariance[P+j][P+i]=covariance[P+i][P+j];
+            covariance[P+i][V+j]+=qpv;covariance[V+j][P+i]=covariance[P+i][V+j];
+            if(i!=j){covariance[P+j][V+i]+=qpv;covariance[V+i][P+j]=covariance[P+j][V+i];}
+        }
     }
     if(baroBiasLearning_)covariance[BARO][BARO]+=squareValue(noise.baroBias)*dt;
     covariance[TERRAIN][TERRAIN]+=squareValue(noise.terrain)*dt;
@@ -211,23 +249,27 @@ void Filter::inject(const float d[N]){
         covariance[a][b]=covariance[b][a]=scratch[a][b];
 }
 bool Filter::scalar(float residual,const float h[N],float variance,float gate,float& ratio,
-                    BarometerDiagnostics* diagnostics){
+                    BarometerDiagnostics* diagnostics,GateCheck gateCheck){
     if(diagnostics){diagnostics->gainZ=diagnostics->gainVz=diagnostics->gainBias=0;
         diagnostics->innovationVarianceM2=NAN;}
     ratio=INFINITY;if(!healthy||!isfinite(residual)||!isfinite(variance)||variance<=0||gate<=0)return false;
     if(measurementFailed)return false;
+    if(gateCheck==GateCheck::AlreadyPassed&&!measurementOpen)return false;
     float ph[N]={},projected=0;
     for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)ph[i]+=covariance[i][j]*h[j];
     for(unsigned i=0;i<N;++i)projected+=h[i]*ph[i];
     const float s=variance+projected;
     if(!isfinite(s)||s<variance*.99f){++rejectedNumericUpdates;lastRejectedValidation=6;return false;}
     if(diagnostics)diagnostics->innovationVarianceM2=s;
-    ratio=residual*residual/(gate*gate*s);if(!isfinite(ratio)||ratio>1)return false;
+    ratio=residual*residual/(gate*gate*s);
+    if(!isfinite(ratio)||(gateCheck==GateCheck::Required&&ratio>1))return false;
     float dx[N],gain[N];
     for(unsigned i=0;i<N;++i){
         // Mask K BEFORE both dx and Joseph. Suppressing only injection or Q
         // would still let another sensor learn bias through cross covariance.
-        gain[i]=(i==BARO&&!baroBiasLearning_)?0.0f:ph[i]/s;
+        const bool biasInhibited=(i==BARO&&!baroBiasLearning_)||
+            (i>=BA&&i<BA+3&&(accelBiasInhibitMask&(1U<<(i-BA))));
+        gain[i]=biasInhibited?0.0f:ph[i]/s;
         dx[i]=gain[i]*residual;
     }
     saveMeasurement();
@@ -300,12 +342,12 @@ bool Filter::validatePrediction(){
     for(unsigned i=0;i<N;++i)covariance[i][i]=diagonal[i];
     valid();return false;
 }
-bool Filter::position(unsigned a,float value,float variance,float& ratio){
+bool Filter::position(unsigned a,float value,float variance,float& ratio,GateCheck gateCheck){
     if(a>=3)return false;
-    float h[N]={};h[P+a]=1;return scalar(value-x.p[a],h,variance,5,ratio);}
-bool Filter::velocity(unsigned a,float value,float variance,float& ratio,float gateSigma){
+    float h[N]={};h[P+a]=1;return scalar(value-x.p[a],h,variance,5,ratio,nullptr,gateCheck);}
+bool Filter::velocity(unsigned a,float value,float variance,float& ratio,float gateSigma,GateCheck gateCheck){
     if(a>=3||!isfinite(gateSigma)||gateSigma<=0){ratio=INFINITY;return false;}
-    float h[N]={};h[V+a]=1;return scalar(value-x.v[a],h,variance,gateSigma,ratio);}
+    float h[N]={};h[V+a]=1;return scalar(value-x.v[a],h,variance,gateSigma,ratio,nullptr,gateCheck);}
 bool Filter::barometer(float z,float variance,float& ratio,float gateSigma){
     float h[N]={};h[P+2]=h[BARO]=1;
     barometerDiagnostics.appliedVarianceM2=variance;

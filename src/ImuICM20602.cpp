@@ -32,6 +32,17 @@ namespace
 
     constexpr float GYRO_SCALE = 65.5f;   // ±500 dps -> 65.5 LSB/(deg/s)
     constexpr float ACC_SCALE  = 4096.0f; // ±8g -> 4096 LSB/g
+    constexpr int32_t ACC_CLIP_RAW = 32358; // 7.9g, just below the +/-8g rails
+
+    uint8_t accelClippingMask(int16_t ax, int16_t ay, int16_t az)
+    {
+        const int32_t raw[3] = {ax, ay, az};
+        uint8_t mask = 0;
+        for (unsigned axis = 0; axis < 3; ++axis)
+            if (raw[axis] >= ACC_CLIP_RAW || raw[axis] <= -ACC_CLIP_RAW)
+                mask |= uint8_t(1U << axis);
+        return mask;
+    }
 
     // Offset lắp cảm biến cố định.
     float rollMountOffsetDeg=CalibrationConfig::ROLL_MOUNT_OFFSET_DEG;
@@ -342,6 +353,8 @@ void ImuICM20602::update(ImuState& state, bool scheduled)
 
     readImuRaw(axRaw, ayRaw, azRaw, gxRaw, gyRaw, gzRaw);
 
+    // Keep the warning even if the LPF subsequently hides a clipped peak.
+    latest.accelClippingMask = accelClippingMask(axRaw, ayRaw, azRaw);
     const float ax = static_cast<float>(axRaw) / ACC_SCALE;
     const float ay = static_cast<float>(ayRaw) / ACC_SCALE;
     const float az = static_cast<float>(azRaw) / ACC_SCALE;
@@ -380,8 +393,9 @@ void ImuICM20602::update(ImuState& state, bool scheduled)
     latest.gyroRadS[0]=filteredGx*PI/180;latest.gyroRadS[1]=filteredGy*PI/180;latest.gyroRadS[2]=filteredGz*PI/180;
     state.rawHealthy=isfinite(filteredAx)&&isfinite(filteredAy)&&isfinite(filteredAz)&&
         isfinite(filteredGx)&&isfinite(filteredGy)&&isfinite(filteredGz)&&
-        fabsf(filteredGx)<499&&fabsf(filteredGy)<499&&fabsf(filteredGz)<499&&
-        fabsf(filteredAx)<7.9f&&fabsf(filteredAy)<7.9f&&fabsf(filteredAz)<7.9f;
+        fabsf(filteredGx)<499&&fabsf(filteredGy)<499&&fabsf(filteredGz)<499;
+    // Finite accel clipping is carried to the ESKF as degraded input quality,
+    // rather than discarding the sample/time or pretending the peak vanished.
     sampleHealthy=state.rawHealthy;
     // NavigationEstimator publishes attitude health after consuming this sample.
     state.attitudeHealthy=state.healthy=false;

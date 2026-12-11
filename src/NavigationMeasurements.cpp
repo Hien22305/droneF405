@@ -10,6 +10,12 @@ float wrap180(float v){v=fmodf(v+180,360);if(v<0)v+=360;return v-180;}
 constexpr float MIN_POSITION_HEIGHT_CM=5,MAX_POSITION_HEIGHT_CM=230;
 constexpr float MAX_FLOW_MEASUREMENT_AT_1M_CMS=600,MAX_ESTIMATED_VELOCITY_CMS=600;
 constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
+struct FlowTiming {uint32_t startUs=0,endUs=0,centerUs=0;};
+FlowTiming flowTimingAtReceipt(uint32_t receiptUs){
+    const uint32_t endUs=receiptUs-FLOW_END_DELAY_US;
+    return {endUs-FLOW_INTEGRATION_WINDOW_US,endUs,
+        receiptUs-NavigationEstimatorConfig::FLOW_DELAY_US};
+}
     struct GyroHistorySample
     {
         uint32_t timestampUs = 0;
@@ -212,7 +218,7 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
         return false;
     }
     bool computeDelayedGyroAverage(
-        uint32_t flowTimestampUs,
+        const FlowTiming& timing,
         float& pitchDps,
         float& rollDps,
         float& yawDps
@@ -223,11 +229,9 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
             return false;
         }
 
-        const uint32_t endUs =
-            flowTimestampUs - GYRO_COMPENSATION_DELAY_US;
-
-        const uint32_t startUs =
-            endUs - GYRO_COMPENSATION_WINDOW_US;
+        const uint32_t startUs=timing.startUs,endUs=timing.endUs;
+        const uint32_t windowUs=uint32_t(endUs-startUs);
+        if(windowUs==0U)return false;
 
         float startPitch = 0.0f;
         float startRoll = 0.0f;
@@ -304,19 +308,14 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
             0.5f * (previousYaw + endYaw) *
             static_cast<float>(finalSegmentUs);
 
-        if (GYRO_COMPENSATION_WINDOW_US == 0U)
-        {
-            return false;
-        }
-
         pitchDps =
-            pitchArea / static_cast<float>(GYRO_COMPENSATION_WINDOW_US);
+            pitchArea / static_cast<float>(windowUs);
 
         rollDps =
-            rollArea / static_cast<float>(GYRO_COMPENSATION_WINDOW_US);
+            rollArea / static_cast<float>(windowUs);
 
         yawDps =
-            yawArea / static_cast<float>(GYRO_COMPENSATION_WINDOW_US);
+            yawArea / static_cast<float>(windowUs);
 
         return
             isfinite(pitchDps) &&
@@ -325,6 +324,7 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
     }
     bool computeCompensatedFlowVelocityBody(
         const MtfState& mtf,
+        const FlowTiming& timing,
         float flowHeightCm,
         PositionControlState& state,
         float& velocityXBodyCms,
@@ -343,7 +343,7 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
 
         if (
             !computeDelayedGyroAverage(
-                mtf.lastFlowUpdateUs,
+                timing,
                 gyroPitchDps,
                 gyroRollDps,
                 gyroYawDps
@@ -451,13 +451,17 @@ constexpr uint32_t YAW_EXTRAPOLATE_US=3000;
 uint32_t lastImu=0,lastFlow=0,lastFlowTime=0;
 bool flowAllowed=true;
 MtfState flowSample;
+FlowTiming flowSampleTiming;
 bool haveFlowSample=false,pairedRangeValid=false;
 float pairedSlantM=0;
+uint16_t pairedRangeAgeMs=UINT16_MAX;
+int16_t pairedRangeSkewMs=INT16_MIN;
+uint8_t pairedRangeQuality=0;
 // Small raw-laser history for timing only. It never substitutes Kalman Z or
 // terrain and never smooths a range jump across two different surfaces.
 constexpr unsigned RANGE_HISTORY_SIZE=8;
 constexpr uint32_t MAX_FLOW_RANGE_SKEW_US=40000;
-struct RangeSample {uint32_t sampleUs=0,receiptMs=0;float slantM=0;};
+struct RangeSample {uint32_t sampleUs=0,receiptMs=0;float slantM=0;uint8_t quality=0;};
 RangeSample rangeHistory[RANGE_HISTORY_SIZE];
 unsigned rangeHead=0,rangeCount=0;
 uint32_t lastRangeMs=0;
@@ -473,10 +477,11 @@ void rememberRange(const MtfState& m,uint32_t nowUs,uint32_t nowMs){
     sample.sampleUs=nowUs-uint32_t(nowMs-m.lastRangeUpdateMs)*1000U-
         NavigationEstimatorConfig::RANGE_DELAY_US;
     sample.slantM=m.distanceMm*.001f;
+    sample.quality=m.rangeQuality;
     rangeHead=(rangeHead+1)%RANGE_HISTORY_SIZE;
     if(rangeCount<RANGE_HISTORY_SIZE)++rangeCount;
 }
-bool rangeAt(uint32_t stamp,uint32_t nowMs,float& slantM){
+bool rangeAt(uint32_t stamp,uint32_t nowMs,float& slantM,uint16_t& receiptAgeMs,int16_t& skewMs,uint8_t& quality){
     const RangeSample *before=nullptr,*after=nullptr,*nearest=nullptr;
     uint32_t beforeAge=UINT32_MAX,afterAge=UINT32_MAX,bestAge=UINT32_MAX;
     for(unsigned k=0;k<rangeCount;++k){
@@ -491,6 +496,9 @@ bool rangeAt(uint32_t stamp,uint32_t nowMs,float& slantM){
     }
     if(!nearest)return false;
     slantM=nearest->slantM;
+    quality=nearest->quality;
+    receiptAgeMs=uint16_t(nowMs-nearest->receiptMs);
+    skewMs=int16_t(int32_t(nearest->sampleUs-stamp)/1000);
     if(before&&after&&before!=after){
         const uint32_t span=uint32_t(after->sampleUs-before->sampleUs);
         // Same coherence allowance as range qualification. A terrain edge
@@ -499,6 +507,8 @@ bool rangeAt(uint32_t stamp,uint32_t nowMs,float& slantM){
            fabsf(after->slantM-before->slantM)<=.04f+2.5f*span*1e-6f){
             const float u=float(uint32_t(stamp-before->sampleUs))/float(span);
             slantM=before->slantM+(after->slantM-before->slantM)*u;
+            receiptAgeMs=uint16_t(nowMs-before->receiptMs);skewMs=0;
+            quality=before->quality<after->quality?before->quality:after->quality;
         }
     }
     return isfinite(slantM)&&slantM>=.02f&&slantM<=6;
@@ -506,7 +516,10 @@ bool rangeAt(uint32_t stamp,uint32_t nowMs,float& slantM){
 }
 void NavigationMeasurements::begin(){
     clearGyroHistory();lastImu=lastFlow=lastFlowTime=lastRangeMs=0;
+    flowSampleTiming=FlowTiming{};
     rangeHead=rangeCount=0;pairedSlantM=0;
+    pairedRangeAgeMs=UINT16_MAX;pairedRangeSkewMs=INT16_MIN;
+    pairedRangeQuality=0;
     flowAllowed=true;haveFlowSample=pairedRangeValid=false;
 }
 void NavigationMeasurements::update(const ImuState& imu,const MtfState& mtf,PositionControlState& state){
@@ -520,25 +533,50 @@ void NavigationMeasurements::update(const ImuState& imu,const MtfState& mtf,Posi
     rememberRange(mtf,nowUs,nowMs);
     if(!haveFlowSample||mtf.flowSequence!=flowSample.flowSequence){
         flowSample=mtf;haveFlowSample=true;
-        const uint32_t stamp=mtf.lastFlowUpdateUs-NavigationEstimatorConfig::FLOW_DELAY_US;
-        pairedRangeValid=usableRange(mtf,nowMs)&&rangeAt(stamp,nowMs,pairedSlantM);
+        flowSampleTiming=flowTimingAtReceipt(mtf.lastFlowUpdateUs);
+        pairedRangeAgeMs=UINT16_MAX;pairedRangeSkewMs=INT16_MIN;pairedRangeQuality=0;
+        pairedRangeValid=usableRange(mtf,nowMs)&&rangeAt(flowSampleTiming.centerUs,nowMs,pairedSlantM,pairedRangeAgeMs,pairedRangeSkewMs,pairedRangeQuality);
     }
     const auto& sample=flowSample;
     state.flowFresh=sample.initialized&&sample.flowHealthy&&sample.lastFlowUpdateUs&&
         uint32_t(nowUs-sample.lastFlowUpdateUs)<=150000;
     const float slantM=pairedSlantM;
-    const uint32_t stamp=sample.lastFlowUpdateUs-NavigationEstimatorConfig::FLOW_DELAY_US;
+    const uint32_t stamp=flowSampleTiming.centerUs;
+    PosWaitDebug::Input debug;
+    debug.sequence=sample.flowSequence;debug.receiptUs=sample.lastFlowUpdateUs;
+    debug.quality=sample.flowQuality;debug.rangeQuality=pairedRangeValid?pairedRangeQuality:mtf.rangeQuality;
+    debug.rangeMm=pairedRangeValid?uint16_t(lroundf(slantM*1000)):UINT16_MAX;
+    debug.rangeAgeMs=pairedRangeAgeMs;debug.rangeSkewMs=pairedRangeSkewMs;
+    if(!state.flowFresh)debug.dropMask|=PosWaitDebug::INPUT_STALE;
+    if(!pairedRangeValid)debug.dropMask|=PosWaitDebug::RANGE_PAIR;
+    if(sample.flowQuality<25)debug.dropMask|=PosWaitDebug::QUALITY;
+    if(!e.healthy)debug.dropMask|=PosWaitDebug::ESTIMATOR;
     float tiltCos=0;
-    if(!tiltAt(stamp,tiltCos))return;
+    if(!tiltAt(stamp,tiltCos)){
+        debug.dropMask|=PosWaitDebug::ATTITUDE_HISTORY;NavigationEstimator::recordFlowDebugInput(debug);return;
+    }
+    debug.tiltCos10000=uint16_t(lroundf(fmaxf(0,fminf(1,tiltCos))*10000));
     const float height=slantM*tiltCos*100;
     if(height>180||!pairedRangeValid)flowAllowed=false;else if(height<160)flowAllowed=true;
+    if(!flowAllowed||height<5)debug.dropMask|=PosWaitDebug::HEIGHT;
+    if(tiltCos<=.82f)debug.dropMask|=PosWaitDebug::TILT;
+    NavigationEstimator::recordFlowDebugInput(debug);
     if(!state.flowFresh||!flowAllowed||!e.healthy||height<5||tiltCos<=.82f||
        sample.flowQuality<25||sample.flowSequence==lastFlow)return;
     float bx=0,by=0,yawRadS=0;
     // Camera-plane flow is scaled by slant range, not vertical clearance.
-    if(!computeCompensatedFlowVelocityBody(sample,slantM*100,state,bx,by,&yawRadS))return;
+    if(!computeCompensatedFlowVelocityBody(sample,flowSampleTiming,slantM*100,state,bx,by,&yawRadS)){
+        debug.dropMask|=(fabsf(state.rawFlowX)>MAX_FLOW_MEASUREMENT_AT_1M_CMS||
+            fabsf(state.rawFlowY)>MAX_FLOW_MEASUREMENT_AT_1M_CMS)?PosWaitDebug::RAW_LIMIT:PosWaitDebug::GYRO_HISTORY;
+        NavigationEstimator::recordFlowDebugInput(debug);return;
+    }
+    const auto scaled=[](float v)->int16_t{return isfinite(v)&&fabsf(v)<=32767?int16_t(lroundf(v)):INT16_MIN;};
+    debug.raw[0]=scaled(state.rawFlowX);debug.raw[1]=scaled(state.rawFlowY);
+    debug.comp[0]=scaled(state.gyroCompensationX);debug.comp[1]=scaled(state.gyroCompensationY);
     float yaw=0;
-    if(!yawAt(stamp,yaw))return;
+    if(!yawAt(stamp,yaw)){
+        debug.dropMask|=PosWaitDebug::YAW_HISTORY;NavigationEstimator::recordFlowDebugInput(debug);return;
+    }
     const float forward=bx/(slantM*100),right=by/(slantM*100);
     // Shared laser uncertainty is rank-one across X/Y. Its largest-eigenvalue
     // diagonal bound is conservative and keeps the existing scalar pair update.
@@ -547,11 +585,15 @@ void NavigationMeasurements::update(const ImuState& imu,const MtfState& mtf,Posi
     const float relativeRangeSigma=NavigationEstimatorConfig::RANGE_STD_M/slantM;
     const float rangeNoiseVariance=(uncorrectedX*uncorrectedX+uncorrectedY*uncorrectedY)*
         relativeRangeSigma*relativeRangeSigma;
-    const bool queued=NavigationEstimator::submitFlow(stamp,forward,right,slantM,rangeNoiseVariance);
+    const bool queued=NavigationEstimator::submitFlow(stamp,forward,right,slantM,rangeNoiseVariance,&debug);
+    if(!queued)debug.dropMask|=PosWaitDebug::SUBMIT;
+    NavigationEstimator::recordFlowDebugInput(debug);
     lastFlow=sample.flowSequence; // never replay the same observation after a queue rejection
     if(!queued)return;
     float rad=-yaw*PI/180,c=cosf(rad),sn=sinf(rad);
     state.velocityXRawCms=c*bx-sn*by;state.velocityYRawCms=sn*bx+c*by;
+    // Receipt remains the freshness/sequence clock. The queued physical
+    // observation, its attitude and paired range all use centerUs above.
     state.lastFlowProcessedUs=sample.lastFlowUpdateUs;state.lastFlowSequence=sample.flowSequence;
     state.flowDtS=lastFlowTime?uint32_t(sample.lastFlowUpdateUs-lastFlowTime)*1e-6f:0;
     lastFlowTime=sample.lastFlowUpdateUs;lastFlow=sample.flowSequence;
