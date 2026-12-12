@@ -3,8 +3,6 @@
 #include "NavigationEskf.h"
 #include "GpsQuality.h"
 #include "PosWaitDebug.h"
-#include "RadioProtocol.h"
-#include "ImuICM20602.h"
 namespace NavigationEstimator {
 // Per-source counters/timestamps only. No quarantine, rejection-count veto,
 // or recovery probes after sensor-level quality qualification.
@@ -118,14 +116,7 @@ struct GpsCoordinates {
     float northM=0,eastM=0,offsetXCm=0,offsetYCm=0;
 };
 void begin();
-// Observation-only: profile selection never enables/disables drag fusion.
-void setWindLogging(bool enabled);
-const WindTune::Fast& windTuneSnapshot();
-const WindTune::Diag& windTuneDiagnostics();
 void update(DroneState&);
-// Estimator task consumes immutable IMU records, never the live driver cache.
-void update(DroneState&,const ImuICM20602::RawSample&,bool healthy);
-void correctionState(float angleRate[3],double velocitySum[3],double positionSum[3]);
 void recordControlTiming(uint32_t elapsedUs,uint32_t sampleIntervalUs);
 void recordBackgroundTiming(uint32_t elapsedUs,unsigned task);
 const Output& output();

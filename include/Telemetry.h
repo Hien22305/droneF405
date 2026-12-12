@@ -1,40 +1,15 @@
 #pragma once
 #include "DroneState.h"
-#include "NavigationEstimator.h"
-#include "HomeReference.h"
-#include "MotionMonitor.h"
 namespace Telemetry {
-// Frozen by the control owner; the radio task never reads live controller data.
-struct Snapshot {
-    DroneState drone;
-    NavigationEstimator::Output estimate;
-    NavigationEstimator::AltitudeDiagnostics altitude;
-    NavigationEstimator::AltitudeFusionDiagnostics altitudeFusion;
-    NavigationEstimator::PositionDiagnostics position;
-    NavigationEstimator::GpsCoordinates gps;
-    PosWaitDebug::Snapshot wait;
-    WindTune::Fast wind;
-    WindTune::Diag windDiag;
-    HomeReference::State home;
-    MotionMonitor::State motion;
-    RadioProtocol::AltitudeConfigPacket altitudeTuning{};
-    bool haveGps=false,waitValid=false;
-};
-struct Receipts {
-    bool altitudeQueued=false,waitQueued=false;
-    uint32_t altitudeUs=0,waitSequence=0;
-};
 using AckWriter=bool(*)(uint8_t,const void*,uint8_t);
 // All producers live in Telemetry.cpp. RadioLink selects the log wire
 // interpretation; UI/IMU/MOT1 and tuning ACKs are common to both profiles.
-enum class Profile : uint8_t { Position, Altitude, BarometerSurvey, PositionWaitDebug, Wind };
-void captureSnapshot(Snapshot&,const DroneState&,bool captureWait=false,const RadioProtocol::AltitudeConfigPacket* tuning=nullptr); // Estimator owner only.
-void captureBarometer(const Snapshot&); // Radio task only.
-Receipts takeReceipts();
-bool needsWaitSnapshot(); // Radio task only; diagnostic getter consumes counters.
+enum class Profile : uint8_t { Position, Altitude, BarometerSurvey, PositionWaitDebug };
+void captureBarometer(const DroneState&);
 void requestAltitudeAck();
 void begin(AckWriter,Profile profile=Profile::Position);
-Profile profile();
 void requestPidAck();void requestPositionAck();
-void update(const Snapshot&);
+void update(const PowerState&,const ImuState&,const MtfState&,const AltitudeControlState&,
+    const PositionControlState&,const PidTuningState&,const PositionTuningState&,
+    const EscState&,const GpsData&,const MagData&);
 }

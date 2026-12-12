@@ -5,8 +5,8 @@
 #include "AltitudeController.h"
 #include "FlightManager.h"
 #include "AltitudeControlConfig.h"
-#include "NavigationRuntime.h"
-#include "AppTasks.h"
+#include "NavigationEstimator.h"
+#include "BarometerBMP388.h"
 
 namespace
 {
@@ -93,10 +93,10 @@ namespace
                             float dt, uint32_t nowMs)
     {
         if(state.phase==FlightPhase::ArmedRawThrottle&&state.pilotControlEnabled&&
-            !NavigationRuntime::output().heightValid&&state.rawThrottleUs>1200.0f)
+            !NavigationEstimator::output().heightValid&&state.rawThrottleUs>1200.0f)
             state.phase=FlightPhase::AltitudeHold;
         if (state.phase != FlightPhase::AltitudeHold) return false;
-        const bool usableEstimate = NavigationRuntime::output().heightValid;
+        const bool usableEstimate = NavigationEstimator::output().heightValid;
         if (!state.altitudeDegraded && usableEstimate) return false;
         if (!state.altitudeDegraded)
         {
@@ -200,7 +200,7 @@ namespace
         armBaroCalibrationActive = true;
         armBaroCalibrationDone = false;
 
-        AppTasks::startBarometerCalibration();
+        BarometerBMP388::startRecalibration();
     }
 
 }
@@ -260,7 +260,7 @@ void FlightManager::update(
     }
     state.baroAltitudeCm = barometer.altitudeFilteredCm;
 
-    const auto& estimate=NavigationRuntime::output();
+    const auto& estimate=NavigationEstimator::output();
     const bool newImuSample=imu.lastUpdateUs&&imu.lastUpdateUs!=state.lastUpdateUs;
     float dt=state.lastUpdateUs?uint32_t(imu.lastUpdateUs-state.lastUpdateUs)*1e-6f:NOMINAL_DT_S;
     if(dt<MIN_DT_S||dt>MAX_DT_S)dt=NOMINAL_DT_S;
@@ -340,7 +340,7 @@ void FlightManager::update(
         const bool baroReady = barometer.healthy && barometer.lastUpdateMs &&
             uint32_t(nowMs-barometer.lastUpdateMs) < 200;
         if (!isFailsafe && control.armSwitchEnabled && state.armGestureActive &&
-            NavigationRuntime::motorReady() && state.estimatorReady && laserReady && baroReady)
+            NavigationEstimator::motorReady() && state.estimatorReady && laserReady && baroReady)
         {
             if (state.armGestureStartMs == 0) state.armGestureStartMs = nowMs;
             else if (static_cast<uint32_t>(nowMs - state.armGestureStartMs) >= ARM_HOLD_MS) armNow(state);
@@ -369,9 +369,9 @@ void FlightManager::update(
 
     if (armBaroCalibrationActive)
     {
-        if (AppTasks::updateBarometerCalibration(barometer))
+        if (BarometerBMP388::updateRecalibration(barometer))
         {
-            NavigationRuntime::barometerDatumChanged(barometer.lastUpdateMs);
+            NavigationEstimator::barometerDatumChanged(barometer.lastUpdateMs);
             state.baroAltitudeCm=barometer.altitudeFilteredCm;
             state.armReferenceAltitudeCm=state.altitudeEstimateCm;
             if(state.laserHealthy){armLaserReferenceCm=state.laserFilteredCm;armLaserReferenceValid=true;}

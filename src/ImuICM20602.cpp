@@ -90,51 +90,53 @@ namespace
         return output;
     }
 
-    bool ioHealthy=true;
-    constexpr uint32_t SPI_FLAG_TIMEOUT_US=30;
-    // Dedicated SPI2: retain 1 MHz/mode 3 and bound every hardware flag wait.
-    // DWT runs through interrupts, unlike a potentially masked HAL tick.
-    bool waitFlag(uint32_t mask,bool set,uint32_t start,uint32_t budget){
-        while(bool(SPI2->SR&mask)!=set){
-            if(uint32_t(DWT->CYCCNT-start)>=budget)return false;
-        }
-        return true;
+    void writeReg(uint8_t reg, uint8_t value)
+    {
+        spiImu.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE3));
+        digitalWrite(Pins::ICM_CS, LOW);
+        spiImu.transfer(reg & 0x7F);
+        spiImu.transfer(value);
+        digitalWrite(Pins::ICM_CS, HIGH);
+        spiImu.endTransaction();
     }
-    bool exchange(uint8_t reg,const uint8_t* tx,uint8_t* rx,unsigned count){
-        spiImu.beginTransaction(SPISettings(1000000,MSBFIRST,SPI_MODE3));
-        const uint32_t budget=(SystemCoreClock/1000000U)*SPI_FLAG_TIMEOUT_US;
-        digitalWrite(Pins::ICM_CS,LOW);
-        bool ok=true;
-        for(unsigned i=0;i<=count&&ok;++i){
-            const uint8_t byte=i==0?reg:(tx?tx[i-1]:0);
-            ok=waitFlag(SPI_SR_TXE,true,DWT->CYCCNT,budget);
-            if(!ok)break;
-            *reinterpret_cast<volatile uint8_t*>(&SPI2->DR)=byte;
-            ok=waitFlag(SPI_SR_RXNE,true,DWT->CYCCNT,budget);
-            if(!ok)break;
-            const uint8_t received=*reinterpret_cast<volatile uint8_t*>(&SPI2->DR);
-            if(i&&rx)rx[i-1]=received;
-        }
-        if(ok)ok=waitFlag(SPI_SR_BSY,false,DWT->CYCCNT,budget);
-        digitalWrite(Pins::ICM_CS,HIGH);
-        if(!ok){
-            // Discard partial transactions. No fake sample or timestamp.
-            SPI2->CR1&=~SPI_CR1_SPE;
-            const volatile uint32_t discard=SPI2->DR; (void)discard;
-            const volatile uint32_t status=SPI2->SR; (void)status;
-            SPI2->CR1|=SPI_CR1_SPE;
-            ioHealthy=false;
-        }
-        spiImu.endTransaction();return ok;
+
+    uint8_t readReg(uint8_t reg)
+    {
+        spiImu.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE3));
+        digitalWrite(Pins::ICM_CS, LOW);
+        spiImu.transfer(reg | 0x80);
+        const uint8_t value = spiImu.transfer(0x00);
+        digitalWrite(Pins::ICM_CS, HIGH);
+        spiImu.endTransaction();
+        return value;
     }
-    void writeReg(uint8_t reg,uint8_t value){exchange(reg&0x7f,&value,nullptr,1);}
-    uint8_t readReg(uint8_t reg){uint8_t value=0;exchange(reg|0x80,nullptr,&value,1);return value;}
-    bool readImuRaw(int16_t& ax,int16_t& ay,int16_t& az,int16_t& gx,int16_t& gy,int16_t& gz){
+
+    void readImuRaw(
+        int16_t& ax, int16_t& ay, int16_t& az,
+        int16_t& gx, int16_t& gy, int16_t& gz
+    )
+    {
         uint8_t data[14];
-        if(!exchange(REG_ACCEL_XOUT_H|0x80,nullptr,data,sizeof(data)))return false;
-        ax=int16_t((data[0]<<8)|data[1]);ay=int16_t((data[2]<<8)|data[3]);az=int16_t((data[4]<<8)|data[5]);
-        gx=int16_t((data[8]<<8)|data[9]);gy=int16_t((data[10]<<8)|data[11]);gz=int16_t((data[12]<<8)|data[13]);
-        return true;
+
+        spiImu.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE3));
+        digitalWrite(Pins::ICM_CS, LOW);
+        spiImu.transfer(REG_ACCEL_XOUT_H | 0x80);
+
+        for (uint8_t i = 0; i < 14; i++)
+        {
+            data[i] = spiImu.transfer(0x00);
+        }
+
+        digitalWrite(Pins::ICM_CS, HIGH);
+        spiImu.endTransaction();
+
+        ax = static_cast<int16_t>((data[0] << 8) | data[1]);
+        ay = static_cast<int16_t>((data[2] << 8) | data[3]);
+        az = static_cast<int16_t>((data[4] << 8) | data[5]);
+
+        gx = static_cast<int16_t>((data[8] << 8) | data[9]);
+        gy = static_cast<int16_t>((data[10] << 8) | data[11]);
+        gz = static_cast<int16_t>((data[12] << 8) | data[13]);
     }
 
     bool configureImu()
@@ -201,7 +203,7 @@ namespace
             int16_t ax, ay, az;
             int16_t gx, gy, gz;
 
-            if(!readImuRaw(ax,ay,az,gx,gy,gz)){state.initialized=false;return;}
+            readImuRaw(ax, ay, az, gx, gy, gz);
 
             sumGX += gx; sumGY += gy; sumGZ += gz;
             squareGX+=int64_t(gx)*gx;squareGY+=int64_t(gy)*gy;squareGZ+=int64_t(gz)*gz;
@@ -293,9 +295,7 @@ void ImuICM20602::setMountOffsets(
 
 bool ImuICM20602::begin(ImuState& state)
 {
-    sampleHealthy=false;latest=RawSample{};ioHealthy=true;
-    CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
+    sampleHealthy=false;latest=RawSample{};
     state.rawHealthy=state.attitudeHealthy=state.healthy=false;
     pinMode(Pins::ICM_CS, OUTPUT);
     digitalWrite(Pins::ICM_CS, HIGH);
@@ -316,7 +316,6 @@ bool ImuICM20602::begin(ImuState& state)
     }
 
     calibrateGyro(state);
-    if(!ioHealthy){state.initialized=false;return false;}
 
     lastLoopUs = micros();
 
@@ -352,9 +351,7 @@ void ImuICM20602::update(ImuState& state, bool scheduled)
     int16_t axRaw, ayRaw, azRaw;
     int16_t gxRaw, gyRaw, gzRaw;
 
-    if(!readImuRaw(axRaw,ayRaw,azRaw,gxRaw,gyRaw,gzRaw)){
-        sampleHealthy=false;state.rawHealthy=state.attitudeHealthy=state.healthy=false;return;
-    }
+    readImuRaw(axRaw, ayRaw, azRaw, gxRaw, gyRaw, gzRaw);
 
     // Keep the warning even if the LPF subsequently hides a clipped peak.
     latest.accelClippingMask = accelClippingMask(axRaw, ayRaw, azRaw);

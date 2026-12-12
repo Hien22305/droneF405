@@ -42,6 +42,13 @@ namespace
     uint8_t payload[MSP2_MAX_PAYLOAD_SIZE] {};
     uint8_t calculatedCrc = 0;
 
+    uint16_t readU16LE(const uint8_t* data)
+    {
+        return
+            static_cast<uint16_t>(data[0]) |
+            (static_cast<uint16_t>(data[1]) << 8);
+    }
+
     uint32_t readU32LE(const uint8_t* data)
     {
         return
