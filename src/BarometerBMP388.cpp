@@ -40,28 +40,6 @@ namespace
     float par_t1, par_t2, par_t3;
     float par_p1, par_p2, par_p3, par_p4, par_p5, par_p6, par_p7, par_p8, par_p9, par_p10, par_p11;
 
-    // Bộ lọc Hampel
-    constexpr uint8_t HAMPEL_WINDOW = 5;
-    constexpr float HAMPEL_K = 3.0f;
-    constexpr float HAMPEL_MIN_THRESHOLD_HPA = 0.03f;
-
-    // Bộ lọc Butterworth bậc 2
-    constexpr float BW_B0 = 0.0278597661f;
-    constexpr float BW_B1 = 0.0557195322f;
-    constexpr float BW_B2 = 0.0278597661f;
-    constexpr float BW_A1 = -1.4754804436f;
-    constexpr float BW_A2 = 0.5869195081f;
-
-    float hampelBuffer[HAMPEL_WINDOW] = {0};
-    uint8_t hampelIndex = 0;
-    uint8_t hampelCount = 0;
-
-    float bwX1 = 0.0f;
-    float bwX2 = 0.0f;
-    float bwY1 = 0.0f;
-    float bwY2 = 0.0f;
-    bool bwInitialized = false;
-
     bool conversionPending = false;
     uint32_t conversionStartUs = 0;
     uint32_t nextActionUs = 0;
@@ -190,73 +168,6 @@ namespace
 
         float pressPa = po1 + po2 + pd4;
         pressHpa = pressPa / 100.0f; // Pa -> hPa
-    }
-
-    float applyHampel(float input)
-    {
-        hampelBuffer[hampelIndex] = input;
-        hampelIndex = (hampelIndex + 1) % HAMPEL_WINDOW;
-        if (hampelCount < HAMPEL_WINDOW) hampelCount++;
-
-        if (hampelCount < HAMPEL_WINDOW) return input;
-
-        float sorted[HAMPEL_WINDOW];
-        for (uint8_t i = 0; i < HAMPEL_WINDOW; i++) sorted[i] = hampelBuffer[i];
-
-        for (uint8_t i = 0; i < HAMPEL_WINDOW - 1; i++)
-        {
-            for (uint8_t j = i + 1; j < HAMPEL_WINDOW; j++)
-            {
-                if (sorted[i] > sorted[j])
-                {
-                    float temp = sorted[i];
-                    sorted[i] = sorted[j];
-                    sorted[j] = temp;
-                }
-            }
-        }
-
-        float median = sorted[HAMPEL_WINDOW / 2];
-
-        float dev[HAMPEL_WINDOW];
-        for (uint8_t i = 0; i < HAMPEL_WINDOW; i++) dev[i] = fabsf(sorted[i] - median);
-
-        for (uint8_t i = 0; i < HAMPEL_WINDOW - 1; i++)
-        {
-            for (uint8_t j = i + 1; j < HAMPEL_WINDOW; j++)
-            {
-                if (dev[i] > dev[j])
-                {
-                    float temp = dev[i];
-                    dev[i] = dev[j];
-                    dev[j] = temp;
-                }
-            }
-        }
-
-        float mad = dev[HAMPEL_WINDOW / 2];
-        float threshold = HAMPEL_K * 1.4826f * mad;
-        if (threshold < HAMPEL_MIN_THRESHOLD_HPA) threshold = HAMPEL_MIN_THRESHOLD_HPA;
-
-        return (fabsf(input - median) > threshold) ? median : input;
-    }
-
-    float applyButterworth(float input)
-    {
-        if (!bwInitialized)
-        {
-            bwX1 = input; bwX2 = input;
-            bwY1 = input; bwY2 = input;
-            bwInitialized = true;
-            return input;
-        }
-
-        float output = BW_B0 * input + BW_B1 * bwX1 + BW_B2 * bwX2 - BW_A1 * bwY1 - BW_A2 * bwY2;
-
-        bwX2 = bwX1; bwX1 = input;
-        bwY2 = bwY1; bwY1 = output;
-
-        return output;
     }
 
     float pressureToAltitudeCm(float pressureHpa, float groundPressureHpa)
@@ -500,7 +411,6 @@ void BarometerBMP388::update(BarometerState& state)
     state.pressureRawHpa = pressureHpa;
     state.temperatureC = temperatureC;
 
-    // XÓA BỎ HÀM TÍNH TOÁN applyHampel() GÂY TRỄ 400ms
     // Truyền thẳng dữ liệu thô (Raw) vào hệ thống
     state.pressureHampelHpa = state.pressureRawHpa; 
     state.pressureFilteredHpa = state.pressureRawHpa; 

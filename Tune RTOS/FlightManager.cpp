@@ -283,6 +283,7 @@ void FlightManager::update(
     // IMU chết -> Bắt buộc ngắt motor rơi tự do để tránh điên loạn
     if (!imuIsFresh(imu))
     {
+        AppTasks::recordDisarm(AppTasks::CutReason::Imu,state,imu,control,radio);
         forceDisarm(state);
         return;
     }
@@ -294,6 +295,7 @@ void FlightManager::update(
     {
         state.flipFaultLatched = true;
         state.flipArmSwitchReleased = false;
+        AppTasks::recordDisarm(AppTasks::CutReason::Flip,state,imu,control,radio);
         forceDisarm(state);
     }
 
@@ -312,6 +314,7 @@ void FlightManager::update(
         }
         else
         {
+            AppTasks::recordDisarm(AppTasks::CutReason::FlipLatch,state,imu,control,radio);
             forceDisarm(state);
             return;
         }
@@ -321,6 +324,7 @@ void FlightManager::update(
     // Nếu mất sóng (Failsafe) thì phớt lờ nút ARM để chạy tiếp xuống code hạ cánh!
     if (!control.armSwitchEnabled && !isFailsafe)
     {
+        AppTasks::recordDisarm(AppTasks::CutReason::Switch,state,imu,control,radio);
         forceDisarm(state);
         return;
     }
@@ -414,6 +418,7 @@ void FlightManager::update(
         {
              if (state.rawThrottleUs <= 1120.0f && state.relativeAltitudeCm < TAKEOFF_HEIGHT_CM)
              {
+                 AppTasks::recordDisarm(AppTasks::CutReason::RcTakeoff,state,imu,control,radio);
                  forceDisarm(state);
                  return;
              }
@@ -474,6 +479,7 @@ void FlightManager::update(
             }
             else if (static_cast<uint32_t>(nowMs - state.landingStartMs) >= LAND_DISARM_MS) // Confirm ground contact for 0.5 s before DISARM
             {
+                AppTasks::recordDisarm(AppTasks::CutReason::Landed,state,imu,control,radio);
                 forceDisarm(state);
                 return;
             }

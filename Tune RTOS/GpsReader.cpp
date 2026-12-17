@@ -1,16 +1,18 @@
+#include "CcmRam.h"
 #include <Arduino.h>
 #include "GpsReader.h"
 #include "Pins.h"
 #include "AppConfig.h"
 #include "RadioProtocol.h"
 #include <string.h>
+#include <new>
 namespace {
 #if defined(STM32_CORE_VERSION_MAJOR) && STM32_CORE_VERSION_MAJOR >= 3
 Uart gpsSerial(Pins::GPS_RX,Pins::GPS_TX);
 #else
 HardwareSerial gpsSerial(Pins::GPS_RX,Pins::GPS_TX);
 #endif
-GpsParser parser;
+CCM_ZERO GpsParser parser;
 GpsAutoConfig config;
 GpsReader::RawSink rawSink=nullptr;
 enum class PortPhase {Searching,Sending,Draining,Listening,Running};
@@ -87,7 +89,10 @@ void servicePort(uint32_t now,bool allow){
 }
 void GpsReader::setRawSink(RawSink sink){rawSink=sink;}
 void GpsReader::begin(GpsData& state){
-    parser=GpsParser{};state=parser.data;config.begin(millis());
+    // Reinitialize directly in place: no 9 KiB temporary on the UART stack.
+    parser.~GpsParser();
+    ::new (static_cast<void*>(&parser)) GpsParser{};
+    state=parser.data;config.begin(millis());
     currentBaud=38400;phaseMs=lastGoodMs=millis();frameBase=seenFrames=0;
     baudMethod=1;upgradeFinished=false;portPhase=PortPhase::Searching;
     reserveRx(gpsSerial,0);gpsSerial.begin(currentBaud);

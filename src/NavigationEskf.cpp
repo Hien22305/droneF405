@@ -86,6 +86,7 @@ void Filter::reset(const float f[3],float height){
     accelClippingMask=accelBiasInhibitMask=0;
     accelMagnitudeEnvelope_=gyroMagnitudeEnvelope_=0;
     barometerDiagnostics=BarometerDiagnostics{};
+    windDiagnostics=WindDiagnostics{};windActive=false;
     predictionAccelerationZ=predictionAccelBiasZ=0;predictionDiagnosticsValid=false;
     float roll=atan2f(f[1],f[2]),pitch=atan2f(-f[0],hypotf(f[1],f[2]));
     const float cr=cosf(roll*.5f),sr=sinf(roll*.5f),cp=cosf(pitch*.5f),sp=sinf(pitch*.5f);
@@ -93,7 +94,7 @@ void Filter::reset(const float f[3],float height){
     x.p[2]=height;x.baroBias=-height;
     memset(covariance,0,sizeof(covariance));
     for(unsigned i=0;i<N;++i){
-        float sigma=i<3?.08f:i<6?.25f:i<9?.3f:i<12?.01f:i<15?.2f:i==BARO?.3f:.03f;
+        float sigma=i<3?.08f:i<6?.25f:i<9?.3f:i<12?.01f:i<15?.2f:i==BARO?.3f:i==TERRAIN?.03f:1.0f;
         covariance[i][i]=sigma*sigma;
     }
     covariance[2][2]=squareValue(.12f);healthy=valid();
@@ -214,6 +215,8 @@ void Filter::predictCovariance(const Nominal& before,const float gyro[3],const f
     }
     if(baroBiasLearning_)covariance[BARO][BARO]+=squareValue(noise.baroBias)*dt;
     covariance[TERRAIN][TERRAIN]+=squareValue(noise.terrain)*dt;
+    if(windActive)for(unsigned a=0;a<2;++a)
+        covariance[WIND+a][WIND+a]+=squareValue(noise.wind*(1+.5f*fabsf(before.v[2])))*dt;
 }
 void Filter::attitudeError(const Nominal& target,const float referenceQ[4],float error[3]){
     // target * conjugate(reference): left error in the fixed world frame.
@@ -233,11 +236,12 @@ void Filter::inject(const float d[N]){
     rotateQuaternion(x.q,d);
     for(unsigned i=0;i<3;++i){x.p[i]+=d[P+i];x.v[i]+=d[V+i];x.bg[i]+=d[BG+i];x.ba[i]+=d[BA+i];}
     x.baroBias+=d[BARO];x.terrain+=d[TERRAIN];
+    for(unsigned a=0;a<2;++a)x.wind[a]+=d[WIND+a];
     float s[3][3];skew(d,s);
     float j[3][3];
     for(unsigned a=0;a<3;++a)for(unsigned b=0;b<3;++b)j[a][b]=(a==b?1.0f:0.0f)-.5f*s[a][b];
     // Reset Jacobian differs from identity ONLY in the 3x3 attitude block.
-    // Retain every cross covariance without two full 17x17 products.
+    // Retain every cross covariance without two full NxN products.
     for(unsigned a=0;a<3;++a)for(unsigned b=0;b<N;++b){
         scratch[a][b]=0;for(unsigned k=0;k<3;++k)scratch[a][b]+=j[a][k]*covariance[k][b];
     }
@@ -267,7 +271,7 @@ bool Filter::scalar(float residual,const float h[N],float variance,float gate,fl
     for(unsigned i=0;i<N;++i){
         // Mask K BEFORE both dx and Joseph. Suppressing only injection or Q
         // would still let another sensor learn bias through cross covariance.
-        const bool biasInhibited=(i==BARO&&!baroBiasLearning_)||
+        const bool biasInhibited=(i==BARO&&!baroBiasLearning_)||(i>=WIND&&!windActive)||
             (i>=BA&&i<BA+3&&(accelBiasInhibitMask&(1U<<(i-BA))));
         gain[i]=biasInhibited?0.0f:ph[i]/s;
         dx[i]=gain[i]*residual;
@@ -297,7 +301,7 @@ void Filter::saveMeasurement(){
     if(measurementOpen)return;
     savedMeasurementState=x;
     // transition is unused during scalar correction. Reuse this object-owned
-    // matrix for rollback; never allocate another 17x17 matrix on the stack.
+    // matrix for rollback; never allocate another NxN matrix on the stack.
     memcpy(transition,covariance,sizeof(covariance));
 }
 bool Filter::finishMeasurement(bool fullCheck){
@@ -384,11 +388,104 @@ bool Filter::flow(unsigned a,float z,float variance,float& ratio,float gateSigma
 bool Filter::gravity(unsigned a,float z,float variance,float& ratio){
     if(a>2)return false;
     float h[N];float predicted=observation(x,2,a,h);return scalar(z-predicted,h,variance,5,ratio);}
+void Filter::resetWind(float initialStd){
+    if(!isfinite(initialStd)||initialStd<=0)initialStd=1;
+    windActive=false;windDiagnostics=WindDiagnostics{};
+    for(unsigned a=0;a<2;++a){
+        x.wind[a]=0;
+        for(unsigned j=0;j<N;++j)covariance[WIND+a][j]=covariance[j][WIND+a]=0;
+        covariance[WIND+a][WIND+a]=squareValue(initialStd);
+    }
+}
+void Filter::airVelocityBody(const Nominal& state,const float gyro[3],
+                             const float imuPositionBody[3],float velocity[3]){
+    float r[3][3],omega[3];rotation(state,r);
+    for(unsigned a=0;a<3;++a){
+        omega[a]=gyro[a]-state.bg[a];velocity[a]=0;
+        for(unsigned j=0;j<3;++j)
+            velocity[a]+=r[j][a]*(state.v[j]-(j<2?state.wind[j]:0));
+    }
+    // R^T*(v_IMU - wind) - omega x r_IMU = air velocity at body origin.
+    for(unsigned a=0;a<3;++a){const unsigned b=(a+1)%3,c=(a+2)%3;
+        velocity[a]-=omega[b]*imuPositionBody[c]-omega[c]*imuPositionBody[b];}
+}
+float Filter::dragObservation(const Nominal& state,unsigned axis,const DragModel& model,float h[N]){
+    memset(h,0,N*sizeof(float));
+    if(axis>1||!isfinite(model.ballisticX)||!isfinite(model.ballisticY)||
+       !isfinite(model.rotor)||!isfinite(model.airDensity)||model.ballisticX<0||
+       model.ballisticY<0||model.rotor<0||model.airDensity<=0)return NAN;
+    const float bx=model.ballisticX,by=model.ballisticY;
+    const float ballistic=axis==0?bx:by;
+    if(ballistic<=1&&model.rotor<=.001f)return NAN;
+    float r[3][3],u[3]={};rotation(state,r);
+    for(unsigned a=0;a<3;++a)for(unsigned j=0;j<3;++j)
+        u[a]+=r[j][a]*(state.v[j]-(j<2?state.wind[j]:0));
+    const float speed=sqrtf(squareValue(u[0])+squareValue(u[1])+squareValue(u[2]));
+    float invB=ballistic>1?1/ballistic:0,gradInv[3]={};
+    // PX4's body-fixed drag ellipse. Include its directional derivative too.
+    const float horizontal=hypotf(u[0],u[1]);
+    if(bx>1&&by>1&&horizontal>1e-4f){
+        const float scaled=hypotf(u[0]/bx,u[1]/by);
+        invB=scaled/horizontal;
+        if(scaled>1e-8f)for(unsigned a=0;a<2;++a){const float b=a==0?bx:by;
+            gradInv[a]=u[a]/(b*b*scaled*horizontal)-invB*u[a]/squareValue(horizontal);}
+    }
+    const float rho=fmaxf(model.airDensity,.1f);
+    const float momentum=model.rotor*sqrtf(rho/1.225f);
+    float grad[3],su[3][3];skew(u,su);
+    for(unsigned j=0;j<3;++j){
+        const float delta=j==axis?1.0f:0.0f;
+        grad[j]=-.5f*rho*(invB*(delta*speed+(speed>1e-6f?u[axis]*u[j]/speed:0))+
+                           u[axis]*speed*gradInv[j])-momentum*delta;
+    }
+    for(unsigned j=0;j<3;++j)for(unsigned k=0;k<3;++k){
+        h[TH+k]+=grad[j]*su[j][k];h[V+k]+=grad[j]*r[k][j];
+    }
+    h[WIND]=-h[V];h[WIND+1]=-h[V+1];h[BA+axis]=1;
+    return -.5f*rho*invB*u[axis]*speed-momentum*u[axis]+state.ba[axis];
+}
+bool Filter::drag(const float force[2],const DragModel& model,float& ratio){
+    ratio=INFINITY;
+    if(!windActive||!healthy||!force||!isfinite(model.variance)||model.variance<=0||
+       !isfinite(model.gate)||model.gate<=0)return false;
+    const float variance=fmaxf(.5f,model.variance);
+    const bool used[2]={model.ballisticX>1||model.rotor>.001f,
+                        model.ballisticY>1||model.rotor>.001f};
+    if(!used[0]&&!used[1])return false;
+    ratio=0;bool passing=true;
+    // Both marginal gates use the same prior. An outlier never partly fuses.
+    for(unsigned a=0;a<2;++a){
+        windDiagnostics.innovation[a]=windDiagnostics.testRatio[a]=0;
+        windDiagnostics.innovationVariance[a]=variance;
+        if(!used[a])continue;
+        float h[N];const float predicted=dragObservation(x,a,model,h);
+        float s=variance;
+        for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)s+=h[i]*covariance[i][j]*h[j];
+        const float residual=force[a]-predicted;
+        const float test=residual*residual/(model.gate*model.gate*s);
+        windDiagnostics.innovation[a]=residual;windDiagnostics.innovationVariance[a]=s;
+        windDiagnostics.testRatio[a]=test;
+        passing&=isfinite(force[a])&&isfinite(predicted)&&isfinite(s)&&s>=variance*.99f&&
+            isfinite(test)&&test<=1;
+        ratio=fmaxf(ratio,isfinite(test)?test:INFINITY);
+    }
+    if(!passing){++windDiagnostics.rejected;return false;}
+    if(!beginMeasurement())return false;
+    bool ok=true;
+    for(unsigned a=0;a<2&&ok;++a)if(used[a]){
+        float h[N],ignored;const float predicted=dragObservation(x,a,model,h);
+        ok=scalar(force[a]-predicted,h,variance,model.gate,ignored,nullptr,GateCheck::AlreadyPassed);
+    }
+    ok=endMeasurement(ok);
+    if(ok)++windDiagnostics.accepted;else ++windDiagnostics.rejected;
+    return ok;
+}
 bool Filter::valid(bool checkPsd)const{
     validationFailure=0;
     const auto invalid=[this](uint8_t reason){validationFailure=reason;return false;};
     float norm=0;for(float v:x.q){if(!isfinite(v))return invalid(1);norm+=v*v;}
     if(fabsf(norm-1)>.01f||!isfinite(x.baroBias)||!isfinite(x.terrain))return invalid(1);
+    for(float w:x.wind)if(!isfinite(w)||fabsf(w)>100)return invalid(2);
     for(unsigned i=0;i<3;++i)if(!isfinite(x.p[i])||!isfinite(x.v[i])||!isfinite(x.bg[i])||!isfinite(x.ba[i])||
         fabsf(x.bg[i])>.35f||fabsf(x.ba[i])>5)return invalid(2);
     // Finite uncertainty growth is an aiding/control-validity issue, not a

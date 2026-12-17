@@ -121,51 +121,6 @@ void EscDshot::setMotorMicroseconds(
     }
 }
 
-void EscDshot::updateThrottle(
-    const ControlState& control,
-    const RadioState& radio,
-    EscState& esc
-)
-{
-    if (!esc.initialized)
-    {
-        return;
-    }
-
-    if (!radio.linkActive)
-    {
-        stopAll(esc);
-        return;
-    }
-
-    esc.throttleGimbal =
-        constrain(
-            static_cast<int>(
-                control.throttleCommand
-            ),
-            0,
-            1000
-        );
-
-    esc.escThrottle =
-        1000 +
-        esc.throttleGimbal;
-
-    esc.normalizedThrottle =
-        static_cast<float>(
-            esc.throttleGimbal
-        ) /
-        1000.0f;
-
-    setMotorMicroseconds(
-        esc,
-        esc.escThrottle,
-        esc.escThrottle,
-        esc.escThrottle,
-        esc.escThrottle
-    );
-}
-
 void EscDshot::updateOutput(EscState& state)
 {
     if (!state.initialized)

@@ -22,12 +22,52 @@ LOCAL_TIMEZONE = timezone(timedelta(hours=7))
 
 # Each slash-separated item gets its own column; all time units are explicit.
 GROUPS = {
+    "cut": ("disarm_count", "disarm_time_ms", "disarm_reason", "disarm_phase",
+            "disarm_flags", "disarm_imu_age_us", "disarm_report_age_us",
+            "disarm_fault_mask", "disarm_rejects_total", "disarm_rc_age_ms"),
+    # Transfers confirmed on time by the IRQ despite a Wire timeout.
+    "i2cDone": ("bmp_confirmed_on_time", "mag_confirmed_on_time",
+                "i2c_confirmed_irq_max_us", "i2c_confirmed_return_max_us"),
+    # Bits are 1 << STM32duino i2c_status_e: 2 too long, 4/8 NACK,
+    # 16 generic error, 32 timeout, 64 busy. Only present on failure.
+    "i2c": ("i2c_bmp_status_mask", "i2c_mag_status_mask", "i2c_write_failures",
+            "i2c_read_failures", "i2c_failure_max_us", "i2c_hal_error_mask"),
+    "slot": ("nav_max_us", "cycle_before_log_max_us", "missed_release_windows"),
+    "imuErr": ("imu_no_new_sample", "imu_rejected_sample", "nav_fault_mask_seen"),
+    "over": ("work_over_2ms",),
+    "pidGap": ("pid_updates", "pid_sample_gap_max_us", "pid_sample_gaps_over_6ms"),
+    "pos": ("pos_requested", "pos_active"),
+    "rcMax": ("rc_window_peak_ms",),
+    # Failure bits 1/2 late first poll/late after busy, 4/8/16/32 I2C
+    # drain/trigger/status/data, 64/128 invalid compensation/altitude.
+    # Reset-only bits 256 stale, 512 no sample, 1024 unhealthy without cause.
+    "bmp": ("bmp_age_ms", "bmp_service_gap_max_us", "bmp_poll_elapsed_max_us",
+            "bmp_not_ready_total", "bmp_failure_mask_window"),
+    "bReset": ("bmp_arm_resets_window", "bmp_reset_reason_mask", "bmp_reset_age_max_ms"),
+    "poll": ("radio_task_max_gap_us", "radio_service_max_gap_us"),
+    "rc": ("rc_link_active", "rc_age_ms", "rc_max_age_ms", "rc_sequence"),
+    "gate": ("arm_block_now", "arm_block_seen", "gesture_axes_seen", "est_block_seen"),
+    "hold": ("gesture_peak_ms", "gesture_resets", "gesture_resets_total",
+             "gesture_reset_block_mask", "gesture_reset_axes_mask"),
     "n": ("window_samples",),
     "win": ("window_us",),
     "dt": ("dt_min_us", "dt_max_us"),
     "workMax": ("work_max_us",),
     "late": ("late_cycles",),
+    "acq": ("imu_produced", "imu_acquisition_gap_max_us", "imu_acquisition_max_us"),
+    "fifo": ("imu_received", "imu_fifo_peak", "imu_dequeue_age_max_us",
+             "imu_stale", "imu_wait_timeouts", "eskf_backlog_yields"),
+    "navWall": ("nav_elapsed_total_us",),
+    # DWT cycles per thousand, including IRQs charged to the interrupted task.
+    "taskPm": ("rate_incl_irq_permille", "eskf_incl_irq_permille", "radio_incl_irq_permille",
+               "uart_incl_irq_permille", "i2c_incl_irq_permille", "idle_incl_irq_permille"),
+    "cmdGap": ("output_call_gap_min_us", "output_call_gap_max_us",
+               "output_call_late", "sample_to_output_max_us"),
+    "pred": ("predictor_max_us", "report_age_window_max_us",
+             "aligned_total", "replayed_samples_total", "alignment_rejects_total"),
+    "align": ("align_peak_mdeg", "align_peak_mmps", "align_peak_mm", "eskf_lag_max_us"),
     "imuDrop": ("imu_dropped_total",),
+    "mem": ("stack_idle_words", "sram_uncommitted_bytes", "memory_sample_age_ms"),
     "stackW": ("stack_rate_words", "stack_eskf_words", "stack_radio_words",
                "stack_uart_words", "stack_i2c_words"),
     "io": ("i2c_cycles_total", "uart_cycles_total", "eskf_samples_total"),

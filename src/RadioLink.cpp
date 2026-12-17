@@ -14,6 +14,7 @@
 namespace
 {
     RF24 radio(Pins::NRF_CE, Pins::NRF_CSN);
+    RadioLink::Diagnostics ackDiagnostics;
 
     // Must match the controller RadioLink.cpp. Reuse the RC reserved word;
     // preserve all protocol headers, payload sizes and ACK telemetry slots.
@@ -155,6 +156,11 @@ namespace
     }
     void updatePacketStatistics(uint32_t sequence, RadioState& state)
     {
+        const uint32_t now=millis();
+        if(ackDiagnostics.rcPackets)
+            ackDiagnostics.rcMaxGapMs=max(ackDiagnostics.rcMaxGapMs,uint32_t(now-ackDiagnostics.rcLastMs));
+        ackDiagnostics.rcLastMs=now;
+        ++ackDiagnostics.rcPackets;
         state.packetsThisSecond++;
         if (!state.haveSequence)
         {
@@ -170,25 +176,13 @@ namespace
         }
         state.lastSequence = sequence;
     }
-    void receivePackets(
-        ControlState& control,
-        ImuTuningState& imuTuning,
-        PidTuningState& pidTuning,
-    PositionTuningState& positionTuning,
-        RadioState& state,
-        const PowerState& power,
-        const ImuState& imu,
-        const MtfState& mtf,
-        const AltitudeControlState& altitude,
-        const PositionControlState& position,
-        const EscState& esc,
-        const GpsData& gps,
-        const MagData& mag
-    )
+    void receivePackets(AppMessages::RadioInput& input,const AltitudeControlState& altitude)
     {
+        auto& control=input.control;auto& imuTuning=input.imuTuning;auto& state=input.radio;
+        input.tuningCount=0;input.exchanges=0;
         uint8_t validPackets = 0;
 
-        uint8_t budget=6;
+        uint8_t budget=AppMessages::RADIO_PACKET_BUDGET;
         while (budget-- && radio.available())
         {
             const uint8_t payloadSize = radio.getDynamicPayloadSize();
@@ -234,7 +228,8 @@ namespace
                     RadioProtocol::PidConfigPacket p {};
                     memcpy(&p, raw, sizeof(p));
                     if (!altitude.armed && !control.armSwitchEnabled) {
-                        ParameterManager::applyPidPacket(p,pidTuning);Telemetry::requestPidAck();++validPackets;
+                        auto& request=input.tuning[input.tuningCount++];
+                        request.kind=AppMessages::TuningKind::Pid;request.packet.pid=p;++validPackets;
                     }
                 }
                 else if (magic == RadioProtocol::POSITION_CONFIG_MAGIC)
@@ -242,9 +237,10 @@ namespace
                     RadioProtocol::PositionConfigPacket p {};
                     memcpy(&p, raw, sizeof(p));
                     if (!altitude.armed && !control.armSwitchEnabled &&
-                        ParameterManager::applyPositionPacket(p, positionTuning))
+                        ParameterManager::validPositionPacket(p))
                     {
-                        Telemetry::requestPositionAck();
+                        auto& request=input.tuning[input.tuningCount++];
+                        request.kind=AppMessages::TuningKind::Position;request.packet.position=p;
                         ++validPackets;
                     }
                 }
@@ -255,9 +251,10 @@ namespace
                     // Apply and acknowledge only a validated packet while
                     // disarmed with the physical arm switch disabled.
                     if (!altitude.armed && !control.armSwitchEnabled &&
-                        ParameterManager::applyAltitudePacket(p))
+                        ParameterManager::validAltitudePacket(p))
                     {
-                        Telemetry::requestAltitudeAck();
+                        auto& request=input.tuning[input.tuningCount++];
+                        request.kind=AppMessages::TuningKind::Altitude;request.packet.altitude=p;
                         ++validPackets;
                     }
                 }
@@ -275,8 +272,7 @@ namespace
             state.linkActive = true;
             // One scheduling opportunity per valid packet, not per drain
             // batch. NRF FIFO is three deep; the receive budget remains six.
-            for(uint8_t n=0;n<validPackets;++n)
-                Telemetry::update(power,imu,mtf,altitude,position,pidTuning,positionTuning,esc,gps,mag);
+            input.exchanges=validPackets; // Encoded only after control commits tuning.
         }
     }
     void updateLinkStatus(ControlState& control, RadioState& state)
@@ -300,6 +296,7 @@ namespace
 }
 bool RadioLink::begin(RadioState& state)
 {
+    ackDiagnostics={};
 
     SPI.setMOSI(Pins::NRF_MOSI);
     SPI.setMISO(Pins::NRF_MISO);
@@ -324,8 +321,23 @@ bool RadioLink::begin(RadioState& state)
     radio.startListening();
 
     Telemetry::begin([](uint8_t pipe,const void* data,uint8_t len)->bool{
-        return radio.writeAckPayload(pipe,data,len);
-    },Telemetry::Profile::PositionWaitDebug);
+        ++ackDiagnostics.ackAttempts;
+        const bool queued=radio.writeAckPayload(pipe,data,len);
+        if(queued){
+            ++ackDiagnostics.ackQueued;
+            if(len==sizeof(RadioProtocol::UiTelemetryPacket)){
+                uint32_t magic=0;memcpy(&magic,data,sizeof(magic));
+                if(magic==RadioProtocol::UI_TELEMETRY_MAGIC){
+                    RadioProtocol::UiTelemetryPacket ui{};memcpy(&ui,data,sizeof(ui));
+                    const uint32_t now=millis();
+                    if(ackDiagnostics.uiQueued)
+                        ackDiagnostics.uiMaxGapMs=max(ackDiagnostics.uiMaxGapMs,uint32_t(now-ackDiagnostics.uiLastMs));
+                    ackDiagnostics.uiLastMs=now;++ackDiagnostics.uiQueued;ackDiagnostics.uiFlags=ui.flags;
+                }
+            }
+        }
+        return queued;
+    },Telemetry::Profile::PositionWaitDebug); // POS tune + WAIT/FLOW debug: 120 UDP fields.
 
     state.initialized = true;
     state.linkActive = false;
@@ -339,42 +351,17 @@ bool RadioLink::begin(RadioState& state)
     resetPowerWindow(powerLastRcMs);
     return true;
 }
+const RadioLink::Diagnostics& RadioLink::diagnostics(){return ackDiagnostics;}
 
-void RadioLink::update(
-    ControlState& control,
-    ImuTuningState& imuTuning,
-    PidTuningState& pidTuning,
-    PositionTuningState& positionTuning,
-    RadioState& state,
-    const PowerState& power,
-    const ImuState& imu,
-    const MtfState& mtf,
-    const AltitudeControlState& altitude,
-    const PositionControlState& position,
-    const EscState& esc,
-        const GpsData& gps,
-        const MagData& mag
-)
+void RadioLink::poll(AppMessages::RadioInput& input,const AltitudeControlState& altitude)
 {
-    if (!state.initialized) return;
+    input.tuningCount=0;input.exchanges=0;
+    if (!input.radio.initialized) return;
     updatePowerSilence(millis());
-    receivePackets(
-        control,
-        imuTuning,
-        pidTuning,
-        positionTuning,
-        state,
-        power,
-        imu,
-        mtf,
-        altitude,
-        position,
-        esc,
-        gps,
-        mag
-    );
+    receivePackets(input,altitude);
     applyPendingPower(altitude.armed, millis());
-    updateLinkStatus(control, state);
-    updatePacketRate(state);
+    updateLinkStatus(input.control,input.radio);
+    updatePacketRate(input.radio);
+    ackDiagnostics.rcLost=input.radio.lostPacketsTotal;
+    ackDiagnostics.powerLevel=powerLevel;ackDiagnostics.powerTarget=powerTargetLevel;
 }
-

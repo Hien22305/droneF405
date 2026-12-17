@@ -64,6 +64,22 @@ constexpr float BARO_STD_M=0.25f, RANGE_STD_M=.02f; //std.2 .189  .02
 // Fixed barometer innovation gate (standard deviations); no motion scheduling
 // or innovation-dependent R inflation. Bias uncertainty is already in H*P*H'.
 constexpr float BARO_GATE_SIGMA=5.0f;
+// PX4 parameter defaults (not the internal common.h fallback values).
+// Enabled here to exercise wind estimation; PX4 DRAG_CTRL itself defaults off.
+// B/M and PCOEF must be fitted for this airframe before trusting compensation.
+constexpr bool DRAG_FUSION_ENABLED=true;
+constexpr float DRAG_BCOEF_X=100,DRAG_BCOEF_Y=100,DRAG_MCOEF=.15f;
+constexpr float DRAG_NOISE_VARIANCE=2.5f,DRAG_GATE_SIGMA=5;
+constexpr float WIND_NSD=.05f,WIND_INITIAL_STD_MPS=1;
+// Local qualification/timing for this FC, not PX4 parameter defaults.
+constexpr unsigned DRAG_INTERVAL_US=50000,WIND_CONFIRM_US=1000000,WIND_TIMEOUT_US=500000;
+constexpr float DRAG_MIN_HEIGHT_M=.3f,WIND_MAX_STD_MPS=2;
+constexpr float BARO_AIRSPEED_MAX_MPS=20;
+// Order: forward, backward, right, left, vertical. Signed pressure-error ratios.
+// Zero deliberately leaves Baro uncompensated until an independent log fit.
+constexpr float BARO_PCOEF[5]={0,0,0,0,0};
+// Sensor RH body axes (X forward, Y left, Z up), metres from body origin.
+constexpr float IMU_POSITION_BODY_M[3]={0,0,0};
 // Relative laser motion is checked against a short, measurement-free IMU
 // prediction. Absolute Z/range disagreement alone NEVER identifies terrain.
 constexpr float TERRAIN_STEP_M=.12f;
@@ -126,6 +142,12 @@ static_assert(MAX_SCALAR_UPDATES_PER_TICK>=6,"GPS and ground updates require six
 static_assert(INITIAL_TRUE_HEADING_DEG>=0&&INITIAL_TRUE_HEADING_DEG<360,"Initial heading must be in [0,360)");
 static_assert(GYRO_NOISE>0&&ACCEL_NOISE>0&&RANGE_STD_M>0&&BARO_STD_M>0,"Noise standard deviations must be positive");
 static_assert(BARO_GATE_SIGMA>=1.0f,"Barometer gate must be at least one sigma");
+static_assert(DRAG_BCOEF_X>=0&&DRAG_BCOEF_Y>=0&&DRAG_MCOEF>=0,"Invalid drag coefficients");
+static_assert(DRAG_NOISE_VARIANCE>=.5f&&DRAG_GATE_SIGMA>0,"Invalid drag noise/gate");
+static_assert(WIND_NSD>=0&&WIND_INITIAL_STD_MPS>0&&WIND_MAX_STD_MPS>0,"Invalid wind uncertainty");
+static_assert(DRAG_INTERVAL_US>=10000&&DRAG_INTERVAL_US<FUSION_LAG_US&&
+    WIND_CONFIRM_US>=DRAG_INTERVAL_US&&WIND_TIMEOUT_US>DRAG_INTERVAL_US,"Invalid drag timing");
+static_assert(BARO_AIRSPEED_MAX_MPS>=5&&BARO_AIRSPEED_MAX_MPS<=50,"Invalid baro airspeed cap");
 static_assert(GPS_XY_VEL_GATE_SIGMA>0&&GPS_XY_VEL_GATE_SIGMA<=5,"Invalid GPS XY velocity gate");
 static_assert(GPS_PARTIAL_AID_MAX_US>0&&GPS_PARTIAL_AID_MAX_US<10000000,"Invalid partial GPS aiding duration");
 static_assert(GPS_PARTIAL_MAX_POS_SIGMA_M>0,"Invalid partial GPS position uncertainty limit");

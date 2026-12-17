@@ -4,6 +4,12 @@
 
 namespace ImuICM20602
 {
+    struct Diagnostics {
+        uint32_t timeouts=0,lastStatus=0,lastControl=0;
+        uint8_t who=0,initStage=0,lastWait=0;
+    };
+    // Rate task owns the driver. Copy these values into FlightState for readers.
+    const Diagnostics& diagnostics();
     struct RawSample {
         float gyroRadS[3]={},forceMps2[3]={},rollOffsetDeg=0,pitchOffsetDeg=0;
         float gyroCalibrationStdRadS[3]={.001f,.001f,.001f};

@@ -10,13 +10,18 @@ namespace {
     }
 }
 namespace ParameterManager {
-    bool applyAltitudePacket(const RadioProtocol::AltitudeConfigPacket& p)
+    bool validAltitudePacket(const RadioProtocol::AltitudeConfigPacket& p)
     {
         if(p.magic!=RadioProtocol::ALT_CONFIG_MAGIC||!p.revision)return false;
         const float values[]={p.kpPos,p.kpVel,p.kiVel,p.kdVel,p.piScale,p.dScale};
         const float maxima[]={15,20,50,5,2,4};
         for(unsigned i=0;i<6;++i)
             if(!isfinite(values[i])||values[i]<0||values[i]>maxima[i])return false;
+        return true;
+    }
+    bool applyAltitudePacket(const RadioProtocol::AltitudeConfigPacket& p)
+    {
+        if(!validAltitudePacket(p))return false;
         AltitudeController::setTuning(p);
         return true;
     }
@@ -41,14 +46,18 @@ namespace ParameterManager {
         pid.revision = packet.revision;
         pid.received = true;
     }
-    bool applyPositionPacket(const RadioProtocol::PositionConfigPacket& p,
-                             PositionTuningState& tuning)
+    bool validPositionPacket(const RadioProtocol::PositionConfigPacket& p)
     {
         const float values[] = {p.Kp_Pos_XY, p.Kp_Vel_XY, p.Kp_Pilot_Vel_XY,
                                 p.Ki_Vel_XY, p.Kd_Vel_XY, p.K_BRAKE_XY};
         for (float value : values)
             if (!isfinite(value) || value < 0.0f || value > 10.0f) return false;
-
+        return true;
+    }
+    bool applyPositionPacket(const RadioProtocol::PositionConfigPacket& p,
+                             PositionTuningState& tuning)
+    {
+        if(!validPositionPacket(p))return false;
         tuning.Kp_Pos_XY = p.Kp_Pos_XY;
         tuning.Kp_Vel_XY = p.Kp_Vel_XY;
         tuning.Kp_Pilot_Vel_XY = p.Kp_Pilot_Vel_XY;

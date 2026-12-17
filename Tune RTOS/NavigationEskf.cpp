@@ -1,6 +1,10 @@
 #include "NavigationEskf.h"
 #include <math.h>
 #include <string.h>
+// Local speed optimization only. Preserve IEEE finite checks and operation order.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("O3","no-math-errno")
+#endif
 namespace NavigationEskf {
 namespace {
 constexpr float G=9.80665f;
@@ -115,9 +119,17 @@ void Filter::transformCovariance(){
     for(unsigned i=0;i<N;++i)for(unsigned k=0;k<N;++k){
         const float a=transition[i][k];if(a==0)continue;
         for(unsigned j=0;j<N;++j)scratch[i][j]+=a*covariance[k][j];}
-    for(unsigned i=0;i<N;++i)for(unsigned j=0;j<=i;++j){
-        float v=0;for(unsigned k=0;k<N;++k)if(transition[j][k]!=0)v+=scratch[i][k]*transition[j][k];
-        covariance[i][j]=covariance[j][i]=v;}
+    // Visit each transition coefficient once per row, retaining ascending k
+    // accumulation for each element of the symmetric product.
+    for(unsigned j=0;j<N;++j){
+        float column[N]={};
+        for(unsigned k=0;k<N;++k){
+            const float a=transition[j][k];
+            if(a==0)continue;
+            for(unsigned i=j;i<N;++i)column[i]+=scratch[i][k]*a;
+        }
+        for(unsigned i=j;i<N;++i)covariance[i][j]=covariance[j][i]=column[i];
+    }
 }
 void Filter::updateImuProtection(const Nominal& before,const float gyro[3],const float force[3],
                                  float dt,uint8_t clippingMask){
@@ -492,7 +504,8 @@ bool Filter::valid(bool checkPsd)const{
     // raw IMU fault. Preserve the true uncertainty; Z/XY output checks decide
     // whether a channel may control. Nonfinite/indefinite P still fails.
     for(unsigned i=0;i<N;++i){if(covariance[i][i]<-1e-7f)return invalid(3);
-        for(unsigned j=0;j<N;++j)if(!isfinite(covariance[i][j])||
+        // Equality to a finite lower entry also verifies the mirrored entry.
+        for(unsigned j=0;j<=i;++j)if(!isfinite(covariance[i][j])||
             covariance[i][j]!=covariance[j][i])return invalid(4);}
     if(!checkPsd)return true;
     // Diagonal-only checks miss an indefinite matrix after long unaided

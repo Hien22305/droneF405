@@ -1,3 +1,4 @@
+#include "CcmRam.h"
 #include <STM32FreeRTOS.h>
 #include <queue.h>
 #include <Arduino.h>
@@ -24,9 +25,9 @@ template<class Request,class Response> struct Channel {
         configASSERT(xQueueSend(responses,&response,0)==pdPASS);
     }
 };
-Channel<AppMessages::RadioRequest,AppMessages::RadioResponse> radio;
-Channel<AppMessages::UartRequest,AppMessages::UartResponse> uart;
-Channel<AppMessages::SensorRequest,AppMessages::SensorResponse> sensor;
+CCM_ZERO Channel<AppMessages::RadioRequest,AppMessages::RadioResponse> radio;
+CCM_ZERO Channel<AppMessages::UartRequest,AppMessages::UartResponse> uart;
+CCM_ZERO Channel<AppMessages::SensorRequest,AppMessages::SensorResponse> sensor;
 TaskHandle_t controlOwner=nullptr;
 bool startupClosed=false;
 AppExchange::Diagnostics stats;
@@ -39,19 +40,19 @@ template<class T,unsigned Depth=1> struct Topic {
     bool send(const T& value){return xQueueSend(queue,&value,0)==pdPASS;}
     bool take(T& value){return xQueueReceive(queue,&value,0)==pdPASS;}
 };
-Topic<AppMessages::FlightState> flightTopic;
-Topic<AppMessages::FlightStatus> flightStatusTopic;
-Topic<AppMessages::TelemetryState> telemetryTopic;
-Topic<AppMessages::RadioInput> radioTopic;
-Topic<AppMessages::UartResponse> uartTopic;
-Topic<AppMessages::SensorResponse> sensorTopic;
-Topic<AppMessages::BarometerStatus> barometerTopic;
-Topic<AppMessages::NavigationReport> navigationTopic;
-Topic<AppMessages::TuningRequest,12> tuningQueue;
-Topic<AppMessages::TuningAck,12> ackQueue;
-Topic<AppMessages::BarometerCommand,4> barometerQueue;
-Topic<AppMessages::EstimatorInput,16> imuQueue;
-Topic<AppMessages::EstimatorCommand,24> estimatorQueue;
+CCM_ZERO Topic<AppMessages::FlightState> flightTopic;
+CCM_ZERO Topic<AppMessages::FlightStatus> flightStatusTopic;
+CCM_ZERO Topic<AppMessages::TelemetryState> telemetryTopic;
+CCM_ZERO Topic<AppMessages::RadioInput> radioTopic;
+CCM_ZERO Topic<AppMessages::UartResponse> uartTopic;
+CCM_ZERO Topic<AppMessages::SensorResponse> sensorTopic;
+CCM_ZERO Topic<AppMessages::BarometerStatus> barometerTopic;
+CCM_ZERO Topic<AppMessages::NavigationReport> navigationTopic;
+CCM_ZERO Topic<AppMessages::TuningRequest,12> tuningQueue;
+CCM_ZERO Topic<AppMessages::TuningAck,12> ackQueue;
+CCM_ZERO Topic<AppMessages::BarometerCommand,4> barometerQueue;
+CCM_ZERO Topic<AppMessages::EstimatorInput,16> imuQueue;
+CCM_ZERO Topic<AppMessages::EstimatorCommand,24> estimatorQueue;
 
 template<class Request,class Response>
 void call(Channel<Request,Response>& channel,const Request& request,Response& response,
@@ -112,6 +113,7 @@ bool send(const AppMessages::TuningRequest& v){if(tuningQueue.send(v))return tru
 bool take(AppMessages::TuningRequest& v){return tuningQueue.take(v);}
 bool send(const AppMessages::EstimatorInput& v){if(imuQueue.send(v))return true;++runtimeStats.inputOverflow;return false;}
 bool take(AppMessages::EstimatorInput& v){return imuQueue.take(v);}
+unsigned imuPending(){return uxQueueMessagesWaiting(imuQueue.queue);}
 bool send(const AppMessages::EstimatorCommand& v){if(estimatorQueue.send(v))return true;++runtimeStats.commandOverflow;return false;}
 bool take(AppMessages::EstimatorCommand& v){return estimatorQueue.take(v);}
 const RuntimeDiagnostics& runtimeDiagnostics(){return runtimeStats;}

@@ -1,0 +1,380 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <RF24.h>
+#include <math.h>
+#include <string.h>
+
+#include "Pins.h"
+#include "AppConfig.h"
+#include "RadioProtocol.h"
+#include "RadioLink.h"
+#include "Telemetry.h"
+#include "ParameterManager.h"
+
+namespace
+{
+    RF24 radio(Pins::NRF_CE, Pins::NRF_CSN);
+
+    // Must match the controller RadioLink.cpp. Reuse the RC reserved word;
+    // preserve all protocol headers, payload sizes and ACK telemetry slots.
+    constexpr uint16_t POWER_CONTROL_MAGIC = 0xA500U;
+    constexpr uint16_t POWER_CONTROL_MASK = 0xFFF8U;
+    constexpr uint16_t POWER_RESET_FLAG = 0x0004U;
+    constexpr uint8_t POWER_LEVELS[] = {
+        RF24_PA_MIN, RF24_PA_LOW, RF24_PA_HIGH, RF24_PA_MAX
+    };
+    constexpr uint32_t POWER_WINDOW_MS = 200;
+    constexpr uint8_t POWER_MIN_QUALITY = 70;
+    constexpr uint32_t POWER_RC_GAP_MS = 60;
+    // At 250 kbps a 32-byte ACK needs about 1.45 ms including turnaround.
+    constexpr uint32_t POWER_RX_QUIET_US = 2000;
+    uint8_t powerLevel = 0, powerTargetLevel = 0;
+    uint32_t powerLastRcMs = 0, powerWindowMs = 0;
+    uint32_t powerReceived = 0, powerExpected = 0, powerLastSequence = 0;
+    bool powerHaveSequence = false, powerResetPulseSeen = false;
+    bool powerResetApplyPending = false, powerLastArmSwitch = false;
+    uint32_t powerLastReadUs = 0;
+
+    void resetPowerWindow(uint32_t now)
+    {
+        powerWindowMs = now;
+        powerReceived = powerExpected = 0;
+    }
+
+    void setPowerLevel(uint8_t level, uint32_t now)
+    {
+        if (level == powerTargetLevel) return;
+        powerTargetLevel = level;
+        resetPowerWindow(now);
+    }
+
+    void raisePowerLevel(uint8_t level, uint32_t now)
+    {
+        if (level > powerTargetLevel)
+        {
+            powerResetApplyPending = false;
+            setPowerLevel(level, now);
+        }
+    }
+
+    void applyPendingPower(bool armed, uint32_t now)
+    {
+        if (powerResetApplyPending &&
+            (armed || powerLastArmSwitch || uint32_t(now - powerLastRcMs) >= POWER_RC_GAP_MS))
+        {
+            powerResetApplyPending = false;
+            powerTargetLevel = max(powerTargetLevel, powerLevel);
+        }
+        if (powerTargetLevel == powerLevel)
+        {
+            powerResetApplyPending = false;
+            return;
+        }
+        // Let the hardware finish the current automatic ACK first. Polling
+        // this guard never blocks the 500 Hz loop or flushes either FIFO.
+        if (uint32_t(micros() - powerLastReadUs) < POWER_RX_QUIET_US || radio.available()) return;
+        digitalWrite(Pins::NRF_CE, LOW);
+        radio.setPALevel(POWER_LEVELS[powerTargetLevel]);
+        digitalWrite(Pins::NRF_CE, HIGH);
+        powerLevel = powerTargetLevel;
+        powerResetApplyPending = false;
+    }
+
+    void updatePowerSilence(uint32_t now)
+    {
+        // Independent of linkActive/resetCommands(), configuration traffic
+        // and failsafe disarming. Silence NEVER grants a reset to MIN.
+        if (uint32_t(now - powerLastRcMs) >= POWER_RC_GAP_MS)
+            raisePowerLevel(3, now);
+    }
+
+    void acceptPowerControl(const RadioProtocol::RcPacket& packet,
+                            bool armed, uint32_t now)
+    {
+        const uint32_t difference = packet.sequence - powerLastSequence;
+        if (powerHaveSequence && difference == 0) return;
+        const bool forward = powerHaveSequence && difference < 0x80000000UL;
+        powerHaveSequence = true;
+        powerLastSequence = packet.sequence;
+        powerLastRcMs = now;
+        ++powerReceived;
+        // A transmitter reboot is a new sequence baseline, not billions of
+        // missing RC frames. Cap exceptional forward gaps to bound counters.
+        powerExpected += forward ? min(difference, uint32_t(1000)) : 1U;
+
+        const bool valid = (packet.reserved & POWER_CONTROL_MASK) == POWER_CONTROL_MAGIC;
+        const bool reset = valid && (packet.reserved & POWER_RESET_FLAG) != 0;
+        const bool armSwitch = (packet.controlFlags & RadioProtocol::CONTROL_FLAG_ARM_ENABLE) != 0;
+        powerLastArmSwitch = armSwitch;
+        if (!reset || armSwitch) powerResetPulseSeen = false;
+        if (valid)
+        {
+            const uint8_t requested = uint8_t(packet.reserved & 3U);
+            if (reset && requested == 0 && !powerResetPulseSeen && !armed && !armSwitch)
+            {
+                setPowerLevel(0, now);
+                resetPowerWindow(now);
+                powerResetPulseSeen = true;
+                powerResetApplyPending = true;
+            }
+            // Lower requests are ignored unless the explicit, locally
+            // verified disarm reset above was accepted. Armed only rises.
+            raisePowerLevel(requested, now);
+        }
+        if (uint32_t(now - powerWindowMs) >= POWER_WINDOW_MS)
+        {
+            if (powerExpected >= 10 && powerReceived * 100U < powerExpected * POWER_MIN_QUALITY &&
+                powerTargetLevel < 3)
+                raisePowerLevel(uint8_t(powerTargetLevel + 1), now);
+            resetPowerWindow(now);
+        }
+    }
+
+
+    void resetCommands(ControlState& state)
+    {
+        state.throttleCommand = 0;
+        state.yawRateDps10 = 0;
+        state.pitchAngleCd = 0;
+        state.rollAngleCd = 0;
+        state.armSwitchEnabled = false;
+        state.positionHoldEnabled = false;
+        state.verticalVelocityTargetCms = 0.0f;
+        state.yawRateTargetDps = 0.0f;
+        state.pitchAngleTargetDeg = 0.0f;
+        state.rollAngleTargetDeg = 0.0f;
+    }
+    void updateTargets(ControlState& state)
+    {
+        state.verticalVelocityTargetCms = constrain(
+            static_cast<float>(state.throttleCommand), -200.0f, 200.0f
+        );
+        state.yawRateTargetDps = static_cast<float>(state.yawRateDps10) / 10.0f;
+        state.pitchAngleTargetDeg = static_cast<float>(state.pitchAngleCd) / 100.0f;
+        state.rollAngleTargetDeg = static_cast<float>(state.rollAngleCd) / 100.0f;
+    }
+    void updatePacketStatistics(uint32_t sequence, RadioState& state)
+    {
+        state.packetsThisSecond++;
+        if (!state.haveSequence)
+        {
+            state.lastSequence = sequence;
+            state.haveSequence = true;
+            return;
+        }
+
+        const uint32_t difference = sequence - state.lastSequence;
+        if (difference > 1 && difference < 0x80000000UL)
+        {
+            state.lostPacketsTotal += difference - 1;
+        }
+        state.lastSequence = sequence;
+    }
+    void receivePackets(
+        ControlState& control,
+        ImuTuningState& imuTuning,
+        PidTuningState& pidTuning,
+    PositionTuningState& positionTuning,
+        RadioState& state,
+        const PowerState& power,
+        const ImuState& imu,
+        const MtfState& mtf,
+        const AltitudeControlState& altitude,
+        const PositionControlState& position,
+        const EscState& esc,
+        const GpsData& gps,
+        const MagData& mag
+    )
+    {
+        uint8_t validPackets = 0;
+
+        uint8_t budget=6;
+        while (budget-- && radio.available())
+        {
+            const uint8_t payloadSize = radio.getDynamicPayloadSize();
+            powerLastReadUs = micros();
+
+            if (payloadSize == sizeof(RadioProtocol::RcPacket))
+            {
+                RadioProtocol::RcPacket packet {};
+                radio.read(&packet, sizeof(packet));
+                if (packet.magic != RadioProtocol::PACKET_MAGIC) continue;
+
+                acceptPowerControl(packet, altitude.armed, millis());
+
+                control.throttleCommand = packet.throttleCommand;
+                control.yawRateDps10 = packet.yawRateDps10;
+                control.pitchAngleCd = packet.pitchAngleCd;
+                control.rollAngleCd = packet.rollAngleCd;
+                control.armSwitchEnabled =
+                    (packet.controlFlags & RadioProtocol::CONTROL_FLAG_ARM_ENABLE) != 0;
+
+                control.positionHoldEnabled =
+                    (packet.controlFlags & RadioProtocol::CONTROL_FLAG_POSITION_HOLD) != 0;
+
+                imuTuning.rollMountOffsetCd = constrain(packet.rollMountOffsetCd, static_cast<int16_t>(-1500), static_cast<int16_t>(1500));
+                imuTuning.pitchMountOffsetCd = constrain(packet.pitchMountOffsetCd, static_cast<int16_t>(-1500), static_cast<int16_t>(1500));
+                imuTuning.rollMountOffsetDeg = static_cast<float>(imuTuning.rollMountOffsetCd) / 100.0f;
+                imuTuning.pitchMountOffsetDeg = static_cast<float>(imuTuning.pitchMountOffsetCd) / 100.0f;
+                imuTuning.received = true;
+
+                updateTargets(control);
+                updatePacketStatistics(packet.sequence, state);
+                ++validPackets;
+            }
+            else if (payloadSize == sizeof(RadioProtocol::PidConfigPacket))
+            {
+                // Both configuration packets are 32 bytes. Dispatch by magic.
+                uint8_t raw[32] {};
+                radio.read(raw, sizeof(raw));
+                uint32_t magic = 0;
+                memcpy(&magic, raw, sizeof(magic));
+                if (magic == RadioProtocol::PID_CONFIG_MAGIC)
+                {
+                    RadioProtocol::PidConfigPacket p {};
+                    memcpy(&p, raw, sizeof(p));
+                    if (!altitude.armed && !control.armSwitchEnabled) {
+                        ParameterManager::applyPidPacket(p,pidTuning);Telemetry::requestPidAck();++validPackets;
+                    }
+                }
+                else if (magic == RadioProtocol::POSITION_CONFIG_MAGIC)
+                {
+                    RadioProtocol::PositionConfigPacket p {};
+                    memcpy(&p, raw, sizeof(p));
+                    if (!altitude.armed && !control.armSwitchEnabled &&
+                        ParameterManager::applyPositionPacket(p, positionTuning))
+                    {
+                        Telemetry::requestPositionAck();
+                        ++validPackets;
+                    }
+                }
+                else if (magic == RadioProtocol::ALT_CONFIG_MAGIC)
+                {
+                    RadioProtocol::AltitudeConfigPacket p {};
+                    memcpy(&p, raw, sizeof(p));
+                    // Apply and acknowledge only a validated packet while
+                    // disarmed with the physical arm switch disabled.
+                    if (!altitude.armed && !control.armSwitchEnabled &&
+                        ParameterManager::applyAltitudePacket(p))
+                    {
+                        Telemetry::requestAltitudeAck();
+                        ++validPackets;
+                    }
+                }
+            }
+            else
+            {
+                uint8_t dump[32] {};
+                radio.read(dump, min(payloadSize, static_cast<uint8_t>(sizeof(dump))));
+            }
+        }
+
+        if (validPackets)
+        {
+            state.lastPacketTimeMs = millis();
+            state.linkActive = true;
+            // One scheduling opportunity per valid packet, not per drain
+            // batch. NRF FIFO is three deep; the receive budget remains six.
+            for(uint8_t n=0;n<validPackets;++n)
+                Telemetry::update(power,imu,mtf,altitude,position,pidTuning,positionTuning,esc,gps,mag);
+        }
+    }
+    void updateLinkStatus(ControlState& control, RadioState& state)
+    {
+        const uint32_t nowMs = millis();
+        if (static_cast<uint32_t>(nowMs - state.lastPacketTimeMs) > AppConfig::LINK_TIMEOUT_MS)
+        {
+            state.linkActive = false;
+            resetCommands(control);
+        }
+    }
+    void updatePacketRate(RadioState& state)
+    {
+        static uint32_t lastRateUpdateMs = 0;
+        const uint32_t nowMs = millis();
+        if (static_cast<uint32_t>(nowMs - lastRateUpdateMs) < 1000) return;
+        lastRateUpdateMs = nowMs;
+        state.packetsPerSecond = state.packetsThisSecond;
+        state.packetsThisSecond = 0;
+    }
+}
+bool RadioLink::begin(RadioState& state)
+{
+
+    SPI.setMOSI(Pins::NRF_MOSI);
+    SPI.setMISO(Pins::NRF_MISO);
+    SPI.setSCLK(Pins::NRF_SCK);
+    SPI.begin();
+
+    if (!radio.begin(&SPI))
+    {
+        state.initialized = false;
+        return false;
+    }
+
+    radio.setChannel(AppConfig::RADIO_CHANNEL);
+    radio.setDataRate(RF24_1MBPS);
+    radio.setPALevel(RF24_PA_MIN);
+    radio.setCRCLength(RF24_CRC_16);
+    radio.setAutoAck(true);
+    radio.enableDynamicPayloads();
+    radio.enableAckPayload();
+    radio.setRetries(5, 5); // 1.5 ms ARD supports full 32-byte ACK payloads
+    radio.openReadingPipe(1, AppConfig::RADIO_ADDRESS);
+    radio.startListening();
+
+    Telemetry::begin([](uint8_t pipe,const void* data,uint8_t len)->bool{
+        return radio.writeAckPayload(pipe,data,len);
+    },Telemetry::Profile::PositionWaitDebug);
+
+    state.initialized = true;
+    state.linkActive = false;
+    state.lastPacketTimeMs = millis();
+    powerLevel = powerTargetLevel = 0;
+    powerLastRcMs = state.lastPacketTimeMs;
+    powerLastSequence = 0;
+    powerHaveSequence = powerResetPulseSeen = false;
+    powerResetApplyPending = powerLastArmSwitch = false;
+    powerLastReadUs = micros();
+    resetPowerWindow(powerLastRcMs);
+    return true;
+}
+
+void RadioLink::update(
+    ControlState& control,
+    ImuTuningState& imuTuning,
+    PidTuningState& pidTuning,
+    PositionTuningState& positionTuning,
+    RadioState& state,
+    const PowerState& power,
+    const ImuState& imu,
+    const MtfState& mtf,
+    const AltitudeControlState& altitude,
+    const PositionControlState& position,
+    const EscState& esc,
+        const GpsData& gps,
+        const MagData& mag
+)
+{
+    if (!state.initialized) return;
+    updatePowerSilence(millis());
+    receivePackets(
+        control,
+        imuTuning,
+        pidTuning,
+        positionTuning,
+        state,
+        power,
+        imu,
+        mtf,
+        altitude,
+        position,
+        esc,
+        gps,
+        mag
+    );
+    applyPendingPower(altitude.armed, millis());
+    updateLinkStatus(control, state);
+    updatePacketRate(state);
+}
+

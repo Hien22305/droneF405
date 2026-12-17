@@ -1,10 +1,16 @@
+#include "CcmRam.h"
 #include "NavigationRuntime.h"
 #include "AppExchange.h"
 #include "CalibrationConfig.h"
 #include <math.h>
+// Keep finite-value checks and the existing floating-point semantics.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("O3","no-math-errno")
+#endif
 namespace {
 NavigationEstimator::Output out;
-AppMessages::NavigationReport report;
+CCM_ZERO CcmInitialized<AppMessages::NavigationReport> reportStorage;
+auto& report=reportStorage.value;
 NavigationEskf::Nominal predictor;
 bool seeded=false,overflowLatched=false;
 uint16_t session=0;
@@ -17,7 +23,7 @@ struct ImuStep {
     uint32_t startUs=0,endUs=0;
     float gyro[3]={},force[3]={};
 };
-ImuStep history[HISTORY_SAMPLES];
+CCM_ZERO ImuStep history[HISTORY_SAMPLES];
 unsigned historyHead=0,historyCount=0;
 bool haveRaw=false;
 NavigationRuntime::Diagnostics syncDiagnostics;
@@ -212,6 +218,7 @@ void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
         s.position.velocityYRawCms=report.position.velocityYRawCms;
     }
     lastRawUs=raw.sampleUs;haveRaw=true;
+    syncDiagnostics.reportAgeUs=lastReportUs?uint32_t(now-lastReportUs):0;
     if(!healthy||!seeded||!lastReportUs||uint32_t(now-lastReportUs)>MAX_REPORT_AGE_US||overflowLatched){
         out.healthy=out.attitudeValid=out.heightValid=out.xyValid=false;
     }

@@ -46,6 +46,7 @@ bool take(AppMessages::TuningRequest&);
 bool take(AppMessages::TuningAck&);
 bool take(AppMessages::BarometerCommand&);
 bool take(AppMessages::EstimatorInput&);
+unsigned imuPending();
 bool take(AppMessages::EstimatorCommand&);
 struct RuntimeDiagnostics {
     std::atomic<uint32_t> inputOverflow{0},commandOverflow{0},tuningOverflow{0};

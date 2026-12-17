@@ -1,10 +1,15 @@
 #include "Dshot4F405.h"
 
+// Limit the speed optimization experiment to this driver.
+#pragma GCC push_options
+#pragma GCC optimize ("O3")
+
 Dshot4F405 *Dshot4F405::_instance = nullptr;
 Dshot4F405 dshot4;
+static_assert(ATOMIC_INT_LOCK_FREE == 2, "DShot timing counters must be lock-free");
 
 Dshot4F405::Dshot4F405()
-    : _requested{0, 0, 0, 0},
+    : _requestedValue{0, 0, 0, 0},
       _timerClockHz(0),
       _actualTickHz(0),
       _started(false)
@@ -125,9 +130,6 @@ void Dshot4F405::clearDmaFlags()
 
 void Dshot4F405::buildFrame(uint32_t *buffer, const uint16_t values[4])
 {
-    // Xóa toàn bộ frame. Phần từ ACTIVE_SLOTS..FRAME_SLOTS-1 là idle LOW.
-    memset(buffer, 0, FRAME_SLOTS * sizeof(uint32_t));
-
     const uint16_t packets[4] = {
         makePacket(values[0], false),
         makePacket(values[1], false),
@@ -135,40 +137,40 @@ void Dshot4F405::buildFrame(uint32_t *buffer, const uint16_t values[4])
         makePacket(values[3], false)
     };
 
-    // Mỗi DShot bit dùng 8 timer ticks = 3.333 us.
-    // Tick 0: cả 4 chân lên HIGH.
-    // Bit 0: xuống LOW ở tick 3 -> 1.25 us HIGH.
-    // Bit 1: xuống LOW ở tick 6 -> 2.50 us HIGH.
-    // Các chân trên cùng GPIOB nên có thể set/reset đồng thời bằng một BSRR write.
-    for (uint8_t bit = 0; bit < 16; bit++)
+    // Rebuild all eight slots per bit, including the original separate falling edges.
+    for (unsigned bit = 0; bit < 16; ++bit)
     {
-        const int packetBit = 15 - bit;
-        const uint32_t base = (uint32_t)bit * 8UL;
+        const uint16_t mask = 0x8000U >> bit;
+        const uint32_t lateReset =
+            ((packets[0] & mask) ? RESET_MASK_M1 : 0U) |
+            ((packets[1] & mask) ? RESET_MASK_M2 : 0U) |
+            ((packets[2] & mask) ? RESET_MASK_M3 : 0U) |
+            ((packets[3] & mask) ? RESET_MASK_M4 : 0U);
 
-        buffer[base] = HIGH_MASK;
+        uint32_t *slots = buffer + bit * 8;
+        slots[0] = HIGH_MASK;
+        slots[1] = 0;
+        slots[2] = 0;
+        slots[3] = ALL_RESET_MASK ^ lateReset;
+        slots[4] = 0;
+        slots[5] = 0;
+        slots[6] = lateReset;
+        slots[7] = 0;
+    }
+    buffer[ACTIVE_SLOTS - 1] = ALL_RESET_MASK;
 
-        for (uint8_t motor = 0; motor < 4; motor++)
-        {
-            const bool one =
-                (packets[motor] & (1U << packetBit)) != 0;
-
-            uint32_t resetMask = 0;
-
-            switch (motor)
-            {
-                case 0: resetMask = RESET_MASK_M1; break;
-                case 1: resetMask = RESET_MASK_M2; break;
-                case 2: resetMask = RESET_MASK_M3; break;
-                default: resetMask = RESET_MASK_M4; break;
-            }
-
-            const uint32_t lowTick = one ? 6UL : 3UL;
-            buffer[base + lowTick] |= resetMask;
-        }
+    // Force word stores: the linked memset clears just one byte per iteration.
+    volatile uint32_t *words = buffer;
+    #pragma GCC unroll 8
+    for (unsigned slot = ACTIVE_SLOTS; slot < FRAME_SLOTS; ++slot)
+    {
+        words[slot] = 0;
     }
 
-    // Sau bit cuối, nếu bất kỳ bit nào bị lỗi timing thì vẫn ép LOW ở vùng idle.
-    buffer[ACTIVE_SLOTS - 1] |= ALL_RESET_MASK;
+    // Report the encoded packets for this bank without skipping future rebuilds.
+    const unsigned bank = (buffer == _dmaBuffer0) ? 0U : 1U;
+    memcpy(_appliedPacket[bank], packets, sizeof(_appliedPacket[bank]));
+    __DSB();
 }
 
 void Dshot4F405::configureTimerAndDma()
@@ -271,10 +273,10 @@ void Dshot4F405::begin()
     buildFrame(_dmaBuffer0, zero);
     buildFrame(_dmaBuffer1, zero);
 
-    _requested[0] = 0;
-    _requested[1] = 0;
-    _requested[2] = 0;
-    _requested[3] = 0;
+    _requestedValue[0] = 0;
+    _requestedValue[1] = 0;
+    _requestedValue[2] = 0;
+    _requestedValue[3] = 0;
 
     configureTimerAndDma();
 
@@ -288,19 +290,15 @@ void Dshot4F405::write(uint16_t m1, uint16_t m2, uint16_t m3, uint16_t m4)
     if (m3 > 2047U) m3 = 2047U;
     if (m4 > 2047U) m4 = 2047U;
 
-    // Chỉ cập nhật 4 word yêu cầu. Frame DMA đang chạy không bị sửa trực tiếp.
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
+    _requestedValue[0] = m1;
+    _requestedValue[1] = m2;
+    _requestedValue[2] = m3;
+    _requestedValue[3] = m4;
 
-    _requested[0] = m1;
-    _requested[1] = m2;
-    _requested[2] = m3;
-    _requested[3] = m4;
-
-    if (primask == 0)
-    {
-        __enable_irq();
-    }
+    __DMB();
+    __set_PRIMASK(primask);
 }
 
 void Dshot4F405::writeAll(uint16_t value)
@@ -313,10 +311,10 @@ void Dshot4F405::updateInactiveBufferFromRequested()
     uint16_t values[4];
 
     // Đọc 4 giá trị đã được ghi nguyên tử trong write().
-    values[0] = _requested[0];
-    values[1] = _requested[1];
-    values[2] = _requested[2];
-    values[3] = _requested[3];
+    values[0] = _requestedValue[0];
+    values[1] = _requestedValue[1];
+    values[2] = _requestedValue[2];
+    values[3] = _requestedValue[3];
 
     // CT=1 => DMA đang phát M1 (buffer1), buffer0 là buffer inactive.
     // CT=0 => DMA đang phát M0 (buffer0), buffer1 là inactive.
@@ -353,10 +351,10 @@ void Dshot4F405::stop()
 
     GPIOB->BSRR = ALL_RESET_MASK;
 
-    _requested[0] = 0;
-    _requested[1] = 0;
-    _requested[2] = 0;
-    _requested[3] = 0;
+    _requestedValue[0] = 0;
+    _requestedValue[1] = 0;
+    _requestedValue[2] = 0;
+    _requestedValue[3] = 0;
 
     _started = false;
 
@@ -368,6 +366,7 @@ void Dshot4F405::stop()
 
 void Dshot4F405::dmaIrqHandler()
 {
+    const uint32_t startCycles=DWT->CYCCNT;
     // Transfer complete: DMA vừa chuyển sang buffer còn lại.
     if (DMA2->HISR & (1UL << 11)) // TCIF5
     {
@@ -376,11 +375,51 @@ void Dshot4F405::dmaIrqHandler()
         if (_instance != nullptr)
         {
             _instance->updateInactiveBufferFromRequested();
+            const uint32_t cycles=uint32_t(DWT->CYCCNT-startCycles);
+            _instance->_irqCycles.fetch_add(cycles,std::memory_order_relaxed);
+            _instance->_irqCalls.fetch_add(1,std::memory_order_relaxed);
+            if(cycles>_instance->_irqMaxCycles.load(std::memory_order_relaxed))
+                _instance->_irqMaxCycles.store(cycles,std::memory_order_relaxed);
         }
     }
+}
+
+Dshot4F405::IrqTiming Dshot4F405::irqTiming() const{
+    return {_irqCalls.load(std::memory_order_relaxed),_irqCycles.load(std::memory_order_relaxed),
+            _irqMaxCycles.load(std::memory_order_relaxed)};
+}
+
+Dshot4F405::OutputState Dshot4F405::outputState() const
+{
+    OutputState result{};
+    // A task-level BASEPRI lock does not mask this priority-1 ISR. Take a
+    // brief PRIMASK snapshot of raw requests and applied packets; never format inside it.
+    const uint32_t primask=__get_PRIMASK();
+    __disable_irq();
+    for(unsigned motor=0;motor<4;++motor){
+        result.requested[motor]=_requestedValue[motor];
+        result.applied[0][motor]=_appliedPacket[0][motor];
+        result.applied[1][motor]=_appliedPacket[1][motor];
+    }
+    const uint32_t control=DMA2_Stream5->CR;
+    result.dmaErrors=DMA2->HISR&((1UL<<6)|(1UL<<8)|(1UL<<9));
+    result.remaining=uint16_t(DMA2_Stream5->NDTR);
+    result.activeBuffer=(control&DMA_SxCR_CT)?1U:0U;
+    result.timerEnabled=(TIM1->CR1&TIM_CR1_CEN)!=0;
+    result.dmaEnabled=(control&DMA_SxCR_EN)!=0;
+    __set_PRIMASK(primask);
+
+    // Keep Serial pkt fields encoded while doing CRC work outside the lock.
+    for (auto& value : result.requested)
+    {
+        value = makePacket(value, false);
+    }
+    return result;
 }
 
 extern "C" void DMA2_Stream5_IRQHandler(void)
 {
     Dshot4F405::dmaIrqHandler();
 }
+
+#pragma GCC pop_options

@@ -1,3 +1,4 @@
+#include "CcmRam.h"
 #include <Arduino.h>
 #include <math.h>
 #include "NavigationMeasurements.h"
@@ -26,7 +27,8 @@ FlowTiming flowTimingAtReceipt(uint32_t receiptUs){
         float tiltCos = 1.0f;
     };
 
-    static GyroHistorySample gyroHistory[GYRO_HISTORY_SIZE];
+    CCM_ZERO CcmInitialized<GyroHistorySample[GYRO_HISTORY_SIZE]> gyroStorage;
+    auto& gyroHistory=gyroStorage.value;
     static uint32_t gyroHistoryHead = 0;
     static uint32_t gyroHistoryCount = 0;
 

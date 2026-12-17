@@ -9,6 +9,9 @@ namespace AppTasks {
 // Startup and the non-blocking 500 Hz control cycle are defined in main.cpp.
 void initializeFlight();
 void runFlightCycle();
+enum class CutReason : uint8_t { Imu=1, Flip=2, FlipLatch=3, Switch=4, RcTakeoff=5, Landed=6 };
+void recordDisarm(CutReason, const AltitudeControlState&, const ImuState&,
+                  const ControlState&, const RadioState&);
 void notifyEstimator();
 void recordTiming(uint32_t costUs,uint32_t intervalUs,const uint32_t (&stageUs)[4]);
 void publishFlight(const DroneState&);

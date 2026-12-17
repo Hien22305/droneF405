@@ -2,7 +2,6 @@
 
 #include <Arduino.h>
 #include "stm32f4xx.h"
-#include <atomic>
 
 class Dshot4F405
 {
@@ -46,16 +45,6 @@ public:
     // Gọi từ DMA2_Stream5_IRQHandler().
     // Đây là member function nên nó tự có quyền truy cập các member private.
     static void dmaIrqHandler();
-    struct IrqTiming { uint32_t calls,cycles,maxCycles; };
-    IrqTiming irqTiming() const;
-    struct OutputState {
-        uint16_t requested[4],applied[2][4]; // Full encoded packets, including CRC.
-        uint32_t dmaErrors;
-        uint16_t remaining;
-        uint8_t activeBuffer;
-        bool timerEnabled,dmaEnabled;
-    };
-    OutputState outputState() const;
 
 private:
     static constexpr uint32_t HIGH_MASK =
@@ -75,15 +64,11 @@ private:
     alignas(4) uint32_t _dmaBuffer0[FRAME_SLOTS];
     alignas(4) uint32_t _dmaBuffer1[FRAME_SLOTS];
 
-    // write() publishes all four encoded packets under a short PRIMASK lock.
-    // Only the DMA ISR consumes them; each DMA bank has its own applied state.
-    volatile uint16_t _requestedPacket[4];
-    uint16_t _appliedPacket[2][4];
+    volatile uint16_t _requested[4];
 
     uint32_t _timerClockHz;
     uint32_t _actualTickHz;
     bool _started;
-    std::atomic<uint32_t> _irqCalls{0},_irqCycles{0},_irqMaxCycles{0};
 
     static Dshot4F405 *_instance;
 
@@ -93,8 +78,7 @@ private:
     static void clearDmaFlags();
 
     void configureTimerAndDma();
-    static void prefillFrame(uint32_t *buffer);
-    static void updateFrameData(uint32_t *buffer, const uint16_t packets[4]);
+    void buildFrame(uint32_t *buffer, const uint16_t values[4]);
     void updateInactiveBufferFromRequested();
 
 };

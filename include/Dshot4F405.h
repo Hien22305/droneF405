@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <atomic>
 #include "stm32f4xx.h"
 
 class Dshot4F405
@@ -46,6 +47,17 @@ public:
     // Đây là member function nên nó tự có quyền truy cập các member private.
     static void dmaIrqHandler();
 
+    struct IrqTiming { uint32_t calls,cycles,maxCycles; };
+    IrqTiming irqTiming() const;
+    struct OutputState {
+        uint16_t requested[4],applied[2][4]; // Full encoded packets, including CRC.
+        uint32_t dmaErrors;
+        uint16_t remaining;
+        uint8_t activeBuffer;
+        bool timerEnabled,dmaEnabled;
+    };
+    OutputState outputState() const;
+
 private:
     static constexpr uint32_t HIGH_MASK =
         (1UL << 9) |   // PB9
@@ -64,11 +76,15 @@ private:
     alignas(4) uint32_t _dmaBuffer0[FRAME_SLOTS];
     alignas(4) uint32_t _dmaBuffer1[FRAME_SLOTS];
 
-    volatile uint16_t _requested[4];
+    volatile uint16_t _requestedValue[4]; // Raw 11-bit DShot values, encoded by buildFrame().
 
     uint32_t _timerClockHz;
     uint32_t _actualTickHz;
     bool _started;
+
+    // Diagnostics only. Every transfer complete still rebuilds the inactive bank.
+    uint16_t _appliedPacket[2][4]{};
+    std::atomic<uint32_t> _irqCalls{0}, _irqCycles{0}, _irqMaxCycles{0};
 
     static Dshot4F405 *_instance;
 

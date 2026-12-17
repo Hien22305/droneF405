@@ -1,3 +1,4 @@
+#include "CcmRam.h"
 #include <STM32FreeRTOS.h>
 #include <Arduino.h>
 #include "AppTasks.h"
@@ -34,27 +35,27 @@ static_assert(USBD_IRQ_PRIO >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY,
               "USB allocator locks require an RTOS-safe IRQ priority");
 
 namespace {
-constexpr uint32_t RATE_STACK_WORDS = 2048; // 8 KiB, including FPU context.
+constexpr uint32_t RATE_STACK_WORDS = 2304; // 9 KiB, including FPU context.
 constexpr UBaseType_t RATE_PRIORITY = tskIDLE_PRIORITY + 5;
 constexpr UBaseType_t RADIO_PRIORITY = tskIDLE_PRIORITY + 4;
-constexpr UBaseType_t IO_PRIORITY = tskIDLE_PRIORITY + 3;
-constexpr UBaseType_t ESTIMATOR_PRIORITY = tskIDLE_PRIORITY + 2;
+constexpr UBaseType_t IO_PRIORITY = tskIDLE_PRIORITY + 2;
+constexpr UBaseType_t ESTIMATOR_PRIORITY = tskIDLE_PRIORITY + 3;
 constexpr uint32_t TELEMETRY_INTERVAL_US=20000; // 50 Hz diagnostics; all IMU samples still reach ESKF.
-static_assert(RATE_PRIORITY>RADIO_PRIORITY&&RADIO_PRIORITY>IO_PRIORITY&&
-              IO_PRIORITY>ESTIMATOR_PRIORITY,"Estimator backlog must not starve I/O");
-StaticTask_t rateTaskStorage;
+static_assert(RATE_PRIORITY>RADIO_PRIORITY&&RADIO_PRIORITY>ESTIMATOR_PRIORITY&&
+              ESTIMATOR_PRIORITY>IO_PRIORITY,"Rate and Radio must preempt the estimator");
+CCM_ZERO StaticTask_t rateTaskStorage;
 StackType_t rateStack[RATE_STACK_WORDS];
-StaticTask_t idleTaskStorage;
-StackType_t idleStack[configMINIMAL_STACK_SIZE];
-StaticTask_t radioTaskStorage;
-StackType_t radioStack[1024];
-StaticTask_t uartTaskStorage;
-StackType_t uartStack[1536];
-StaticTask_t sensorTaskStorage;
-StackType_t sensorStack[1024];
+CCM_ZERO StaticTask_t idleTaskStorage;
+CCM_ZERO StackType_t idleStack[configMINIMAL_STACK_SIZE];
+CCM_ZERO StaticTask_t radioTaskStorage;
+StackType_t radioStack[2048];
+CCM_ZERO StaticTask_t uartTaskStorage;
+StackType_t uartStack[2048];
+CCM_ZERO StaticTask_t sensorTaskStorage;
+StackType_t sensorStack[2048];
 
-StaticTask_t estimatorTaskStorage;
-StackType_t estimatorStack[1536];
+CCM_ZERO StaticTask_t estimatorTaskStorage;
+CCM_ZERO StackType_t estimatorStack[4096];
 TaskHandle_t estimatorHandle=nullptr;
 void estimatorTask(void*);
 
@@ -124,8 +125,16 @@ void taskCpuShares(unsigned (&share)[6]){
     }
     lastUs=now;
 }
-void printTiming(const AppMessages::FlightState& flight){
-    static char line[896];static size_t length=0,offset=0;static uint32_t last=0;
+struct CutEvent {
+    uint32_t count,ms,reason,phase,flags,imuAge,reportAge,faults,rejects,rcAge;
+} cut{};
+StaticTask_t serialTaskStorage;
+StackType_t serialStack[2048];
+TaskHandle_t serialHandle=nullptr;
+
+void printTiming(){
+    static AppMessages::FlightState flight;
+    static char line[1088];static size_t length=0,offset=0;static uint32_t last=0;
     // STM32duino's USBSerial::operator bool() waits 10 ms on every call.
     // Read DTR directly so diagnostics cannot stall Radio or starve the ESKF.
     if(!Serial.dtr()){length=offset=0;return;}
@@ -135,7 +144,7 @@ void printTiming(const AppMessages::FlightState& flight){
             reinterpret_cast<const uint8_t*>(line+offset),n);}
         return;
     }
-    if(!flight.timing.samples||uint32_t(millis()-last)<500)return;
+    if(uint32_t(millis()-last)<500 || !AppExchange::read(flight) || !flight.timing.samples)return;
     last=millis();const auto& t=flight.timing;
     unsigned stack[5]={};for(unsigned i=0;i<5;++i)
         if(taskHandles[i])stack[i]=uxTaskGetStackHighWaterMark(taskHandles[i]);
@@ -146,31 +155,25 @@ void printTiming(const AppMessages::FlightState& flight){
     AppExchange::read(sensors);AppExchange::read(uart);AppExchange::read(navigation);
     const auto& imu=flight.drone.imu;const auto& est=navigation.estimate;
     const auto& b=sensors.barometer;const auto& p=sensors.power;
-    const auto& radio=RadioLink::diagnostics();
-    const auto irq=dshot4.irqTiming();
-    const auto output=dshot4.outputState();
+
     const auto& motors=flight.motors;
-    static Dshot4F405::IrqTiming previousIrq{};static uint32_t irqSampleUs=0,previousCycles=0;
-    const uint32_t irqNow=micros(),irqElapsed=uint32_t(irqNow-irqSampleUs);
-    const uint32_t currentCycles=DWT->CYCCNT;
-    const unsigned cyclesPerObservedUs=irqSampleUs&&irqElapsed?
-        unsigned((uint64_t(uint32_t(currentCycles-previousCycles))+irqElapsed/2)/irqElapsed):0;
-    const uint32_t cyclesPerUs=SystemCoreClock/1000000U;
-    const unsigned irqShare=irqSampleUs&&irqElapsed?
-        unsigned(uint64_t(uint32_t(irq.cycles-previousIrq.cycles))*100/(uint64_t(irqElapsed)*cyclesPerUs)):0;
-    const unsigned irqHz=irqSampleUs&&irqElapsed?
-        unsigned(uint64_t(uint32_t(irq.calls-previousIrq.calls))*1000000/irqElapsed):0;
-    previousIrq=irq;irqSampleUs=irqNow;previousCycles=currentCycles;
+    taskENTER_CRITICAL();
+    const CutEvent event=cut;
+    const auto radio=RadioLink::diagnostics();
+    const RadioTiming stats=radioTiming;
+    radioTiming={};
+    taskEXIT_CRITICAL();
     const int count=snprintf(line,sizeof(line),
-        "RTOS n=%lu win=%lu dt=%lu..%lu workMax=%lu late=%lu imuDrop=%lu stackW=%u/%u/%u/%u/%u"
+        "RTOS cut=%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu n=%lu win=%lu dt=%lu..%lu workMax=%lu late=%lu imuDrop=%lu stackW=%u/%u/%u/%u/%u"
         " io=%lu/%lu/%lu imu=%u/%u/%u est=%u/%u/%lu adc=%u/%u pAge=%lu baro=%u/%u/%lu mtf=%u/%u"
         " rx=%u/%lu ack=%lu/%lu spi=%u/%02X/%lu/%u/%lX/%lX cpu=%u/%u/%u/%u/%u/%u"
-        " irq=%u/%u/%lu cycUs=%u rJobs=%lu rp=%lu/%lu/%lu/%lu rate=%lu/%lu/%lu/%lu estAge=%lu arm=%u z=%u/%u"
+        " rJobs=%lu rp=%lu/%lu/%lu/%lu rate=%lu/%lu/%lu/%lu estAge=%lu arm=%u z=%u/%u"
         " armed=%u motorUs=%u/%u/%u/%u ms=%lu phase=%u baseUs=%d mixUs=%d/%d/%d"
         " minUs=%u/%u/%u/%u stopEvt=%lu/%lu/%lu/%lu disarmEvt=%lu"
-        " lastStop=%u/%lu/%u/%d/%d/%d/%d pkt=%04X/%04X/%04X/%04X pb9=%04X/%04X dma=%u/%u/%u/%u/%lX"
+        " lastStop=%u/%lu/%u/%d/%d/%d/%d"
         " sw=%u rf=%lu/%lu/%lu/%lu/%u/%u ui=%lu/%lu/%lu/%04X"
         " sync=%lu/%lu/%lu/%lu/%lu/%ld/%ld/%ld\n",
+        (unsigned long)event.count,(unsigned long)event.ms,(unsigned long)event.reason,(unsigned long)event.phase,(unsigned long)event.flags,(unsigned long)event.imuAge,(unsigned long)event.reportAge,(unsigned long)event.faults,(unsigned long)event.rejects,(unsigned long)event.rcAge,
         (unsigned long)t.samples,(unsigned long)t.windowUs,(unsigned long)t.dtMin,
         (unsigned long)t.dtMax,(unsigned long)t.workMax,(unsigned long)t.late,
         (unsigned long)AppExchange::runtimeDiagnostics().inputOverflow.load(),
@@ -189,9 +192,9 @@ void printTiming(const AppMessages::FlightState& flight){
         (unsigned long)flight.imuIo.timeouts,unsigned(flight.imuIo.lastWait),
         (unsigned long)flight.imuIo.lastStatus,(unsigned long)flight.imuIo.lastControl,
         cpu[0],cpu[1],cpu[2],cpu[3],cpu[4],cpu[5],
-        irqShare,irqHz,(unsigned long)(irq.maxCycles/cyclesPerUs),cyclesPerObservedUs,(unsigned long)radioTiming.jobs,
-        (unsigned long)radioTiming.maxUs[0],(unsigned long)radioTiming.maxUs[1],
-        (unsigned long)radioTiming.maxUs[2],(unsigned long)radioTiming.maxUs[3],
+        (unsigned long)stats.jobs,
+        (unsigned long)stats.maxUs[0],(unsigned long)stats.maxUs[1],
+        (unsigned long)stats.maxUs[2],(unsigned long)stats.maxUs[3],
         (unsigned long)t.stageMaxUs[0],(unsigned long)t.stageMaxUs[1],
         (unsigned long)t.stageMaxUs[2],(unsigned long)t.stageMaxUs[3],
         (unsigned long)navigation.inputAgeUs,unsigned(flight.motorBlocks),
@@ -209,10 +212,6 @@ void printTiming(const AppMessages::FlightState& flight){
         unsigned(motors.lastStopPhase),diagnosticUs(motors.lastStopBaseUs),
         diagnosticUs(motors.lastStopCorrectionUs[0]),diagnosticUs(motors.lastStopCorrectionUs[1]),
         diagnosticUs(motors.lastStopCorrectionUs[2]),
-        unsigned(output.requested[0]),unsigned(output.requested[1]),unsigned(output.requested[2]),unsigned(output.requested[3]),
-        unsigned(output.applied[0][0]),unsigned(output.applied[1][0]),
-        unsigned(output.timerEnabled),unsigned(output.dmaEnabled),unsigned(output.activeBuffer),
-        unsigned(output.remaining),(unsigned long)output.dmaErrors,
         unsigned(flight.drone.control.armSwitchEnabled),
         (unsigned long)radio.rcPackets,(unsigned long)radio.rcLost,
         (unsigned long)(radio.rcPackets?uint32_t(millis()-radio.rcLastMs):UINT32_MAX),
@@ -225,8 +224,20 @@ void printTiming(const AppMessages::FlightState& flight){
         (unsigned long)flight.predictor.maxReportAgeUs,
         diagnosticScaled(flight.predictor.angleErrorRad,57295.7795f),
         diagnosticScaled(flight.predictor.velocityErrorMps,1000),diagnosticScaled(flight.predictor.positionErrorM,1000));
-    radioTiming={};
     length=count>0?min(size_t(count),sizeof(line)-1):0;offset=0;
+}
+
+void serialTask(void*){
+    ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+    for(;;){
+        const uint32_t startUs=micros();
+        printTiming();
+        const uint32_t elapsed=micros()-startUs;
+        taskENTER_CRITICAL();
+        radioTiming.maxUs[3]=max(radioTiming.maxUs[3],elapsed);
+        taskEXIT_CRITICAL();
+        vTaskDelay(pdMS_TO_TICKS(4));
+    }
 }
 
 void sensorTask(void*)
@@ -354,13 +365,10 @@ void radioTask(void*)
         if(receipts.waitQueued)AppExchange::send(AppMessages::EstimatorCommand{
             AppMessages::EstimatorCommandKind::WaitReceipt,receipts.waitSequence});
         const uint32_t telemetryDoneUs=micros();
-        printTiming(flight);
-        const uint32_t radioDoneUs=micros();
-        const uint32_t stages[4]={uint32_t(pollDoneUs-radioStartUs),
-            uint32_t(radioExchangeDoneUs-pollDoneUs),uint32_t(telemetryDoneUs-radioExchangeDoneUs),
-            uint32_t(radioDoneUs-telemetryDoneUs)};
+        const uint32_t stages[3]={uint32_t(pollDoneUs-radioStartUs),
+            uint32_t(radioExchangeDoneUs-pollDoneUs),uint32_t(telemetryDoneUs-radioExchangeDoneUs)};
         ++radioTiming.jobs;
-        for(unsigned i=0;i<4;++i)radioTiming.maxUs[i]=max(radioTiming.maxUs[i],stages[i]);
+        for(unsigned i=0;i<3;++i)radioTiming.maxUs[i]=max(radioTiming.maxUs[i],stages[i]);
         waitForNextPeriod(wake,pdMS_TO_TICKS(4));
     }
 }
@@ -380,10 +388,11 @@ void estimatorTask(void*)
     static AppMessages::NavigationReport report;
     static AppMessages::TelemetryState telemetry;
     uint32_t telemetryUs=0;
-    bool loggingSet=false;
+    bool loggingSet=false, motionArmed=false;
     for(;;){
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(!loggingSet){NavigationEstimator::setWindLogging(radioProfile==Telemetry::Profile::Wind);loggingSet=true;}
+        TickType_t ioTurn=xTaskGetTickCount();
         while(AppExchange::take(input)){
             report.inputAgeUs=uint32_t(micros()-input.raw.sampleUs);
             AppExchange::read(uart);AppExchange::read(sensors);
@@ -403,7 +412,6 @@ void estimatorTask(void*)
             NavigationEstimator::update(state,input.raw,input.rawHealthy);
             NavigationMeasurements::update(state.imu,state.mtf,state.position);
             HomeReference::update(state.imu,state.gps,state.altitude.armed);
-            MotionMonitor::update(state.imu,state.mtf,state.gps,state.barometer,state.altitude,state.position);
             report.estimate=NavigationEstimator::output();report.position=state.position;
             report.verticalAcceleration=state.imu.accZMps2;
             NavigationEstimator::correctionState(report.angleRate,report.velocitySum,report.positionSum);
@@ -411,11 +419,23 @@ void estimatorTask(void*)
             ++report.processedSamples;
             AppExchange::publish(report);
             const uint32_t nowUs=micros();
-            if(!telemetryUs||uint32_t(nowUs-telemetryUs)>=TELEMETRY_INTERVAL_US){
+            const bool telemetryDue=!telemetryUs||
+                uint32_t(nowUs-telemetryUs)>=TELEMETRY_INTERVAL_US;
+            if(telemetryDue||motionArmed!=state.altitude.armed){
+                MotionMonitor::update(state.imu,state.mtf,state.gps,state.barometer,state.altitude,state.position);
+                motionArmed=state.altitude.armed;
+            }
+            if(telemetryDue){
                 AppExchange::read(flight);
                 Telemetry::captureSnapshot(telemetry.snapshot,state,
                     radioProfile==Telemetry::Profile::PositionWaitDebug,&flight.altitudeTuning);
                 AppExchange::publish(telemetry);telemetryUs=nowUs;
+            }
+            // A sustained backlog must still leave a turn for UART and I2C.
+            if(AppExchange::imuPending() &&
+               xTaskGetTickCount()-ioTurn>=pdMS_TO_TICKS(12)){
+                vTaskDelay(1);
+                ioTurn=xTaskGetTickCount();
             }
         }
     }
@@ -451,6 +471,7 @@ void rateTask(void*)
     AppTasks::initializeFlight();
     AppExchange::closeStartup();
     taskHandles[5]=xTaskGetIdleTaskHandle();
+    xTaskNotifyGive(serialHandle);
     configASSERT(NVIC_GetPriority(DMA2_Stream5_IRQn) == 1U);
     configASSERT(NVIC_GetEnableIRQ(DMA2_Stream5_IRQn) != 0U);
 
@@ -469,14 +490,17 @@ namespace AppTasks {
     // All four NVIC bits are preemption priority bits, as required by CM4F.
     HAL_NVIC_SetPriorityGrouping(NVIC_PRIORITYGROUP_4);
     AppExchange::begin();
-    estimatorHandle=xTaskCreateStatic(estimatorTask,"DelayedESKF",1536,nullptr,
+    serialHandle=xTaskCreateStatic(serialTask,"SerialLog",2048,nullptr,
+        tskIDLE_PRIORITY+1,serialStack,&serialTaskStorage);
+    configASSERT(serialHandle);
+    estimatorHandle=xTaskCreateStatic(estimatorTask,"DelayedESKF",4096,nullptr,
         ESTIMATOR_PRIORITY,estimatorStack,&estimatorTaskStorage);
     taskHandles[1]=estimatorHandle;configASSERT(estimatorHandle);
-    taskHandles[2]=xTaskCreateStatic(radioTask,"RadioTask",1024,nullptr,
+    taskHandles[2]=xTaskCreateStatic(radioTask,"RadioTask",2048,nullptr,
         RADIO_PRIORITY,radioStack,&radioTaskStorage);
-    taskHandles[3]=xTaskCreateStatic(uartTask,"UartSensors",1536,nullptr,
+    taskHandles[3]=xTaskCreateStatic(uartTask,"UartSensors",2048,nullptr,
         IO_PRIORITY,uartStack,&uartTaskStorage);
-    taskHandles[4]=xTaskCreateStatic(sensorTask,"I2cPower",1024,nullptr,
+    taskHandles[4]=xTaskCreateStatic(sensorTask,"I2cPower",2048,nullptr,
         IO_PRIORITY,sensorStack,&sensorTaskStorage);
     configASSERT(taskHandles[2]&&taskHandles[3]&&taskHandles[4]);
     const TaskHandle_t task = xTaskCreateStatic(rateTask, "RateTask",
@@ -486,6 +510,20 @@ namespace AppTasks {
     appRtosFailure(); // A working scheduler must not return to Arduino main().
 }
 
+void recordDisarm(CutReason reason,const AltitudeControlState& state,const ImuState& imu,
+                  const ControlState& control,const RadioState& radio){
+    if(!state.armed)return;
+    const auto& out=NavigationRuntime::output();
+    const auto& sync=NavigationRuntime::diagnostics();
+    const uint32_t flags=(control.armSwitchEnabled?1u:0u)|(radio.linkActive?2u:0u)|
+        (imu.initialized?4u:0u)|(imu.rawHealthy?8u:0u)|(imu.attitudeHealthy?16u:0u)|
+        (out.healthy?32u:0u)|(out.heightValid?64u:0u)|(out.ready?128u:0u)|
+        (state.pilotControlEnabled?256u:0u);
+    const uint32_t us=micros(),ms=millis();
+    cut={cut.count+1,ms,uint32_t(reason),uint32_t(state.phase),flags,
+         imu.lastUpdateUs?us-imu.lastUpdateUs:UINT32_MAX,sync.reportAgeUs,out.faultMask,
+         sync.rejectedReports,radio.lastPacketTimeMs?ms-radio.lastPacketTimeMs:UINT32_MAX};
+}
 void notifyEstimator(){xTaskNotifyGive(estimatorHandle);}
 void recordTiming(uint32_t costUs,uint32_t intervalUs,const uint32_t (&stageUs)[4]){
     const uint32_t now=micros();if(!timingStartUs)timingStartUs=now;
@@ -501,8 +539,17 @@ void recordTiming(uint32_t costUs,uint32_t intervalUs,const uint32_t (&stageUs)[
 void publishFlight(const DroneState& s){
     AppExchange::publish(AppMessages::FlightStatus{micros(),s.altitude.armed,s.control.armSwitchEnabled});
     static AppMessages::FlightState flight;
-    flight.drone=s;flight.publishedUs=micros();flight.altitudeTuning=AltitudeController::tuning();
-    recordMotorDiagnostics(s,flight.publishedUs);flight.motors=motorDiagnostics;
+    const uint32_t nowUs=micros();
+    recordMotorDiagnostics(s,nowUs);
+    // Keep the radio arm gate current even between display snapshots.
+    if(flight.publishedUs && uint32_t(nowUs-flight.publishedUs)<TELEMETRY_INTERVAL_US &&
+       flight.drone.altitude.armed==s.altitude.armed &&
+       flight.drone.control.armSwitchEnabled==s.control.armSwitchEnabled &&
+       flight.drone.altitude.phase==s.altitude.phase)return;
+    flight.drone=s;
+    flight.publishedUs=nowUs;
+    flight.altitudeTuning=AltitudeController::tuning();
+    flight.motors=motorDiagnostics;
     flight.predictor=NavigationRuntime::diagnostics();
     flight.imuIo=ImuICM20602::diagnostics();
     flight.motorBlocks=NavigationRuntime::motorBlockReasons();
