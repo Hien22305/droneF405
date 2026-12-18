@@ -132,7 +132,7 @@ void taskCpuShares(unsigned (&share)[7]){
     lastUs=now;
 }
 void printTiming(const AppMessages::FlightState& flight){
-    static char line[1536];static size_t length=0,offset=0;static uint32_t last=0;
+    static char line[1664];static size_t length=0,offset=0;static uint32_t last=0;
     // STM32duino's USBSerial::operator bool() waits 10 ms on every call.
     // Read DTR directly so diagnostics cannot stall Radio or starve the ESKF.
     if(!Serial.dtr()){length=offset=0;return;}
@@ -182,7 +182,7 @@ void printTiming(const AppMessages::FlightState& flight){
         " lastStop=%u/%lu/%u/%d/%d/%d/%d pkt=%04X/%04X/%04X/%04X pb9=%04X/%04X dma=%u/%u/%u/%u/%lX"
         " sw=%u rf=%lu/%lu/%lu/%lu/%u/%u ui=%lu/%lu/%lu/%04X"
         " sync=%lu/%lu/%lu/%lu/%lu/%ld/%ld/%ld"
-        " pollMaxUs=%lu rxFull=%lu staleDrain=%lu ackReject=%lu"
+        " pollMaxUs=%lu rxFull=%lu staleDrain=%lu ackReject=%lu down=%lu/%lu/%lu/%lu/%lu"
         " reject=%u/%lu/%ld/%lu/%ld/%u/%u/%u/%lu/%lu bg=%u/%u\n",
         (unsigned long)t.samples,(unsigned long)t.windowUs,(unsigned long)t.dtMin,
         (unsigned long)t.dtMax,(unsigned long)t.workMax,(unsigned long)t.late,
@@ -240,6 +240,8 @@ void printTiming(const AppMessages::FlightState& flight){
         diagnosticScaled(flight.predictor.velocityErrorMps,1000),diagnosticScaled(flight.predictor.positionErrorM,1000),
         (unsigned long)radio.pollMaxGapUs,(unsigned long)radio.rxFullPolls,
         (unsigned long)radio.staleDrains,(unsigned long)radio.ackRejected,
+        (unsigned long)radio.downDone,(unsigned long)radio.downFailed,
+        (unsigned long)radio.downLate,(unsigned long)radio.downEmpty,(unsigned long)radio.downMaxUs,
         unsigned(flight.predictor.rejectReason),(unsigned long)flight.predictor.rejectAgeUs,
         (long)flight.predictor.rejectRawDeltaUs,(unsigned long)flight.predictor.rejectReplayDtUs,
         (long)flight.predictor.rejectHistoryGapUs,unsigned(flight.predictor.latchReason),
@@ -343,18 +345,21 @@ void radioTask(void*)
     AppExchange::publish(response.input);
     AppExchange::reply(response);
     xTaskNotifyGive(backgroundHandle); // Telemetry::begin has completed.
-    static AppMessages::FlightState flight;
+    static AppMessages::FlightStatus flight;
     TickType_t wake=xTaskGetTickCount();
     for(;;){
         const uint32_t radioStartUs=micros();
         AppExchange::read(flight);
-        RadioLink::poll(response.input,flight.drone.altitude);
+        // Only configuration needs the arm gate. Do not copy the full navigation state at 1 kHz.
+        const bool blockConfig=flight.armed || flight.armSwitchEnabled ||
+            !flight.publishedUs || uint32_t(micros()-flight.publishedUs)>=100000U;
+        const bool changed=RadioLink::poll(response.input,blockConfig);
         const uint32_t pollDoneUs=micros();
         for(unsigned i=0;i<response.input.tuningCount;++i)
             AppExchange::send(response.input.tuning[i]);
-        AppExchange::publish(response.input);
+        if(changed)AppExchange::publish(response.input);
         const uint32_t radioExchangeDoneUs=micros();
-        Telemetry::servicePrepared();
+
         // Count RC exchanges as preparation credits. No formatting in this task.
         for(unsigned i=0;i<response.input.exchanges;++i)xTaskNotifyGive(backgroundHandle);
         const uint32_t telemetryDoneUs=micros();
@@ -364,7 +369,7 @@ void radioTask(void*)
             uint32_t(radioDoneUs-telemetryDoneUs)};
         ++radioTiming.jobs;
         for(unsigned i=0;i<4;++i)radioTiming.maxUs[i]=max(radioTiming.maxUs[i],stages[i]);
-        waitForNextPeriod(wake,pdMS_TO_TICKS(4));
+        waitForNextPeriod(wake,pdMS_TO_TICKS(1));
     }
 }
 void backgroundTask(void*){

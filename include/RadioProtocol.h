@@ -39,14 +39,19 @@ namespace RadioProtocol
     };
     static_assert(sizeof(AltTunePacket)==32,"ALT11 telemetry size");
 
-    constexpr uint32_t RC_LINK_MAGIC = 0x52434C31UL; // RCL1
+    // Separate pipe addresses isolate scheduled traffic from old ACK firmware.
+    constexpr uint8_t UPLINK[6]={'R','C','2','U','P',0};
+    constexpr uint8_t DOWNLINK[6]={'T','M','2','D','N',0};
+    constexpr uint16_t CONTROL_FLAG_REPLY_SLOT=1U<<3;
+    constexpr uint32_t RC_LINK_MAGIC = 0x52434C32UL; // RCL2
     struct RcLinkReport {
         uint32_t magic, lastSequence;
         uint16_t received, missing, maxGapMs, spanMs;
         uint8_t targetLevel, valid;
         uint16_t ageMs;
+        uint32_t receivedTotal, maxGapTotalMs, downStarts;
     };
-    static_assert(sizeof(RcLinkReport)==20, "RCL1 wire layout");
+    static_assert(sizeof(RcLinkReport)==32, "RCL1 wire layout");
 
     constexpr uint32_t PACKET_MAGIC = 0x44524F4EUL;
     constexpr uint32_t PID_CONFIG_MAGIC = 0x50494443UL; // "PIDC"

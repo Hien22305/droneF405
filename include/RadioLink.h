@@ -3,7 +3,8 @@
 namespace RadioLink {
 struct Diagnostics {
     uint32_t pollMaxGapUs=0,rxFullPolls=0,staleDrains=0,ackRejected=0;
-    uint32_t ackAttempts=0,ackQueued=0;
+    uint32_t ackAttempts=0,ackQueued=0; // Legacy CSV positions: grants and TX starts.
+    uint32_t downDone=0,downFailed=0,downLate=0,downEmpty=0,downMaxUs=0;
     uint32_t rcPackets=0,rcLost=0,rcLastMs=0,rcMaxGapMs=0;
     uint32_t uiQueued=0,uiLastMs=0,uiMaxGapMs=0;
     uint16_t uiFlags=0;
@@ -12,5 +13,5 @@ struct Diagnostics {
 const Diagnostics& diagnostics(); // Radio task only.
 bool begin(RadioState&);
 // Radio task decodes into private input. Controller tuning is applied by its owner.
-void poll(AppMessages::RadioInput&,const AltitudeControlState&);
+bool poll(AppMessages::RadioInput&,bool blockConfig);
 }

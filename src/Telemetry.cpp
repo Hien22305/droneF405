@@ -11,21 +11,20 @@
 #include "AppConfig.h"
 #include <STM32FreeRTOS.h>
 namespace {
-struct PreparedAck { uint8_t pipe=0,length=0; uint8_t data[32]={}; };
 StaticQueue_t preparedControl;
-uint8_t preparedBytes[sizeof(PreparedAck)];
+uint8_t preparedBytes[sizeof(Telemetry::Frame)];
 QueueHandle_t preparedQueue=nullptr;
-Telemetry::AckWriter hardwareWriter=nullptr;
-bool queuePrepared(uint8_t pipe,const void* data,uint8_t length){
+bool send(uint8_t,const void* data,uint8_t length){
     if(length>32)return false;
-    PreparedAck packet;packet.pipe=pipe;packet.length=length;
+    Telemetry::Frame packet;
+    packet.preparedMs=millis();
     memcpy(packet.data,data,length);
     return xQueueSend(preparedQueue,&packet,0)==pdPASS;
 }
 const Telemetry::Snapshot* snapshot=nullptr;
 Telemetry::Receipts receipts;
 Telemetry::Profile logProfile=Telemetry::Profile::Position;
-Telemetry::AckWriter send=nullptr;
+
 uint8_t uiTelemetrySequence=0,tuneTelemetrySequence=0;
 uint32_t lastImuQueuedMs=0,lastUiQueuedMs=0;
 bool haveQueuedImu=false,haveQueuedUi=false,queuePositionConfigAckNext=false,queuePidConfigAckNext=false;
@@ -726,7 +725,10 @@ bool queuePidConfigAck(const PidTuningState&);
         const uint32_t age=now-rc.lastPacketTimeMs;
         // Select the most overdue common stream. A repeatedly due UI packet
         // must not starve ARM, motion or RC feedback on a slow return path.
-        const uint32_t periods[4]={exchangeRate>=60?50U:100U,100U,200U,200U};
+        // BASIC has 20 physical slots/s. Rotate four common packet types.
+        // Tune unlocks additional slots for the existing diagnostic fragments.
+        const uint32_t periods[4]={stream?50U:180U,stream?100U:180U,
+                                   stream?200U:180U,stream?200U:180U};
         const uint32_t last[4]={lastUiQueuedMs,lastImuQueuedMs,lastMotionQueuedMs,lastLinkQueuedMs};
         const bool seen[4]={haveQueuedUi,haveQueuedImu,haveQueuedMotion,haveQueuedLink};
         const bool ready[4]={true,true,snapshot->motion.sequence!=0,rc.haveSequence&&age<150U};
@@ -745,7 +747,7 @@ bool queuePidConfigAck(const PidTuningState&);
             else {
                 RadioProtocol::RcLinkReport report{RadioProtocol::RC_LINK_MAGIC,rc.lastSequence,
                     rc.rcReceived,rc.rcMissing,rc.rcMaxGapMs,rc.rcSpanMs,rc.rcTargetLevel,
-                    uint8_t(rc.rcSpanMs!=0),uint16_t(age)};
+                    uint8_t(rc.rcSpanMs!=0),uint16_t(age),0,0,0};
                 queued=send(1,&report,sizeof(report));
             }
             if(queued) {
@@ -824,11 +826,10 @@ bool queuePidConfigAck(const PidTuningState&);
         return send(1, &p, sizeof(p));
     }
 }
-void Telemetry::begin(AckWriter writer,Profile profile){
-    hardwareWriter=writer;
-    preparedQueue=xQueueCreateStatic(1,sizeof(PreparedAck),preparedBytes,&preparedControl);
+void Telemetry::begin(Profile profile){
+    preparedQueue=xQueueCreateStatic(1,sizeof(Frame),preparedBytes,&preparedControl);
     configASSERT(preparedQueue);
-    send=queuePrepared;
+
     logProfile=profile;
     receipts={};
     windPending={};windPart=WindTune::PARTS;windSnapshotId=0;
@@ -845,24 +846,40 @@ void Telemetry::begin(AckWriter writer,Profile profile){
     altitudeLogTurn=0;altitudeEventId=0;altitudeEventPart=RadioProtocol::ALT_FUSION_DEBUG_PARTS;
     altitudeGps={};altitudeGpsId=0;altitudeGpsPart=RadioProtocol::HORIZONTAL_TUNE_PARTS;
     lastAltitudeGpsMs=0;haveAltitudeGps=false;
-    RadioProtocol::UiTelemetryPacket initial{};initial.magic=RadioProtocol::UI_TELEMETRY_MAGIC;
-    initial.sequence=uiTelemetrySequence++;
-    if(hardwareWriter)hardwareWriter(1,&initial,sizeof(initial));
 }
-void Telemetry::servicePrepared(){
-    // Radio owner only. Keep the head until the hardware FIFO accepts it.
-    PreparedAck packet;
-    if(preparedQueue&&xQueuePeek(preparedQueue,&packet,0)==pdPASS&&
-       hardwareWriter&&hardwareWriter(packet.pipe,packet.data,packet.length))
-        xQueueReceive(preparedQueue,&packet,0);
+bool Telemetry::takePrepared(Frame& packet){
+    return preparedQueue && xQueueReceive(preparedQueue,&packet,0)==pdPASS &&
+           uint32_t(millis()-packet.preparedMs)<90U;
 }
-bool Telemetry::canPrepare(){return preparedQueue&&uxQueueSpacesAvailable(preparedQueue)>0;}
+bool Telemetry::canPrepare(){
+    if(!preparedQueue)return false;
+    if(uxQueueSpacesAvailable(preparedQueue))return true;
+    // A lost grant must not leave an expired frame at every subsequent
+    // grant. Refresh the same stream using a new snapshot before its TTL.
+    Frame front;
+    if(xQueuePeek(preparedQueue,&front,0)!=pdPASS ||
+       uint32_t(millis()-front.preparedMs)<60U)return false;
+    // Only this task enqueues. If the radio claimed it, leave its turn intact.
+    if(xQueueReceive(preparedQueue,&front,0)!=pdPASS)return false;
+    uint32_t magic;
+    memcpy(&magic,front.data,sizeof(magic));
+    switch(magic){
+        case RadioProtocol::UI_TELEMETRY_MAGIC: haveQueuedUi=false;break;
+        case RadioProtocol::TUNE_TELEMETRY_MAGIC: haveQueuedImu=false;break;
+        case RadioProtocol::MOTION_TELEMETRY_MAGIC: haveQueuedMotion=false;break;
+        case RadioProtocol::RC_LINK_MAGIC: haveQueuedLink=false;break;
+        case RadioProtocol::PID_CONFIG_ACK_MAGIC: queuePidConfigAckNext=true;break;
+        case RadioProtocol::POSITION_CONFIG_ACK_MAGIC: queuePositionConfigAckNext=true;break;
+        case RadioProtocol::ALT_CONFIG_ACK_MAGIC: queueAltitudeConfigAckNext=true;break;
+    }
+    return true;
+}
 void Telemetry::requestAltitudeAck(){queueAltitudeConfigAckNext=true;}
 void Telemetry::requestPidAck(){queuePidConfigAckNext=true;}
 void Telemetry::requestPositionAck(){queuePositionConfigAckNext=true;}
 void Telemetry::update(const Snapshot& view){
     snapshot=&view;
-    if(!send)return;
+
     const auto& s=view.drone;
     queueTelemetry(s.power,s.imu,s.mtf,s.altitude,s.position,s.pidTuning,
                    s.positionTuning,s.esc,s.gps,s.mag);

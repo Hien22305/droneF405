@@ -24,7 +24,7 @@ struct Receipts {
     bool altitudeQueued=false,waitQueued=false;
     uint32_t altitudeUs=0,waitSequence=0;
 };
-using AckWriter=bool(*)(uint8_t,const void*,uint8_t);
+struct Frame { uint32_t preparedMs=0; uint8_t data[32]{}; };
 // All producers live in Telemetry.cpp. RadioLink selects the log wire
 // interpretation; UI/IMU/MOT1 and tuning ACKs are common to both profiles.
 enum class Profile : uint8_t { Position, Altitude, BarometerSurvey, PositionWaitDebug, Wind };
@@ -33,10 +33,10 @@ void captureBarometer(const Snapshot&); // Background task only.
 Receipts takeReceipts();
 bool needsWaitSnapshot(); // Background owner only; diagnostic getter consumes counters.
 void requestAltitudeAck();
-void begin(AckWriter,Profile profile=Profile::Position);
+void begin(Profile profile=Profile::Position);
 Profile profile();
 void requestPidAck();void requestPositionAck();
 void update(const Snapshot&);
-void servicePrepared(); // Radio owner only; bounded hardware ACK write.
+bool takePrepared(Frame&); // Radio owner, at most one frame per grant.
 bool canPrepare(); // Background owner only; avoid formatting a full queue.
 }

@@ -6,7 +6,7 @@ namespace AppConfig
 {
     // nRF24
     constexpr uint8_t RADIO_CHANNEL = 76;
-    constexpr uint8_t RADIO_ADDRESS[6] = "DRN01";
+    // Pipe addresses are shared in RadioProtocol.h.
     constexpr uint32_t LINK_TIMEOUT_MS = 300;
 
     // Chu kỳ module
