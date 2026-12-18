@@ -22,6 +22,25 @@ unsigned historyHead=0,historyCount=0;
 bool haveRaw=false;
 NavigationRuntime::Diagnostics syncDiagnostics;
 uint16_t blocks=2;
+uint32_t lastGoodUs=0;
+NavigationRuntime::RejectReason alignmentFailure=NavigationRuntime::RejectReason::None;
+uint32_t replayDt=0;int32_t historyGap=0;
+void latch(NavigationRuntime::LatchReason reason){
+    if(!overflowLatched)syncDiagnostics.latchReason=reason;
+    overflowLatched=true;
+}
+void reject(NavigationRuntime::RejectReason reason,uint32_t now,uint32_t rawUs,bool armed){
+    ++syncDiagnostics.rejectedReports;
+    syncDiagnostics.rejectReason=reason;syncDiagnostics.rejectAtUs=now;
+    syncDiagnostics.rejectAgeUs=uint32_t(now-report.estimate.sampleUs);
+    syncDiagnostics.rejectRawDeltaUs=int32_t(rawUs-report.estimate.sampleUs);
+    const bool replayFailure=reason==NavigationRuntime::RejectReason::ReplayDt||
+        reason==NavigationRuntime::RejectReason::ReplayPropagation||
+        reason==NavigationRuntime::RejectReason::ReplayResult;
+    syncDiagnostics.rejectReplayDtUs=replayFailure?replayDt:0;
+    syncDiagnostics.rejectHistoryGapUs=reason==NavigationRuntime::RejectReason::HistoryGap?historyGap:0;
+    syncDiagnostics.rejectArmed=armed;
+}
 bool finiteNominal(const NavigationEskf::Nominal& value){
     float norm=0;
     for(float q:value.q){if(!isfinite(q))return false;norm+=q*q;}
@@ -35,15 +54,18 @@ bool finiteNominal(const NavigationEskf::Nominal& value){
 bool advance(NavigationEskf::Nominal& value,float& vertical,
              const ImuStep& step,const float rate[3],float acceleration[3]){
     const uint32_t delta=uint32_t(step.endUs-step.startUs);
-    if(delta<1000||delta>10000)return false;
+    replayDt=delta;
+    if(delta<1000||delta>10000){alignmentFailure=NavigationRuntime::RejectReason::ReplayDt;return false;}
     const float dt=delta*1e-6f;
-    if(!NavigationEskf::Filter::propagate(value,step.gyro,step.force,dt))return false;
+    if(!NavigationEskf::Filter::propagate(value,step.gyro,step.force,dt)){alignmentFailure=NavigationRuntime::RejectReason::ReplayPropagation;return false;}
     float correction[3];for(unsigned a=0;a<3;++a)correction[a]=rate[a]*dt;
     NavigationEskf::Filter::correctAttitude(value,correction);
     NavigationEskf::Filter::acceleration(value,step.force,acceleration);
-    for(unsigned a=0;a<3;++a)if(!isfinite(acceleration[a]))return false;
+    for(unsigned a=0;a<3;++a)if(!isfinite(acceleration[a])){alignmentFailure=NavigationRuntime::RejectReason::ReplayResult;return false;}
     vertical+=dt/(dt+1/(2*3.14159265359f*5))*(acceleration[2]-vertical);
-    return isfinite(vertical)&&finiteNominal(value);
+    const bool valid=isfinite(vertical)&&finiteNominal(value);
+    if(!valid)alignmentFailure=NavigationRuntime::RejectReason::ReplayResult;
+    return valid;
 }
 void remember(const ImuStep& step){
     if(historyCount==HISTORY_SAMPLES){
@@ -57,8 +79,9 @@ bool alignReport(uint32_t currentUs,NavigationEskf::Nominal& aligned,
     // never a direct replacement with the raw delayed ESKF state.
     aligned=report.estimate.nominal;vertical=report.verticalAcceleration;
     for(unsigned a=0;a<3;++a)acceleration[a]=report.estimate.acceleration[a];
-    if(!finiteNominal(aligned)||!isfinite(vertical))return false;
-    for(float a:report.estimate.acceleration)if(!isfinite(a))return false;
+    if(!finiteNominal(aligned)){alignmentFailure=NavigationRuntime::RejectReason::NominalInvalid;return false;}
+    if(!isfinite(vertical)){alignmentFailure=NavigationRuntime::RejectReason::AccelerationInvalid;return false;}
+    for(float a:report.estimate.acceleration)if(!isfinite(a)){alignmentFailure=NavigationRuntime::RejectReason::AccelerationInvalid;return false;}
     uint32_t cursor=report.estimate.sampleUs;
     // NavigationEstimator normalizes an acquisition timestamp of zero to
     // UINT32_MAX. Match that existing one-microsecond alias across micros wrap.
@@ -70,16 +93,19 @@ bool alignReport(uint32_t currentUs,NavigationEskf::Nominal& aligned,
         }
         if(!exact&&zero)cursor=0;
     }
-    if(int32_t(currentUs-cursor)<0||uint32_t(currentUs-cursor)>MAX_REPORT_AGE_US)return false;
+    if(int32_t(currentUs-cursor)<0){alignmentFailure=NavigationRuntime::RejectReason::FutureTimestamp;return false;}
+    if(uint32_t(currentUs-cursor)>MAX_REPORT_AGE_US){alignmentFailure=NavigationRuntime::RejectReason::ReplayTooOld;return false;}
     replayed=0;
     for(unsigned k=0;k<historyCount&&cursor!=currentUs;++k){
         const auto& h=history[(historyHead+k)%HISTORY_SAMPLES];
         if(int32_t(h.endUs-cursor)<=0)continue;
         // Do not silently integrate over a missing, duplicated or future epoch.
-        if(h.startUs!=cursor||!advance(aligned,vertical,h,report.angleRate,acceleration))return false;
+        if(h.startUs!=cursor){historyGap=int32_t(h.startUs-cursor);alignmentFailure=NavigationRuntime::RejectReason::HistoryGap;return false;}
+        if(!advance(aligned,vertical,h,report.angleRate,acceleration))return false;
         cursor=h.endUs;++replayed;
     }
-    return cursor==currentUs;
+    if(cursor!=currentUs){alignmentFailure=NavigationRuntime::RejectReason::HistoryEnd;return false;}
+    return true;
 }
 void measureAlignment(const NavigationEskf::Nominal& aligned){
     float angle[3];NavigationEskf::Filter::attitudeError(aligned,predictor.q,angle);
@@ -95,7 +121,7 @@ void measureAlignment(const NavigationEskf::Nominal& aligned){
 }
 void command(AppMessages::EstimatorCommandKind kind,uint32_t value,uint8_t phase=0){
     if(!AppExchange::send(AppMessages::EstimatorCommand{kind,value,phase})&&
-       kind==AppMessages::EstimatorCommandKind::Datum)overflowLatched=true;
+       kind==AppMessages::EstimatorCommandKind::Datum)latch(NavigationRuntime::LatchReason::DatumQueueFull);
 }
 }
 namespace NavigationRuntime {
@@ -111,20 +137,21 @@ void recordControlTiming(uint32_t cost,uint32_t dt){
 }
 void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
     const uint32_t now=micros();
+    replayDt=0;historyGap=0;alignmentFailure=RejectReason::None;
     const uint32_t interval=haveRaw?uint32_t(raw.sampleUs-lastRawUs):2000;
     if(healthy&&(!haveRaw||raw.sampleUs!=lastRawUs)){
         ImuStep step;step.startUs=haveRaw?lastRawUs:raw.sampleUs-2000U;step.endUs=raw.sampleUs;
         for(unsigned a=0;a<3;++a){step.gyro[a]=raw.gyroRadS[a];step.force[a]=raw.forceMps2[a];}
         remember(step);
         if(seeded&&!advance(predictor,verticalAcceleration,step,angleRate,out.acceleration))
-            overflowLatched=true;
+            latch(LatchReason::LivePropagation);
     }
     bool newReport=AppExchange::read(report)&&report.estimate.sampleUs!=lastReportUs;
     if(newReport){
         bool finite=true;
         for(unsigned a=0;a<3;++a)finite&=isfinite(report.angleRate[a])&&
             isfinite(report.velocitySum[a])&&isfinite(report.positionSum[a]);
-        if(!finite){overflowLatched=true;newReport=false;++syncDiagnostics.rejectedReports;}
+        if(!finite){latch(LatchReason::ReportRejected);newReport=false;reject(RejectReason::CorrectionNonFinite,now,raw.sampleUs,s.altitude.armed);}
     }
     if(newReport){
         const auto previous=out;
@@ -139,9 +166,10 @@ void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
             seeded=false;overflowLatched=false;
         }
         if(seeded&&session!=out.session&&s.altitude.armed){
-            out.healthy=false;blocks|=4;++syncDiagnostics.rejectedReports;
+            out.healthy=false;blocks|=4;reject(RejectReason::SessionChanged,now,raw.sampleUs,s.altitude.armed);
         }else if(healthy&&out.ready&&out.healthy&&out.attitudeValid){
             syncDiagnostics.reportAgeUs=uint32_t(now-lastReportUs);
+            replayDt=0;historyGap=0;alignmentFailure=RejectReason::ReportTooOld;
             NavigationEskf::Nominal aligned;float vertical,acceleration[3];unsigned replayed=0;
             if(syncDiagnostics.reportAgeUs<=MAX_REPORT_AGE_US&&
                alignReport(raw.sampleUs,aligned,vertical,acceleration,replayed)){
@@ -149,10 +177,11 @@ void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
                 else syncDiagnostics.angleErrorRad=syncDiagnostics.velocityErrorMps=syncDiagnostics.positionErrorM=0;
                 predictor=aligned;verticalAcceleration=vertical;session=out.session;seeded=true;
                 for(unsigned a=0;a<3;++a){angleRate[a]=report.angleRate[a];out.acceleration[a]=acceleration[a];}
+                lastGoodUs=lastReportUs;
                 ++syncDiagnostics.alignedReports;syncDiagnostics.replayedSamples+=replayed;
                 if(syncDiagnostics.reportAgeUs>syncDiagnostics.maxReportAgeUs)
                     syncDiagnostics.maxReportAgeUs=syncDiagnostics.reportAgeUs;
-            }else{overflowLatched=true;++syncDiagnostics.rejectedReports;}
+            }else{latch(LatchReason::ReportRejected);reject(alignmentFailure,now,raw.sampleUs,s.altitude.armed);}
         }
         s.position.correctedFlowX=report.position.correctedFlowX;
         s.position.correctedFlowY=report.position.correctedFlowY;
@@ -230,12 +259,14 @@ void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
         s.position.velocityXCms=predictor.v[0]*100;s.position.velocityYCms=-predictor.v[1]*100;
         s.position.imuAccelXCms2=out.acceleration[0]*100;s.position.imuAccelYCms2=-out.acceleration[1]*100;
     }
+    syncDiagnostics.latched=overflowLatched;
+    syncDiagnostics.lastGoodAgeUs=lastGoodUs?uint32_t(now-lastGoodUs):UINT32_MAX;
     out.lastImuDtUs=interval;
     if(interval>out.maxImuDtUs)out.maxImuDtUs=interval;
     static AppMessages::EstimatorInput input;
     input.raw=raw;input.rawHealthy=healthy;input.imu=s.imu;input.altitude=s.altitude;input.control=s.control;
     if(!AppExchange::send(input)){
-        overflowLatched=true;out.healthy=out.heightValid=out.xyValid=false;s.imu.healthy=s.imu.attitudeHealthy=false;
+        latch(LatchReason::ImuQueueFull);out.healthy=out.heightValid=out.xyValid=false;s.imu.healthy=s.imu.attitudeHealthy=false;syncDiagnostics.latched=overflowLatched;
     }
 }
 }

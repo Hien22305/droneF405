@@ -39,6 +39,15 @@ namespace RadioProtocol
     };
     static_assert(sizeof(AltTunePacket)==32,"ALT11 telemetry size");
 
+    constexpr uint32_t RC_LINK_MAGIC = 0x52434C31UL; // RCL1
+    struct RcLinkReport {
+        uint32_t magic, lastSequence;
+        uint16_t received, missing, maxGapMs, spanMs;
+        uint8_t targetLevel, valid;
+        uint16_t ageMs;
+    };
+    static_assert(sizeof(RcLinkReport)==20, "RCL1 wire layout");
+
     constexpr uint32_t PACKET_MAGIC = 0x44524F4EUL;
     constexpr uint32_t PID_CONFIG_MAGIC = 0x50494443UL; // "PIDC"
 
@@ -50,6 +59,7 @@ namespace RadioProtocol
 
     constexpr uint16_t CONTROL_FLAG_ARM_ENABLE = 1U << 0;
     constexpr uint16_t CONTROL_FLAG_POSITION_HOLD = 1U << 1;
+    constexpr uint16_t CONTROL_FLAG_TUNE_STREAM = 1U << 2;
 
     constexpr float RATE_KP_SCALE = 1000.0f;
     constexpr float RATE_KI_SCALE = 100.0f;
@@ -144,6 +154,8 @@ namespace RadioProtocol
     // GPS Kalman initialization. Optional extension: old receivers ignore the
     // upper bits; new TFTs require PRESENT so old firmware cannot imply WAIT.
     constexpr uint16_t UI_ORIGIN_PRESENT = 1U << 13;
+    constexpr uint16_t UI_MODE_PRESENT = 1U << 14;
+    constexpr uint16_t UI_TUNE_STREAM = 1U << 15;
     constexpr uint8_t UI_ORIGIN_STATE_SHIFT = 4;
     constexpr uint8_t UI_ORIGIN_PROGRESS_SHIFT = 6;
     constexpr uint16_t UI_ORIGIN_STATE_MASK = 3U << UI_ORIGIN_STATE_SHIFT;

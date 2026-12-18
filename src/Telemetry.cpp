@@ -9,7 +9,19 @@
 #include "FusionStatus.h"
 #include "NavigationEstimator.h"
 #include "AppConfig.h"
+#include <STM32FreeRTOS.h>
 namespace {
+struct PreparedAck { uint8_t pipe=0,length=0; uint8_t data[32]={}; };
+StaticQueue_t preparedControl;
+uint8_t preparedBytes[sizeof(PreparedAck)];
+QueueHandle_t preparedQueue=nullptr;
+Telemetry::AckWriter hardwareWriter=nullptr;
+bool queuePrepared(uint8_t pipe,const void* data,uint8_t length){
+    if(length>32)return false;
+    PreparedAck packet;packet.pipe=pipe;packet.length=length;
+    memcpy(packet.data,data,length);
+    return xQueueSend(preparedQueue,&packet,0)==pdPASS;
+}
 const Telemetry::Snapshot* snapshot=nullptr;
 Telemetry::Receipts receipts;
 Telemetry::Profile logProfile=Telemetry::Profile::Position;
@@ -65,6 +77,8 @@ bool queuePidConfigAck(const PidTuningState&);
     }
     uint32_t lastMotionQueuedMs=0;
     bool haveQueuedMotion=false;
+    uint32_t lastLinkQueuedMs=0;
+    bool haveQueuedLink=false;
     bool queueMotionTelemetry() {
         using namespace RadioProtocol;
         const auto& m=snapshot->motion;
@@ -325,6 +339,8 @@ bool queuePidConfigAck(const PidTuningState&);
         const uint32_t nowUs = micros();
         p.fcMs = millis();
         p.magic = UI_TELEMETRY_MAGIC;
+        p.flags |= UI_MODE_PRESENT;
+        if(snapshot->drone.radio.tuneStream) p.flags |= UI_TUNE_STREAM;
         if (isfinite(power.batteryVoltage))
             p.batteryMillivolts = uint16_t(constrain(lroundf(power.batteryVoltage*1000),0L,65535L));
         if (isfinite(power.currentAmp))
@@ -705,57 +721,52 @@ bool queuePidConfigAck(const PidTuningState&);
         const PositionControlState& position,const PidTuningState& pid,const PositionTuningState& tuning,
         const EscState& /*esc*/,const GpsData& gps,const MagData& /*mag*/) {
         const uint32_t now=millis();observeExchange(now);
-        // Complete an immutable five-part event before it times out. Do not
-        // extend TFT/IMU TTLs: these guards bound the temporary deferral.
-        if(logProfile==Telemetry::Profile::Altitude&&
-           altitudeEventPart<RadioProtocol::ALT_FUSION_DEBUG_PARTS) {
-            if(!haveQueuedUi||uint32_t(now-lastUiQueuedMs)>=140U) {
-                if(queueUiTelemetry(power,imu,mtf,altitude,position,gps)) {
-                    lastUiQueuedMs=now;haveQueuedUi=true;
-                } return;
+        const bool stream=snapshot->drone.radio.tuneStream;
+        const auto& rc=snapshot->drone.radio;
+        const uint32_t age=now-rc.lastPacketTimeMs;
+        // Select the most overdue common stream. A repeatedly due UI packet
+        // must not starve ARM, motion or RC feedback on a slow return path.
+        const uint32_t periods[4]={exchangeRate>=60?50U:100U,100U,200U,200U};
+        const uint32_t last[4]={lastUiQueuedMs,lastImuQueuedMs,lastMotionQueuedMs,lastLinkQueuedMs};
+        const bool seen[4]={haveQueuedUi,haveQueuedImu,haveQueuedMotion,haveQueuedLink};
+        const bool ready[4]={true,true,snapshot->motion.sequence!=0,rc.haveSequence&&age<150U};
+        int selected=-1;
+        uint32_t worst=0;
+        for(int i=0;i<4;++i) {
+            if(!ready[i] || (seen[i] && now-last[i]<periods[i]))continue;
+            const uint32_t overdue=seen[i]?uint32_t(now-last[i]-periods[i]):0x7fffffffU;
+            if(selected<0 || overdue>worst){selected=i;worst=overdue;}
+        }
+        if(selected>=0) {
+            bool queued=false;
+            if(selected==0)queued=queueUiTelemetry(power,imu,mtf,altitude,position,gps);
+            else if(selected==1)queued=queueTuneTelemetry(imu,mtf,altitude,position);
+            else if(selected==2)queued=queueMotionTelemetry();
+            else {
+                RadioProtocol::RcLinkReport report{RadioProtocol::RC_LINK_MAGIC,rc.lastSequence,
+                    rc.rcReceived,rc.rcMissing,rc.rcMaxGapMs,rc.rcSpanMs,rc.rcTargetLevel,
+                    uint8_t(rc.rcSpanMs!=0),uint16_t(age)};
+                queued=send(1,&report,sizeof(report));
             }
-            if(!haveQueuedImu||uint32_t(now-lastImuQueuedMs)>=150U) {
-                if(queueTuneTelemetry(imu,mtf,altitude,position)) {
-                    lastImuQueuedMs=now;haveQueuedImu=true;
-                } return;
+            if(queued) {
+                if(selected==0){lastUiQueuedMs=now;haveQueuedUi=true;}
+                else if(selected==1){lastImuQueuedMs=now;haveQueuedImu=true;}
+                else if(selected==2){lastMotionQueuedMs=now;haveQueuedMotion=true;}
+                else {lastLinkQueuedMs=now;haveQueuedLink=true;}
             }
-            if(!haveQueuedMotion||uint32_t(now-lastMotionQueuedMs)>=240U) {
-                if(queueMotionTelemetry()) {lastMotionQueuedMs=now;haveQueuedMotion=true;return;}
-            }
-            if(queueAltitudeEvent())return;
+            return;
         }
-        // On a slow/lossy link retry ageing IMU before optional telemetry.
-        // This only takes priority while UI age still has ample TTL margin.
-        const bool imuUrgent=haveQueuedImu&&uint32_t(now-lastImuQueuedMs)>=180U&&
-            haveQueuedUi&&uint32_t(now-lastUiQueuedMs)<200U;
-        if(imuUrgent) {
-            if(queueTuneTelemetry(imu,mtf,altitude,position)) {lastImuQueuedMs=now;haveQueuedImu=true;} return;
-        }
-        // Preserve the original common display deadlines before optional
-        // logging AND configuration ACK retries. A pending ACK must never
-        // monopolize the slots needed by UI, IMU or MOT1.
-        // UIT4 owns TFT voltage/current, GPS, HOME and altitude together.
-        // At >=60 exchanges/s there is room for 20 Hz fresh UI snapshots;
-        // extra snapshots tolerate isolated lost ACKs without extending TTLs.
-        const uint32_t uiIntervalMs=exchangeRate>=60?50U:100U;
-        if(!haveQueuedUi||uint32_t(now-lastUiQueuedMs)>=uiIntervalMs) {
-            if(queueUiTelemetry(power,imu,mtf,altitude,position,gps)) {lastUiQueuedMs=now;haveQueuedUi=true;} return;
-        }
-        if(!haveQueuedImu||uint32_t(now-lastImuQueuedMs)>=100U) {
-            if(queueTuneTelemetry(imu,mtf,altitude,position)) {lastImuQueuedMs=now;haveQueuedImu=true;} return;
-        }
-        // MOT1 owns TFT horizontal speed, distance and heading. Give its
-        // 200 ms deadline priority over optional ALT/POS diagnostics, even
-        // while a four-part ALT event is pending. Do not advance on failure.
-        if(!haveQueuedMotion||uint32_t(now-lastMotionQueuedMs)>=200U) {
-            if(queueMotionTelemetry()){lastMotionQueuedMs=now;haveQueuedMotion=true;return;}
-        }
+        if(stream && logProfile==Telemetry::Profile::Altitude &&
+           altitudeEventPart<RadioProtocol::ALT_FUSION_DEBUG_PARTS &&
+           queueAltitudeEvent())return;
         // Applied tuning ACKs get the next free slot, ahead of debug traffic.
         if(queuePidConfigAckNext&&queuePidConfigAck(pid)) {queuePidConfigAckNext=false;return;}
         if(queueAltitudeConfigAckNext&&queueAltitudeConfigAck()){queueAltitudeConfigAckNext=false;return;}
         if(queuePositionConfigAckNext&&queuePositionConfigAck(tuning)){
             queuePositionConfigAckNext=false;return;
         }
+        // Basic mode keeps TFT, flight status and applied settings receipts.
+        if(!stream) return;
         if(logProfile==Telemetry::Profile::Wind){
             // Fast data owns the next optional slot whenever due. Diagnostics
             // use only the gaps, never interrupt an in-flight two-part frame.
@@ -814,7 +825,10 @@ bool queuePidConfigAck(const PidTuningState&);
     }
 }
 void Telemetry::begin(AckWriter writer,Profile profile){
-    send=writer;
+    hardwareWriter=writer;
+    preparedQueue=xQueueCreateStatic(1,sizeof(PreparedAck),preparedBytes,&preparedControl);
+    configASSERT(preparedQueue);
+    send=queuePrepared;
     logProfile=profile;
     receipts={};
     windPending={};windPart=WindTune::PARTS;windSnapshotId=0;
@@ -824,6 +838,7 @@ void Telemetry::begin(AckWriter writer,Profile profile){
     surveyPending={};surveyActive={};surveySequence=surveyBaroMs=surveySentSequence=0;
     surveyPart=RadioProtocol::BARO_SURVEY_PARTS;
     haveQueuedAltitudeLog=false;lastAltitudeLogMs=0;
+    haveQueuedLink=false;lastLinkQueuedMs=0;
     haveQueuedMotion=false;lastMotionQueuedMs=0;
     haveAltitudeDiag=haveAltitudeHealth=haveAltitudeEvent=false;
     lastAltitudeDiagMs=lastAltitudeHealthMs=lastAltitudeEventMs=lastAltitudeEventSequence=0;
@@ -832,8 +847,16 @@ void Telemetry::begin(AckWriter writer,Profile profile){
     lastAltitudeGpsMs=0;haveAltitudeGps=false;
     RadioProtocol::UiTelemetryPacket initial{};initial.magic=RadioProtocol::UI_TELEMETRY_MAGIC;
     initial.sequence=uiTelemetrySequence++;
-    if(send)send(1,&initial,sizeof(initial));
+    if(hardwareWriter)hardwareWriter(1,&initial,sizeof(initial));
 }
+void Telemetry::servicePrepared(){
+    // Radio owner only. Keep the head until the hardware FIFO accepts it.
+    PreparedAck packet;
+    if(preparedQueue&&xQueuePeek(preparedQueue,&packet,0)==pdPASS&&
+       hardwareWriter&&hardwareWriter(packet.pipe,packet.data,packet.length))
+        xQueueReceive(preparedQueue,&packet,0);
+}
+bool Telemetry::canPrepare(){return preparedQueue&&uxQueueSpacesAvailable(preparedQueue)>0;}
 void Telemetry::requestAltitudeAck(){queueAltitudeConfigAckNext=true;}
 void Telemetry::requestPidAck(){queuePidConfigAckNext=true;}
 void Telemetry::requestPositionAck(){queuePositionConfigAckNext=true;}

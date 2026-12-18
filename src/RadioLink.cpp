@@ -159,16 +159,66 @@ namespace
         state.pitchAngleTargetDeg = static_cast<float>(state.pitchAngleCd) / 100.0f;
         state.rollAngleTargetDeg = static_cast<float>(state.rollAngleCd) / 100.0f;
     }
+    // RC only. Five completed ~200 ms intervals, independent of ACKs and tuning.
+    struct RcBucket {
+        uint32_t startMs, sequence, lost, maxGap;
+    } rcBuckets[5]{};
+    uint8_t rcHead=0, rcCount=0;
+
+    void sampleRcWindow(uint32_t now, uint32_t sequence, RadioState& state)
+    {
+        const uint32_t gap=now-ackDiagnostics.rcLastMs;
+        if (!state.haveSequence || !rcCount || gap>=1000U ||
+            sequence-state.lastSequence>=0x80000000UL) {
+            rcHead=0;
+            rcCount=1;
+            rcBuckets[0]={now,sequence,state.lostPacketsTotal,0};
+            state.rcReceived=state.rcMissing=state.rcMaxGapMs=state.rcSpanMs=0;
+            return;
+        }
+        // Keep a fixed clock even if a burst of loss crosses a boundary.
+        // Missing sequences become observable only when RC resumes.
+        while (now-rcBuckets[rcHead].startMs>=200U) {
+            const uint32_t end=rcBuckets[rcHead].startMs+200U;
+            const bool onBoundary=now==end;
+            const uint32_t last=onBoundary ? sequence : state.lastSequence;
+            const uint32_t delta=sequence-state.lastSequence;
+            const uint32_t lost=state.lostPacketsTotal-(onBoundary ? 0U : delta-1U);
+            const uint32_t silence=end-ackDiagnostics.rcLastMs;
+            auto& current=rcBuckets[rcHead];
+            if (silence>current.maxGap) current.maxGap=silence;
+            rcHead=(rcHead+1)%5;
+            auto& base=rcBuckets[rcHead];
+            if (rcCount==5) {
+                const uint32_t expected=last-base.sequence;
+                const uint32_t missed=lost-base.lost;
+                state.rcSpanMs=0;
+                if (expected>missed && expected<=65535U) {
+                    state.rcReceived=expected-missed;
+                    state.rcMissing=missed;
+                    state.rcSpanMs=end-base.startMs;
+                    state.rcMaxGapMs=0;
+                    for (const auto& b:rcBuckets)
+                        if (b.maxGap>state.rcMaxGapMs) state.rcMaxGapMs=b.maxGap;
+                }
+            } else ++rcCount;
+            base={end,last,lost,0};
+        }
+        if (now!=rcBuckets[rcHead].startMs && gap>rcBuckets[rcHead].maxGap)
+            rcBuckets[rcHead].maxGap=gap;
+    }
+
     void updatePacketStatistics(uint32_t sequence, RadioState& state)
     {
         const uint32_t now=millis();
         if(ackDiagnostics.rcPackets)
             ackDiagnostics.rcMaxGapMs=max(ackDiagnostics.rcMaxGapMs,uint32_t(now-ackDiagnostics.rcLastMs));
-        ackDiagnostics.rcLastMs=now;
         ++ackDiagnostics.rcPackets;
         state.packetsThisSecond++;
         if (!state.haveSequence)
         {
+            sampleRcWindow(now,sequence,state);
+            ackDiagnostics.rcLastMs=now;
             state.lastSequence = sequence;
             state.haveSequence = true;
             return;
@@ -179,6 +229,8 @@ namespace
         {
             state.lostPacketsTotal += difference - 1;
         }
+        sampleRcWindow(now,sequence,state);
+        ackDiagnostics.rcLastMs=now;
         state.lastSequence = sequence;
     }
     void receivePackets(AppMessages::RadioInput& input,const AltitudeControlState& altitude)
@@ -202,6 +254,7 @@ namespace
 
                 state.lastPacketTimeMs = millis();
                 state.linkActive = true;
+                state.tuneStream = (packet.controlFlags & RadioProtocol::CONTROL_FLAG_TUNE_STREAM)!=0;
                 acceptPowerControl(packet, altitude.armed, state.lastPacketTimeMs);
 
                 control.throttleCommand = packet.throttleCommand;
@@ -384,6 +437,7 @@ void RadioLink::poll(AppMessages::RadioInput& input,const AltitudeControlState& 
     applyPendingPower(altitude.armed, millis());
     updateLinkStatus(input.control,input.radio);
     updatePacketRate(input.radio);
+    input.radio.rcTargetLevel=powerTargetLevel;
     ackDiagnostics.rcLost=input.radio.lostPacketsTotal;
     ackDiagnostics.powerLevel=powerLevel;ackDiagnostics.powerTarget=powerTargetLevel;
 }
