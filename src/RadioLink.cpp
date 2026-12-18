@@ -15,19 +15,24 @@ namespace
 {
     RF24 radio(Pins::NRF_CE, Pins::NRF_CSN);
     RadioLink::Diagnostics ackDiagnostics;
+    uint32_t lastPollUs=0, lastPollMs=0;
 
     // Must match the controller RadioLink.cpp. Reuse the RC reserved word;
     // preserve all protocol headers, payload sizes and ACK telemetry slots.
     constexpr uint16_t POWER_CONTROL_MAGIC = 0xA500U;
     constexpr uint16_t POWER_CONTROL_MASK = 0xFFF8U;
     constexpr uint16_t POWER_RESET_FLAG = 0x0004U;
+    // Bench test: keep adaptive level tracking, force every hardware setting to MIN.
     constexpr uint8_t POWER_LEVELS[] = {
-        RF24_PA_MIN, RF24_PA_LOW, RF24_PA_HIGH, RF24_PA_MAX
+        RF24_PA_MIN, RF24_PA_MIN, RF24_PA_MIN, RF24_PA_MIN
     };
     constexpr uint32_t POWER_WINDOW_MS = 200;
     constexpr uint8_t POWER_MIN_QUALITY = 70;
-    constexpr uint32_t POWER_RC_GAP_MS = 60;
-    // At 250 kbps a 32-byte ACK needs about 1.45 ms including turnaround.
+    constexpr uint32_t POWER_RESET_FRESH_MS = 60;
+    // A short scheduling gap alone is not a reason to jump to MAX.
+    // Keep recovery on sustained silence even if no PA command gets through.
+    constexpr uint32_t POWER_RECOVERY_MS = 150;
+    // Leave a quiet interval for any automatic ACK before changing PA.
     constexpr uint32_t POWER_RX_QUIET_US = 2000;
     uint8_t powerLevel = 0, powerTargetLevel = 0;
     uint32_t powerLastRcMs = 0, powerWindowMs = 0;
@@ -61,7 +66,7 @@ namespace
     void applyPendingPower(bool armed, uint32_t now)
     {
         if (powerResetApplyPending &&
-            (armed || powerLastArmSwitch || uint32_t(now - powerLastRcMs) >= POWER_RC_GAP_MS))
+            (armed || powerLastArmSwitch || uint32_t(now - powerLastRcMs) >= POWER_RESET_FRESH_MS))
         {
             powerResetApplyPending = false;
             powerTargetLevel = max(powerTargetLevel, powerLevel);
@@ -85,7 +90,7 @@ namespace
     {
         // Independent of linkActive/resetCommands(), configuration traffic
         // and failsafe disarming. Silence NEVER grants a reset to MIN.
-        if (uint32_t(now - powerLastRcMs) >= POWER_RC_GAP_MS)
+        if (uint32_t(now - powerLastRcMs) >= POWER_RECOVERY_MS)
             raisePowerLevel(3, now);
     }
 
@@ -193,8 +198,11 @@ namespace
                 RadioProtocol::RcPacket packet {};
                 radio.read(&packet, sizeof(packet));
                 if (packet.magic != RadioProtocol::PACKET_MAGIC) continue;
+                if (state.haveSequence && packet.sequence == state.lastSequence) continue;
 
-                acceptPowerControl(packet, altitude.armed, millis());
+                state.lastPacketTimeMs = millis();
+                state.linkActive = true;
+                acceptPowerControl(packet, altitude.armed, state.lastPacketTimeMs);
 
                 control.throttleCommand = packet.throttleCommand;
                 control.yawRateDps10 = packet.yawRateDps10;
@@ -268,11 +276,9 @@ namespace
 
         if (validPackets)
         {
-            state.lastPacketTimeMs = millis();
-            state.linkActive = true;
-            // One scheduling opportunity per valid packet, not per drain
-            // batch. NRF FIFO is three deep; the receive budget remains six.
-            input.exchanges=validPackets; // Encoded only after control commits tuning.
+            // Coalesce a backlog. The next ACK can carry only one fresh payload.
+            // Configuration traffic never refreshes the RC watchdog.
+            input.exchanges=1;
         }
     }
     void updateLinkStatus(ControlState& control, RadioState& state)
@@ -316,13 +322,14 @@ bool RadioLink::begin(RadioState& state)
     radio.setAutoAck(true);
     radio.enableDynamicPayloads();
     radio.enableAckPayload();
-    radio.setRetries(5, 5); // 1.5 ms ARD supports full 32-byte ACK payloads
+    radio.setRetries(5, 1); // Mirror PTX. Automatic ACKs in PRX do not use ARC.
     radio.openReadingPipe(1, AppConfig::RADIO_ADDRESS);
     radio.startListening();
 
     Telemetry::begin([](uint8_t pipe,const void* data,uint8_t len)->bool{
         ++ackDiagnostics.ackAttempts;
         const bool queued=radio.writeAckPayload(pipe,data,len);
+        if(!queued) ++ackDiagnostics.ackRejected;
         if(queued){
             ++ackDiagnostics.ackQueued;
             if(len==sizeof(RadioProtocol::UiTelemetryPacket)){
@@ -342,6 +349,9 @@ bool RadioLink::begin(RadioState& state)
     state.initialized = true;
     state.linkActive = false;
     state.lastPacketTimeMs = millis();
+    lastPollMs=state.lastPacketTimeMs;
+    lastPollUs=micros();
+    state.haveSequence=false;
     powerLevel = powerTargetLevel = 0;
     powerLastRcMs = state.lastPacketTimeMs;
     powerLastSequence = 0;
@@ -357,8 +367,20 @@ void RadioLink::poll(AppMessages::RadioInput& input,const AltitudeControlState& 
 {
     input.tuningCount=0;input.exchanges=0;
     if (!input.radio.initialized) return;
-    updatePowerSilence(millis());
+    const uint32_t nowUs=micros(),nowMs=millis();
+    ackDiagnostics.pollMaxGapUs=max(ackDiagnostics.pollMaxGapUs,uint32_t(nowUs-lastPollUs));
+    if(radio.isFifo(false)==RF24_FIFO_FULL) ++ackDiagnostics.rxFullPolls;
+    // FIFO entries have no arrival timestamps. Never revive stale commands
+    // after a worker stall longer than the independent control watchdog.
+    if(uint32_t(nowMs-lastPollMs)>AppConfig::LINK_TIMEOUT_MS){
+        radio.flush_rx();
+        ++ackDiagnostics.staleDrains;
+    }
+    lastPollUs=nowUs;
+    lastPollMs=nowMs;
     receivePackets(input,altitude);
+    // Examine pending RC before attributing a long scheduler gap to silence.
+    updatePowerSilence(millis());
     applyPendingPower(altitude.armed, millis());
     updateLinkStatus(input.control,input.radio);
     updatePacketRate(input.radio);

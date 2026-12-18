@@ -118,7 +118,7 @@ struct RadioState
 {
     bool initialized = false;
     bool linkActive = false;
-    uint32_t lastPacketTimeMs = 0;
+    uint32_t lastPacketTimeMs = 0; // Only a new RC sequence refreshes control.
     bool haveSequence = false;
     uint32_t lastSequence = 0;
     uint32_t lostPacketsTotal = 0;

@@ -125,7 +125,7 @@ void taskCpuShares(unsigned (&share)[6]){
     lastUs=now;
 }
 void printTiming(const AppMessages::FlightState& flight){
-    static char line[896];static size_t length=0,offset=0;static uint32_t last=0;
+    static char line[1024];static size_t length=0,offset=0;static uint32_t last=0;
     // STM32duino's USBSerial::operator bool() waits 10 ms on every call.
     // Read DTR directly so diagnostics cannot stall Radio or starve the ESKF.
     if(!Serial.dtr()){length=offset=0;return;}
@@ -170,7 +170,8 @@ void printTiming(const AppMessages::FlightState& flight){
         " minUs=%u/%u/%u/%u stopEvt=%lu/%lu/%lu/%lu disarmEvt=%lu"
         " lastStop=%u/%lu/%u/%d/%d/%d/%d pkt=%04X/%04X/%04X/%04X pb9=%04X/%04X dma=%u/%u/%u/%u/%lX"
         " sw=%u rf=%lu/%lu/%lu/%lu/%u/%u ui=%lu/%lu/%lu/%04X"
-        " sync=%lu/%lu/%lu/%lu/%lu/%ld/%ld/%ld\n",
+        " sync=%lu/%lu/%lu/%lu/%lu/%ld/%ld/%ld"
+        " pollMaxUs=%lu rxFull=%lu staleDrain=%lu ackReject=%lu\n",
         (unsigned long)t.samples,(unsigned long)t.windowUs,(unsigned long)t.dtMin,
         (unsigned long)t.dtMax,(unsigned long)t.workMax,(unsigned long)t.late,
         (unsigned long)AppExchange::runtimeDiagnostics().inputOverflow.load(),
@@ -224,7 +225,9 @@ void printTiming(const AppMessages::FlightState& flight){
         (unsigned long)flight.predictor.rejectedReports,(unsigned long)flight.predictor.reportAgeUs,
         (unsigned long)flight.predictor.maxReportAgeUs,
         diagnosticScaled(flight.predictor.angleErrorRad,57295.7795f),
-        diagnosticScaled(flight.predictor.velocityErrorMps,1000),diagnosticScaled(flight.predictor.positionErrorM,1000));
+        diagnosticScaled(flight.predictor.velocityErrorMps,1000),diagnosticScaled(flight.predictor.positionErrorM,1000),
+        (unsigned long)radio.pollMaxGapUs,(unsigned long)radio.rxFullPolls,
+        (unsigned long)radio.staleDrains,(unsigned long)radio.ackRejected);
     radioTiming={};
     length=count>0?min(size_t(count),sizeof(line)-1):0;offset=0;
 }

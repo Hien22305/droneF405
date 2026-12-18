@@ -2,6 +2,7 @@
 #include "AppMessages.h"
 namespace RadioLink {
 struct Diagnostics {
+    uint32_t pollMaxGapUs=0,rxFullPolls=0,staleDrains=0,ackRejected=0;
     uint32_t ackAttempts=0,ackQueued=0;
     uint32_t rcPackets=0,rcLost=0,rcLastMs=0,rcMaxGapMs=0;
     uint32_t uiQueued=0,uiLastMs=0,uiMaxGapMs=0;
