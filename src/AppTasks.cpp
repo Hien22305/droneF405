@@ -1,3 +1,4 @@
+#include "CcmRam.h"
 #include <STM32FreeRTOS.h>
 #include <Arduino.h>
 #include "AppTasks.h"
@@ -44,23 +45,23 @@ static_assert(BACKGROUND_PRIORITY<ESTIMATOR_PRIORITY,"Background must yield to E
 constexpr uint32_t TELEMETRY_INTERVAL_US=20000; // 50 Hz diagnostics; all IMU samples still reach ESKF.
 static_assert(RATE_PRIORITY>RADIO_PRIORITY&&RADIO_PRIORITY>IO_PRIORITY&&
               IO_PRIORITY>ESTIMATOR_PRIORITY,"Estimator backlog must not starve I/O");
-StaticTask_t rateTaskStorage;
+CCM_ZERO StaticTask_t rateTaskStorage;
 StackType_t rateStack[RATE_STACK_WORDS];
-StaticTask_t idleTaskStorage;
-StackType_t idleStack[configMINIMAL_STACK_SIZE];
-StaticTask_t radioTaskStorage;
+CCM_ZERO StaticTask_t idleTaskStorage;
+CCM_ZERO StackType_t idleStack[configMINIMAL_STACK_SIZE];
+CCM_ZERO StaticTask_t radioTaskStorage;
 StackType_t radioStack[1024];
-StaticTask_t uartTaskStorage;
+CCM_ZERO StaticTask_t uartTaskStorage;
 StackType_t uartStack[1536];
-StaticTask_t sensorTaskStorage;
+CCM_ZERO StaticTask_t sensorTaskStorage;
 StackType_t sensorStack[1024];
 
-StaticTask_t estimatorTaskStorage;
-StackType_t estimatorStack[1536];
+CCM_ZERO StaticTask_t estimatorTaskStorage;
+CCM_ZERO StackType_t estimatorStack[1536];
 TaskHandle_t estimatorHandle=nullptr;
 void estimatorTask(void*);
 
-StaticTask_t backgroundTaskStorage;
+CCM_ZERO StaticTask_t backgroundTaskStorage;
 StackType_t backgroundStack[1536];
 TaskHandle_t backgroundHandle=nullptr;
 void backgroundTask(void*);

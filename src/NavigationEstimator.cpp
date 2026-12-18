@@ -1,3 +1,4 @@
+#include "CcmRam.h"
 #include <Arduino.h>
 #include <math.h>
 #include "NavigationEstimator.h"
@@ -13,7 +14,8 @@ namespace NavigationEstimator {
 namespace {
 using namespace NavigationEstimatorConfig;
 using namespace NavigationEskf;
-Filter ekf;
+CCM_ZERO CcmInitialized<Filter> ekfStorage;
+auto& ekf=ekfStorage.value;
 Output out;
 PositionDiagnostics posDiagnostics;
 GpsQuality::Checker gpsQuality;
@@ -80,8 +82,10 @@ struct Event {
     uint8_t fix=0,sats=0;
     bool positionUpdate=true,headingAtQueue=false;
 };
-Imu history[IMUS];
-Event events[EVENTS];
+CCM_ZERO CcmInitialized<Imu[IMUS]> historyStorage;
+CCM_ZERO CcmInitialized<Event[EVENTS]> eventStorage;
+auto& history=historyStorage.value;
+auto& events=eventStorage.value;
 unsigned head=0,count=0,eventCount=0;
 uint32_t lastImu=0,coreUs=0,startUs=0,lastBaro=0,lastRange=0,lastGps=0,lastGround=0,lastFlowAttempt=0;
 uint32_t groundQuietSince=0;
@@ -119,7 +123,9 @@ WindVelocityInput windGpsInput;
 // Keep 16ms of consumed IMU outputs so a midpoint event can still find its
 // attitude after the core removes that batch from the main history queue.
 struct WindImuOutput {Snapshot output;uint32_t t=0;float gyro[3]={};};
-WindImuOutput windConsumed[8];unsigned windConsumedHead=0,windConsumedCount=0;
+CCM_ZERO CcmInitialized<WindImuOutput[8]> windStorage;
+auto& windConsumed=windStorage.value;
+unsigned windConsumedHead=0,windConsumedCount=0;
 float acceptedFlowSlantM=0;
 int32_t consumedLat=0,consumedLon=0;
 float consumedNorth=0,consumedEast=0,verticalAcceleration=0;

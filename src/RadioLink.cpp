@@ -22,9 +22,9 @@ namespace
     constexpr uint16_t POWER_CONTROL_MAGIC = 0xA500U;
     constexpr uint16_t POWER_CONTROL_MASK = 0xFFF8U;
     constexpr uint16_t POWER_RESET_FLAG = 0x0004U;
-    // Bench test: keep adaptive level tracking, force every hardware setting to MIN.
+    // Adaptive hardware power levels, from minimum to maximum.
     constexpr uint8_t POWER_LEVELS[] = {
-        RF24_PA_MIN, RF24_PA_MIN, RF24_PA_MIN, RF24_PA_MIN
+        RF24_PA_MIN, RF24_PA_LOW, RF24_PA_HIGH, RF24_PA_MAX
     };
     constexpr uint32_t POWER_WINDOW_MS = 200;
     constexpr uint8_t POWER_MIN_QUALITY = 70;
