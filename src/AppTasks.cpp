@@ -1,6 +1,7 @@
 #include "CcmRam.h"
 #include <STM32FreeRTOS.h>
 #include <Arduino.h>
+#include <HardwareTimer.h>
 #include "AppTasks.h"
 #include "AppExchange.h"
 #include "Dshot4F405.h"
@@ -182,7 +183,7 @@ void printTiming(const AppMessages::FlightState& flight){
         " lastStop=%u/%lu/%u/%d/%d/%d/%d pkt=%04X/%04X/%04X/%04X pb9=%04X/%04X dma=%u/%u/%u/%u/%lX"
         " sw=%u rf=%lu/%lu/%lu/%lu/%u/%u ui=%lu/%lu/%lu/%04X"
         " sync=%lu/%lu/%lu/%lu/%lu/%ld/%ld/%ld"
-        " pollMaxUs=%lu rxFull=%lu staleDrain=%lu ackReject=%lu down=%lu/%lu/%lu/%lu/%lu"
+        " pollMaxUs=%lu rxFull=%lu staleDrain=%lu ackReject=%lu down=%lu/%lu/%lu/%lu/%lu turn=%lu/%lu/%lu/%lu"
         " reject=%u/%lu/%ld/%lu/%ld/%u/%u/%u/%lu/%lu bg=%u/%u\n",
         (unsigned long)t.samples,(unsigned long)t.windowUs,(unsigned long)t.dtMin,
         (unsigned long)t.dtMax,(unsigned long)t.workMax,(unsigned long)t.late,
@@ -242,6 +243,8 @@ void printTiming(const AppMessages::FlightState& flight){
         (unsigned long)radio.staleDrains,(unsigned long)radio.ackRejected,
         (unsigned long)radio.downDone,(unsigned long)radio.downFailed,
         (unsigned long)radio.downLate,(unsigned long)radio.downEmpty,(unsigned long)radio.downMaxUs,
+        (unsigned long)radio.turnMinUs,(unsigned long)radio.turnMaxUs,
+        (unsigned long)radio.lateGrant,(unsigned long)radio.lateStart,
         unsigned(flight.predictor.rejectReason),(unsigned long)flight.predictor.rejectAgeUs,
         (long)flight.predictor.rejectRawDeltaUs,(unsigned long)flight.predictor.rejectReplayDtUs,
         (long)flight.predictor.rejectHistoryGapUs,unsigned(flight.predictor.latchReason),
@@ -334,12 +337,44 @@ void uartTask(void*)
 AppMessages::UartRequest uartRequest;
 AppMessages::UartResponse uartResponse;
 
+// TIM7 is a one-shot alarm. SPI and all radio state stay in RadioTask.
+void wakeRadio(){
+    BaseType_t higher=pdFALSE;
+    vTaskNotifyGiveFromISR(taskHandles[2],&higher);
+    portYIELD_FROM_ISR(higher);
+}
+void initRadioAlarm(){
+    static HardwareTimer alarm(TIM7);
+    alarm.setInterruptPriority(7,0);
+    alarm.setPrescaleFactor(alarm.getTimerClkFreq()/1000000U);
+    TIM7->CR1=TIM_CR1_OPM; // no ARR preload
+    TIM7->EGR=TIM_EGR_UG;
+    TIM7->SR=0;
+    alarm.attachInterrupt(wakeRadio);
+}
+void waitRadioAlarm(uint32_t delayUs){
+    if(!delayUs)return;
+    TIM7->ARR=delayUs-1;
+    TIM7->CNT=0;
+    TIM7->SR=0;
+    TIM7->CR1=TIM_CR1_OPM|TIM_CR1_CEN;
+    // Bound a missed alarm even if its IRQ never reaches FreeRTOS.
+    if(!ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(3))){
+        taskENTER_CRITICAL();
+        TIM7->CR1=TIM_CR1_OPM;
+        TIM7->SR=0;
+        NVIC_ClearPendingIRQ(TIM7_IRQn);
+        taskEXIT_CRITICAL();
+        ulTaskNotifyTake(pdTRUE,0);
+    }
+}
 void radioTask(void*)
 {
     static AppMessages::RadioRequest startup;
     static AppMessages::RadioResponse response;
     AppExchange::receive(startup);
     configASSERT(startup.job==AppMessages::RadioJob::Begin);
+    initRadioAlarm();
     RadioLink::begin(response.input.radio);
     response.profile=Telemetry::profile();
     AppExchange::publish(response.input);
@@ -369,7 +404,11 @@ void radioTask(void*)
             uint32_t(radioDoneUs-telemetryDoneUs)};
         ++radioTiming.jobs;
         for(unsigned i=0;i<4;++i)radioTiming.maxUs[i]=max(radioTiming.maxUs[i],stages[i]);
-        waitForNextPeriod(wake,pdMS_TO_TICKS(1));
+        uint32_t delayUs=0;
+        if(RadioLink::nextWake(delayUs)){
+            waitRadioAlarm(delayUs);
+            wake=xTaskGetTickCount();
+        }else waitForNextPeriod(wake,pdMS_TO_TICKS(1));
     }
 }
 void backgroundTask(void*){
@@ -407,7 +446,7 @@ void backgroundTask(void*){
 }
 AppMessages::RadioRequest radioRequest;
 AppMessages::RadioResponse radioResponse;
-Telemetry::Profile radioProfile=Telemetry::Profile::Position;
+Telemetry::Profile radioProfile=Telemetry::Profile::PositionWaitDebug;
 
 void estimatorTask(void*)
 {

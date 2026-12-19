@@ -31,7 +31,7 @@ struct RadioRequest {
 struct RadioResponse {
     RadioInput input;
     Telemetry::Receipts receipts;
-    Telemetry::Profile profile=Telemetry::Profile::Position;
+    Telemetry::Profile profile=Telemetry::Profile::PositionWaitDebug;
     bool needsWaitSnapshot=false;
 };
 enum class UartJob : uint8_t { BeginGps, BeginMtf, Gps, Mtf };

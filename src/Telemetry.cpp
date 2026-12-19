@@ -23,7 +23,7 @@ bool send(uint8_t,const void* data,uint8_t length){
 }
 const Telemetry::Snapshot* snapshot=nullptr;
 Telemetry::Receipts receipts;
-Telemetry::Profile logProfile=Telemetry::Profile::Position;
+Telemetry::Profile logProfile=Telemetry::Profile::PositionWaitDebug;
 
 uint8_t uiTelemetrySequence=0,tuneTelemetrySequence=0;
 uint32_t lastImuQueuedMs=0,lastUiQueuedMs=0;
@@ -784,7 +784,7 @@ bool queuePidConfigAck(const PidTuningState&);
         // Reserve a bounded diagnostic slot; fast/raw traffic must not
         // postpone the FLOW rejection/bias snapshot indefinitely.
         if(queueFusionDiag(position))return;
-        if(logProfile==Telemetry::Profile::PositionWaitDebug&&queuePositionWaitDebug())return;
+        if(queuePositionWaitDebug())return;
         if(queueFast(imu,mtf,altitude,position))return;
         if(queueRawGps(position))return;
         const uint32_t appliedPeriod=exchangeRate>=60?1000U:2000U;

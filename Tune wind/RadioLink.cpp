@@ -15,122 +15,82 @@ namespace
 {
     RF24 radio(Pins::NRF_CE, Pins::NRF_CSN);
     RadioLink::Diagnostics ackDiagnostics;
+    uint32_t lastPollUs=0, lastPollMs=0;
 
-    // Must match the controller RadioLink.cpp. Reuse the RC reserved word;
-    // preserve all protocol headers, payload sizes and ACK telemetry slots.
-    constexpr uint16_t POWER_CONTROL_MAGIC = 0xA500U;
-    constexpr uint16_t POWER_CONTROL_MASK = 0xFFF8U;
-    constexpr uint16_t POWER_RESET_FLAG = 0x0004U;
-    constexpr uint8_t POWER_LEVELS[] = {
-        RF24_PA_MIN, RF24_PA_LOW, RF24_PA_HIGH, RF24_PA_MAX
-    };
-    constexpr uint32_t POWER_WINDOW_MS = 200;
-    constexpr uint8_t POWER_MIN_QUALITY = 70;
-    constexpr uint32_t POWER_RC_GAP_MS = 60;
-    // At 250 kbps a 32-byte ACK needs about 1.45 ms including turnaround.
-    constexpr uint32_t POWER_RX_QUIET_US = 2000;
-    uint8_t powerLevel = 0, powerTargetLevel = 0;
-    uint32_t powerLastRcMs = 0, powerWindowMs = 0;
-    uint32_t powerReceived = 0, powerExpected = 0, powerLastSequence = 0;
-    bool powerHaveSequence = false, powerResetPulseSeen = false;
-    bool powerResetApplyPending = false, powerLastArmSwitch = false;
-    uint32_t powerLastReadUs = 0;
+    // A grant is valid for this RC interval only. Timestamp the previous
+    // empty poll as a conservative lower bound on when RX completed.
+    enum class Phase : uint8_t { Listen, Turn, Sending };
+    Phase phase=Phase::Listen;
+    uint32_t previousPollUs=0, slotUs=0, turnedUs=0, sentUs=0;
+    bool grant=false;
+    Telemetry::Frame pending;
+    constexpr uint32_t LATEST_START_US=2450;
+    constexpr uint32_t REPLY_DELAY_US=590; // from detection of the marked RC
+    constexpr uint32_t CHECK_TX_US=1500;   // 32 bytes, CRC16, 250 kbps
+    uint32_t detectedUs=0;
+    constexpr uint32_t TURN_MIN_US=140;
 
-    void resetPowerWindow(uint32_t now)
-    {
-        powerWindowMs = now;
-        powerReceived = powerExpected = 0;
+    void resumeListening(){
+        radio.startListening();
+        phase=Phase::Listen;
     }
 
-    void setPowerLevel(uint8_t level, uint32_t now)
-    {
-        if (level == powerTargetLevel) return;
-        powerTargetLevel = level;
-        resetPowerWindow(now);
-    }
-
-    void raisePowerLevel(uint8_t level, uint32_t now)
-    {
-        if (level > powerTargetLevel)
-        {
-            powerResetApplyPending = false;
-            setPowerLevel(level, now);
+    void startReturn(const RadioState& state){
+        uint32_t magic;
+        memcpy(&magic,pending.data,sizeof(magic));
+        if(magic==RadioProtocol::RC_LINK_MAGIC){
+            // Capture every counter at the same instant, even after missed slots.
+            RadioProtocol::RcLinkReport p{magic,state.lastSequence,state.rcReceived,
+                state.rcMissing,state.rcMaxGapMs,state.rcSpanMs,3,
+                uint8_t(state.rcSpanMs!=0),uint16_t(millis()-state.lastPacketTimeMs),
+                ackDiagnostics.rcPackets,ackDiagnostics.rcMaxGapMs,ackDiagnostics.ackQueued+1};
+            memcpy(pending.data,&p,sizeof(p));
         }
-    }
-
-    void applyPendingPower(bool armed, uint32_t now)
-    {
-        if (powerResetApplyPending &&
-            (armed || powerLastArmSwitch || uint32_t(now - powerLastRcMs) >= POWER_RC_GAP_MS))
-        {
-            powerResetApplyPending = false;
-            powerTargetLevel = max(powerTargetLevel, powerLevel);
-        }
-        if (powerTargetLevel == powerLevel)
-        {
-            powerResetApplyPending = false;
+        radio.clearStatusFlags();
+        const uint32_t now=micros();
+        if(now-slotUs>LATEST_START_US || now-turnedUs<TURN_MIN_US ||
+           now-detectedUs<REPLY_DELAY_US){
+            ++ackDiagnostics.lateStart;
+            ++ackDiagnostics.downLate;
+            resumeListening();
             return;
         }
-        // Let the hardware finish the current automatic ACK first. Polling
-        // this guard never blocks the 500 Hz loop or flushes either FIFO.
-        if (uint32_t(micros() - powerLastReadUs) < POWER_RX_QUIET_US || radio.available()) return;
-        digitalWrite(Pins::NRF_CE, LOW);
-        radio.setPALevel(POWER_LEVELS[powerTargetLevel]);
-        digitalWrite(Pins::NRF_CE, HIGH);
-        powerLevel = powerTargetLevel;
-        powerResetApplyPending = false;
-    }
-
-    void updatePowerSilence(uint32_t now)
-    {
-        // Independent of linkActive/resetCommands(), configuration traffic
-        // and failsafe disarming. Silence NEVER grants a reset to MIN.
-        if (uint32_t(now - powerLastRcMs) >= POWER_RC_GAP_MS)
-            raisePowerLevel(3, now);
-    }
-
-    void acceptPowerControl(const RadioProtocol::RcPacket& packet,
-                            bool armed, uint32_t now)
-    {
-        const uint32_t difference = packet.sequence - powerLastSequence;
-        if (powerHaveSequence && difference == 0) return;
-        const bool forward = powerHaveSequence && difference < 0x80000000UL;
-        powerHaveSequence = true;
-        powerLastSequence = packet.sequence;
-        powerLastRcMs = now;
-        ++powerReceived;
-        // A transmitter reboot is a new sequence baseline, not billions of
-        // missing RC frames. Cap exceptional forward gaps to bound counters.
-        powerExpected += forward ? min(difference, uint32_t(1000)) : 1U;
-
-        const bool valid = (packet.reserved & POWER_CONTROL_MASK) == POWER_CONTROL_MAGIC;
-        const bool reset = valid && (packet.reserved & POWER_RESET_FLAG) != 0;
-        const bool armSwitch = (packet.controlFlags & RadioProtocol::CONTROL_FLAG_ARM_ENABLE) != 0;
-        powerLastArmSwitch = armSwitch;
-        if (!reset || armSwitch) powerResetPulseSeen = false;
-        if (valid)
-        {
-            const uint8_t requested = uint8_t(packet.reserved & 3U);
-            if (reset && requested == 0 && !powerResetPulseSeen && !armed && !armSwitch)
-            {
-                setPowerLevel(0, now);
-                resetPowerWindow(now);
-                powerResetPulseSeen = true;
-                powerResetApplyPending = true;
-            }
-            // Lower requests are ignored unless the explicit, locally
-            // verified disarm reset above was accepted. Armed only rises.
-            raisePowerLevel(requested, now);
+        if(!radio.startWrite(pending.data,sizeof(pending.data),false)){
+            ++ackDiagnostics.downFailed;
+            radio.flush_tx();
+            resumeListening();
+            return;
         }
-        if (uint32_t(now - powerWindowMs) >= POWER_WINDOW_MS)
-        {
-            if (powerExpected >= 10 && powerReceived * 100U < powerExpected * POWER_MIN_QUALITY &&
-                powerTargetLevel < 3)
-                raisePowerLevel(uint8_t(powerTargetLevel + 1), now);
-            resetPowerWindow(now);
+        sentUs=micros();
+        const uint32_t turn=sentUs-detectedUs;
+        if(!ackDiagnostics.turnMinUs || turn<ackDiagnostics.turnMinUs)
+            ackDiagnostics.turnMinUs=turn;
+        ackDiagnostics.turnMaxUs=max(ackDiagnostics.turnMaxUs,turn);
+        phase=Phase::Sending;
+        ++ackDiagnostics.ackQueued;
+        if(magic==RadioProtocol::UI_TELEMETRY_MAGIC){
+            RadioProtocol::UiTelemetryPacket ui{};
+            memcpy(&ui,pending.data,sizeof(ui));
+            const uint32_t ms=millis();
+            if(ackDiagnostics.uiQueued)
+                ackDiagnostics.uiMaxGapMs=max(ackDiagnostics.uiMaxGapMs,uint32_t(ms-ackDiagnostics.uiLastMs));
+            ackDiagnostics.uiLastMs=ms;
+            ++ackDiagnostics.uiQueued;
+            ackDiagnostics.uiFlags=ui.flags;
         }
     }
 
+    void finishReturn(){
+        const uint8_t result=radio.update() & (RF24_TX_DS|RF24_TX_DF);
+        if(!result && micros()-sentUs<1800U)return;
+        if(result==RF24_TX_DS)++ackDiagnostics.downDone;
+        else {
+            ++ackDiagnostics.downFailed;
+            radio.flush_tx();
+        }
+        resumeListening();
+        ackDiagnostics.downMaxUs=max(ackDiagnostics.downMaxUs,uint32_t(micros()-slotUs));
+    }
 
     void resetCommands(ControlState& state)
     {
@@ -154,16 +114,66 @@ namespace
         state.pitchAngleTargetDeg = static_cast<float>(state.pitchAngleCd) / 100.0f;
         state.rollAngleTargetDeg = static_cast<float>(state.rollAngleCd) / 100.0f;
     }
+    // RC only. Five completed ~200 ms intervals, independent of ACKs and tuning.
+    struct RcBucket {
+        uint32_t startMs, sequence, lost, maxGap;
+    } rcBuckets[5]{};
+    uint8_t rcHead=0, rcCount=0;
+
+    void sampleRcWindow(uint32_t now, uint32_t sequence, RadioState& state)
+    {
+        const uint32_t gap=now-ackDiagnostics.rcLastMs;
+        if (!state.haveSequence || !rcCount || gap>=1000U ||
+            sequence-state.lastSequence>=0x80000000UL) {
+            rcHead=0;
+            rcCount=1;
+            rcBuckets[0]={now,sequence,state.lostPacketsTotal,0};
+            state.rcReceived=state.rcMissing=state.rcMaxGapMs=state.rcSpanMs=0;
+            return;
+        }
+        // Keep a fixed clock even if a burst of loss crosses a boundary.
+        // Missing sequences become observable only when RC resumes.
+        while (now-rcBuckets[rcHead].startMs>=200U) {
+            const uint32_t end=rcBuckets[rcHead].startMs+200U;
+            const bool onBoundary=now==end;
+            const uint32_t last=onBoundary ? sequence : state.lastSequence;
+            const uint32_t delta=sequence-state.lastSequence;
+            const uint32_t lost=state.lostPacketsTotal-(onBoundary ? 0U : delta-1U);
+            const uint32_t silence=end-ackDiagnostics.rcLastMs;
+            auto& current=rcBuckets[rcHead];
+            if (silence>current.maxGap) current.maxGap=silence;
+            rcHead=(rcHead+1)%5;
+            auto& base=rcBuckets[rcHead];
+            if (rcCount==5) {
+                const uint32_t expected=last-base.sequence;
+                const uint32_t missed=lost-base.lost;
+                state.rcSpanMs=0;
+                if (expected>missed && expected<=65535U) {
+                    state.rcReceived=expected-missed;
+                    state.rcMissing=missed;
+                    state.rcSpanMs=end-base.startMs;
+                    state.rcMaxGapMs=0;
+                    for (const auto& b:rcBuckets)
+                        if (b.maxGap>state.rcMaxGapMs) state.rcMaxGapMs=b.maxGap;
+                }
+            } else ++rcCount;
+            base={end,last,lost,0};
+        }
+        if (now!=rcBuckets[rcHead].startMs && gap>rcBuckets[rcHead].maxGap)
+            rcBuckets[rcHead].maxGap=gap;
+    }
+
     void updatePacketStatistics(uint32_t sequence, RadioState& state)
     {
         const uint32_t now=millis();
         if(ackDiagnostics.rcPackets)
             ackDiagnostics.rcMaxGapMs=max(ackDiagnostics.rcMaxGapMs,uint32_t(now-ackDiagnostics.rcLastMs));
-        ackDiagnostics.rcLastMs=now;
         ++ackDiagnostics.rcPackets;
         state.packetsThisSecond++;
         if (!state.haveSequence)
         {
+            sampleRcWindow(now,sequence,state);
+            ackDiagnostics.rcLastMs=now;
             state.lastSequence = sequence;
             state.haveSequence = true;
             return;
@@ -174,27 +184,34 @@ namespace
         {
             state.lostPacketsTotal += difference - 1;
         }
+        sampleRcWindow(now,sequence,state);
+        ackDiagnostics.rcLastMs=now;
         state.lastSequence = sequence;
     }
-    void receivePackets(AppMessages::RadioInput& input,const AltitudeControlState& altitude)
+    void receivePackets(AppMessages::RadioInput& input,bool blockConfig)
     {
         auto& control=input.control;auto& imuTuning=input.imuTuning;auto& state=input.radio;
         input.tuningCount=0;input.exchanges=0;
         uint8_t validPackets = 0;
 
         uint8_t budget=AppMessages::RADIO_PACKET_BUDGET;
-        while (budget-- && radio.available())
+        // The caller has already checked the first packet.
+        do
         {
-            const uint8_t payloadSize = radio.getDynamicPayloadSize();
-            powerLastReadUs = micros();
-
-            if (payloadSize == sizeof(RadioProtocol::RcPacket))
+            uint8_t raw[32]{};
+            radio.read(raw,sizeof(raw));
+            uint32_t magic;
+            memcpy(&magic,raw,sizeof(magic));
+            if (magic==RadioProtocol::PACKET_MAGIC)
             {
                 RadioProtocol::RcPacket packet {};
-                radio.read(&packet, sizeof(packet));
-                if (packet.magic != RadioProtocol::PACKET_MAGIC) continue;
+                memcpy(&packet,raw,sizeof(packet));
+                if (state.haveSequence && packet.sequence == state.lastSequence) continue;
 
-                acceptPowerControl(packet, altitude.armed, millis());
+                state.lastPacketTimeMs = millis();
+                state.linkActive = true;
+                state.tuneStream = (packet.controlFlags & RadioProtocol::CONTROL_FLAG_TUNE_STREAM)!=0;
+                grant=(packet.controlFlags & RadioProtocol::CONTROL_FLAG_REPLY_SLOT)!=0;
 
                 control.throttleCommand = packet.throttleCommand;
                 control.yawRateDps10 = packet.yawRateDps10;
@@ -216,18 +233,13 @@ namespace
                 updatePacketStatistics(packet.sequence, state);
                 ++validPackets;
             }
-            else if (payloadSize == sizeof(RadioProtocol::PidConfigPacket))
+            else
             {
-                // Both configuration packets are 32 bytes. Dispatch by magic.
-                uint8_t raw[32] {};
-                radio.read(raw, sizeof(raw));
-                uint32_t magic = 0;
-                memcpy(&magic, raw, sizeof(magic));
                 if (magic == RadioProtocol::PID_CONFIG_MAGIC)
                 {
                     RadioProtocol::PidConfigPacket p {};
                     memcpy(&p, raw, sizeof(p));
-                    if (!altitude.armed && !control.armSwitchEnabled) {
+                    if (!blockConfig && !control.armSwitchEnabled) {
                         auto& request=input.tuning[input.tuningCount++];
                         request.kind=AppMessages::TuningKind::Pid;request.packet.pid=p;++validPackets;
                     }
@@ -236,7 +248,7 @@ namespace
                 {
                     RadioProtocol::PositionConfigPacket p {};
                     memcpy(&p, raw, sizeof(p));
-                    if (!altitude.armed && !control.armSwitchEnabled &&
+                    if (!blockConfig && !control.armSwitchEnabled &&
                         ParameterManager::validPositionPacket(p))
                     {
                         auto& request=input.tuning[input.tuningCount++];
@@ -250,7 +262,7 @@ namespace
                     memcpy(&p, raw, sizeof(p));
                     // Apply and acknowledge only a validated packet while
                     // disarmed with the physical arm switch disabled.
-                    if (!altitude.armed && !control.armSwitchEnabled &&
+                    if (!blockConfig && !control.armSwitchEnabled &&
                         ParameterManager::validAltitudePacket(p))
                     {
                         auto& request=input.tuning[input.tuningCount++];
@@ -259,20 +271,13 @@ namespace
                     }
                 }
             }
-            else
-            {
-                uint8_t dump[32] {};
-                radio.read(dump, min(payloadSize, static_cast<uint8_t>(sizeof(dump))));
-            }
-        }
+        } while (--budget && radio.available());
 
         if (validPackets)
         {
-            state.lastPacketTimeMs = millis();
-            state.linkActive = true;
-            // One scheduling opportunity per valid packet, not per drain
-            // batch. NRF FIFO is three deep; the receive budget remains six.
-            input.exchanges=validPackets; // Encoded only after control commits tuning.
+            // Coalesce background preparation credits.
+            // Configuration traffic never refreshes the RC watchdog.
+            input.exchanges=1;
         }
     }
     void updateLinkStatus(ControlState& control, RadioState& state)
@@ -310,58 +315,99 @@ bool RadioLink::begin(RadioState& state)
     }
 
     radio.setChannel(AppConfig::RADIO_CHANNEL);
-    radio.setDataRate(RF24_1MBPS);
-    radio.setPALevel(RF24_PA_MIN);
+    // Verify RF_DR_LOW before enabling the link. Both ends require nRF24L01+.
+    if(!radio.setDataRate(RF24_250KBPS) || radio.getDataRate()!=RF24_250KBPS){
+        state.initialized=false;
+        return false;
+    }
+    radio.setPALevel(RF24_PA_MAX);
     radio.setCRCLength(RF24_CRC_16);
-    radio.setAutoAck(true);
-    radio.enableDynamicPayloads();
-    radio.enableAckPayload();
-    radio.setRetries(5, 5); // 1.5 ms ARD supports full 32-byte ACK payloads
-    radio.openReadingPipe(1, AppConfig::RADIO_ADDRESS);
-    radio.startListening();
-
-    Telemetry::begin([](uint8_t pipe,const void* data,uint8_t len)->bool{
-        ++ackDiagnostics.ackAttempts;
-        const bool queued=radio.writeAckPayload(pipe,data,len);
-        if(queued){
-            ++ackDiagnostics.ackQueued;
-            if(len==sizeof(RadioProtocol::UiTelemetryPacket)){
-                uint32_t magic=0;memcpy(&magic,data,sizeof(magic));
-                if(magic==RadioProtocol::UI_TELEMETRY_MAGIC){
-                    RadioProtocol::UiTelemetryPacket ui{};memcpy(&ui,data,sizeof(ui));
-                    const uint32_t now=millis();
-                    if(ackDiagnostics.uiQueued)
-                        ackDiagnostics.uiMaxGapMs=max(ackDiagnostics.uiMaxGapMs,uint32_t(now-ackDiagnostics.uiLastMs));
-                    ackDiagnostics.uiLastMs=now;++ackDiagnostics.uiQueued;ackDiagnostics.uiFlags=ui.flags;
-                }
-            }
-        }
-        return queued;
-    },Telemetry::Profile::Wind); // Change only this profile selector when switching tune modes.
+    radio.setAutoAck(false);
+    radio.setRetries(0,0);
+    radio.disableDynamicPayloads();
+    radio.setPayloadSize(32);
+    radio.openWritingPipe(RadioProtocol::DOWNLINK);
+    radio.openReadingPipe(1,RadioProtocol::UPLINK);
+    // The Turn phase enforces settling before the CE pulse.
+    radio.txDelay=1;
+    resumeListening();
+    Telemetry::begin(Telemetry::Profile::Wind);
 
     state.initialized = true;
     state.linkActive = false;
     state.lastPacketTimeMs = millis();
-    powerLevel = powerTargetLevel = 0;
-    powerLastRcMs = state.lastPacketTimeMs;
-    powerLastSequence = 0;
-    powerHaveSequence = powerResetPulseSeen = false;
-    powerResetApplyPending = powerLastArmSwitch = false;
-    powerLastReadUs = micros();
-    resetPowerWindow(powerLastRcMs);
+    lastPollMs=state.lastPacketTimeMs;
+    lastPollUs=micros();
+    state.haveSequence=false;
+    ackDiagnostics.powerLevel=ackDiagnostics.powerTarget=state.rcTargetLevel=3;
+    rcCount=0;
     return true;
 }
 const RadioLink::Diagnostics& RadioLink::diagnostics(){return ackDiagnostics;}
 
-void RadioLink::poll(AppMessages::RadioInput& input,const AltitudeControlState& altitude)
+bool RadioLink::nextWake(uint32_t& delayUs)
+{
+    if(phase==Phase::Listen)return false;
+    const uint32_t now=micros();
+    if(phase==Phase::Turn){
+        const uint32_t age=now-detectedUs, settled=now-turnedUs;
+        delayUs=max(age<REPLY_DELAY_US?REPLY_DELAY_US-age:0U,
+                    settled<TURN_MIN_US?TURN_MIN_US-settled:0U);
+    }else{
+        const uint32_t age=now-sentUs;
+        delayUs=age<CHECK_TX_US?CHECK_TX_US-age:100U;
+    }
+    return true;
+}
+
+bool RadioLink::poll(AppMessages::RadioInput& input,bool blockConfig)
 {
     input.tuningCount=0;input.exchanges=0;
-    if (!input.radio.initialized) return;
-    updatePowerSilence(millis());
-    receivePackets(input,altitude);
-    applyPendingPower(altitude.armed, millis());
+    if (!input.radio.initialized) return false;
+    const uint32_t nowUs=micros(),nowMs=millis();
+    ackDiagnostics.pollMaxGapUs=max(ackDiagnostics.pollMaxGapUs,uint32_t(nowUs-lastPollUs));
+    previousPollUs=lastPollUs;
+    lastPollUs=nowUs;
+    const uint32_t elapsedMs=nowMs-lastPollMs;
+    lastPollMs=nowMs;
+    if(phase==Phase::Sending)finishReturn();
+    else if(phase==Phase::Turn)startReturn(input.radio);
+    else {
+        if(elapsedMs>AppConfig::LINK_TIMEOUT_MS){
+            radio.flush_rx();
+            ++ackDiagnostics.staleDrains;
+        }
+        if(radio.available()){
+            if(radio.isFifo(false)==RF24_FIFO_FULL) ++ackDiagnostics.rxFullPolls;
+            grant=false;
+            receivePackets(input,blockConfig);
+            if(grant){
+                ++ackDiagnostics.ackAttempts;
+                slotUs=previousPollUs;
+                detectedUs=nowUs;
+                if(!Telemetry::takePrepared(pending)){
+                    // The radio owner can always provide live RC counters.
+                    ++ackDiagnostics.downEmpty;
+                    const uint32_t magic=RadioProtocol::RC_LINK_MAGIC;
+                    memcpy(pending.data,&magic,sizeof(magic));
+                }
+                if(micros()-slotUs>2050U || radio.available()){
+                    ++ackDiagnostics.lateGrant;
+                    ++ackDiagnostics.downLate;
+                }
+                else {
+                    radio.stopListening();
+                    turnedUs=micros();
+                    phase=Phase::Turn;
+                }
+            }
+        }
+    }
+    const bool wasActive=input.radio.linkActive;
+    const uint32_t previousRate=input.radio.packetsPerSecond;
     updateLinkStatus(input.control,input.radio);
     updatePacketRate(input.radio);
     ackDiagnostics.rcLost=input.radio.lostPacketsTotal;
-    ackDiagnostics.powerLevel=powerLevel;ackDiagnostics.powerTarget=powerTargetLevel;
+    ackDiagnostics.ackRejected=ackDiagnostics.downLate+ackDiagnostics.downFailed;
+    return input.exchanges || wasActive!=input.radio.linkActive || previousRate!=input.radio.packetsPerSecond;
 }

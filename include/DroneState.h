@@ -276,10 +276,7 @@ enum class PositionPhase : uint8_t
 
 struct PositionControlState
 {
-    // Observation only. No debug value feeds flight control.
-    RadioProtocol::PositionDebugSnapshot positionDebug{};
-    bool debugValid = false, debugPending = false;
-    uint32_t debugSequence = 0, debugLastFusionUs = 0;
+    uint32_t debugLastFusionUs = 0;
     bool initialized = false;
     bool requested = false;
     bool active = false;

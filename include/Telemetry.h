@@ -27,13 +27,13 @@ struct Receipts {
 struct Frame { uint32_t preparedMs=0; uint8_t data[32]{}; };
 // All producers live in Telemetry.cpp. RadioLink selects the log wire
 // interpretation; UI/IMU/MOT1 and tuning ACKs are common to both profiles.
-enum class Profile : uint8_t { Position, Altitude, BarometerSurvey, PositionWaitDebug, Wind };
+enum class Profile : uint8_t { Altitude, BarometerSurvey, PositionWaitDebug, Wind };
 void captureSnapshot(Snapshot&,const DroneState&,bool captureWait=false,const RadioProtocol::AltitudeConfigPacket* tuning=nullptr); // Estimator owner only.
 void captureBarometer(const Snapshot&); // Background task only.
 Receipts takeReceipts();
 bool needsWaitSnapshot(); // Background owner only; diagnostic getter consumes counters.
 void requestAltitudeAck();
-void begin(Profile profile=Profile::Position);
+void begin(Profile profile=Profile::PositionWaitDebug);
 Profile profile();
 void requestPidAck();void requestPositionAck();
 void update(const Snapshot&);

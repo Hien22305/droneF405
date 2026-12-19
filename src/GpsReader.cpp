@@ -12,7 +12,6 @@ HardwareSerial gpsSerial(Pins::GPS_RX,Pins::GPS_TX);
 #endif
 GpsParser parser;
 GpsAutoConfig config;
-GpsReader::RawSink rawSink=nullptr;
 enum class PortPhase {Searching,Sending,Draining,Listening,Running};
 PortPhase portPhase=PortPhase::Searching;
 uint32_t currentBaud=38400,phaseMs=0,frameBase=0,lastGoodMs=0,seenFrames=0;
@@ -85,7 +84,6 @@ void servicePort(uint32_t now,bool allow){
     }
 }
 }
-void GpsReader::setRawSink(RawSink sink){rawSink=sink;}
 void GpsReader::begin(GpsData& state){
     parser=GpsParser{};state=parser.data;config.begin(millis());
     currentBaud=38400;phaseMs=lastGoodMs=millis();frameBase=seenFrames=0;
@@ -102,7 +100,6 @@ void GpsReader::update(GpsData& state,bool allow,uint32_t budgetUs){
         const uint32_t receivedUs=micros(),now=millis();
         parser.feed(byte,now,receivedUs);++bytes;
         if(parser.data.protocol==2&&parser.data.epochComplete&&parser.data.sequence!=previous){
-            if(rawSink)rawSink(parser.data,now);
             break; // one new PVT per fast tick; no silently overwritten epoch
         }
     }

@@ -24,7 +24,10 @@ namespace
     uint32_t previousPollUs=0, slotUs=0, turnedUs=0, sentUs=0;
     bool grant=false;
     Telemetry::Frame pending;
-    constexpr uint32_t LATEST_START_US=2350;
+    constexpr uint32_t LATEST_START_US=2450;
+    constexpr uint32_t REPLY_DELAY_US=590; // from detection of the marked RC
+    constexpr uint32_t CHECK_TX_US=1500;   // 32 bytes, CRC16, 250 kbps
+    uint32_t detectedUs=0;
     constexpr uint32_t TURN_MIN_US=140;
 
     void resumeListening(){
@@ -45,7 +48,9 @@ namespace
         }
         radio.clearStatusFlags();
         const uint32_t now=micros();
-        if(now-slotUs>LATEST_START_US || now-turnedUs<TURN_MIN_US){
+        if(now-slotUs>LATEST_START_US || now-turnedUs<TURN_MIN_US ||
+           now-detectedUs<REPLY_DELAY_US){
+            ++ackDiagnostics.lateStart;
             ++ackDiagnostics.downLate;
             resumeListening();
             return;
@@ -57,6 +62,10 @@ namespace
             return;
         }
         sentUs=micros();
+        const uint32_t turn=sentUs-detectedUs;
+        if(!ackDiagnostics.turnMinUs || turn<ackDiagnostics.turnMinUs)
+            ackDiagnostics.turnMinUs=turn;
+        ackDiagnostics.turnMaxUs=max(ackDiagnostics.turnMaxUs,turn);
         phase=Phase::Sending;
         ++ackDiagnostics.ackQueued;
         if(magic==RadioProtocol::UI_TELEMETRY_MAGIC){
@@ -319,7 +328,7 @@ bool RadioLink::begin(RadioState& state)
     radio.setPayloadSize(32);
     radio.openWritingPipe(RadioProtocol::DOWNLINK);
     radio.openReadingPipe(1,RadioProtocol::UPLINK);
-    // The Turn phase provides the settling interval across separate ticks.
+    // The Turn phase enforces settling before the CE pulse.
     radio.txDelay=1;
     resumeListening();
     Telemetry::begin(Telemetry::Profile::PositionWaitDebug);
@@ -335,6 +344,21 @@ bool RadioLink::begin(RadioState& state)
     return true;
 }
 const RadioLink::Diagnostics& RadioLink::diagnostics(){return ackDiagnostics;}
+
+bool RadioLink::nextWake(uint32_t& delayUs)
+{
+    if(phase==Phase::Listen)return false;
+    const uint32_t now=micros();
+    if(phase==Phase::Turn){
+        const uint32_t age=now-detectedUs, settled=now-turnedUs;
+        delayUs=max(age<REPLY_DELAY_US?REPLY_DELAY_US-age:0U,
+                    settled<TURN_MIN_US?TURN_MIN_US-settled:0U);
+    }else{
+        const uint32_t age=now-sentUs;
+        delayUs=age<CHECK_TX_US?CHECK_TX_US-age:100U;
+    }
+    return true;
+}
 
 bool RadioLink::poll(AppMessages::RadioInput& input,bool blockConfig)
 {
@@ -360,13 +384,17 @@ bool RadioLink::poll(AppMessages::RadioInput& input,bool blockConfig)
             if(grant){
                 ++ackDiagnostics.ackAttempts;
                 slotUs=previousPollUs;
+                detectedUs=nowUs;
                 if(!Telemetry::takePrepared(pending)){
                     // The radio owner can always provide live RC counters.
                     ++ackDiagnostics.downEmpty;
                     const uint32_t magic=RadioProtocol::RC_LINK_MAGIC;
                     memcpy(pending.data,&magic,sizeof(magic));
                 }
-                if(micros()-slotUs>2050U || radio.available())++ackDiagnostics.downLate;
+                if(micros()-slotUs>2050U || radio.available()){
+                    ++ackDiagnostics.lateGrant;
+                    ++ackDiagnostics.downLate;
+                }
                 else {
                     radio.stopListening();
                     turnedUs=micros();

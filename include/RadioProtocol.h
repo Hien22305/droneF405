@@ -7,30 +7,6 @@
 
 namespace RadioProtocol
 {
-    constexpr uint32_t GPS_RAW_MAGIC = 0x47525731UL; // GRW1
-    constexpr uint8_t GPS_RAW_VERSION = 1, GPS_RAW_PART_BYTES = 24, GPS_RAW_PARTS = 4;
-    constexpr uint32_t GPS_RAW_TRANSFER_TIMEOUT_MS = 750;
-    constexpr uint16_t RAW_FIX=1U, RAW_POSITION=2U, RAW_ALTITUDE=4U;
-    constexpr uint16_t RAW_VELOCITY=8U, RAW_VELOCITY_3D=16U, RAW_ACCURACY=32U;
-    constexpr uint16_t RAW_HDOP=64U, RAW_PDOP=128U, RAW_COURSE=256U;
-    struct GpsRawSnapshot {
-        uint32_t session, captureSequence, gpsSequence, epochMs, receivedMs, receivedUs;
-        int32_t latE7, lonE7, altitudeMslMm;
-        int32_t velNorthMmS, velEastMmS, velDownMmS, speedMmS, courseE5;
-        uint32_t hAccMm, vAccMm, sAccMmS, checksumErrors, uartBytes, queueDropped, intervalMs;
-        uint16_t hdop100, pdop100, validity;
-        uint8_t fixType, satellites, queueDepth, queuePeak, protocol, reserved;
-    };
-    struct GpsRawFragment {
-        uint32_t magic;
-        uint16_t snapshotId;
-        uint8_t part, version;
-        uint8_t payload[GPS_RAW_PART_BYTES];
-    };
-    static_assert(sizeof(GpsRawSnapshot)==96, "GPS RAW snapshot layout");
-    static_assert(sizeof(GpsRawFragment)==32, "GPS RAW fragment layout");
-
-
     constexpr uint32_t ALT_TUNE_MAGIC=0x415A5431UL; // AZT1, observation only
     struct AltTunePacket {
         uint32_t magic,fcMs;
@@ -222,11 +198,6 @@ namespace RadioProtocol
     static_assert(sizeof(GpsExtendedTelemetryPacket)==32, "GPS extended size");
     constexpr uint32_t GPS_TELEMETRY_MAGIC = 0x47505332UL; // GPS2
     constexpr uint32_t GPS_TIME_TELEMETRY_MAGIC = 0x47505432UL; // GPT2
-    constexpr uint32_t MAG_TELEMETRY_MAGIC = 0x4D414732UL; // MAG2
-    constexpr uint8_t MAG_CONFIGURED = 1U << 0;
-    constexpr uint8_t MAG_HEALTHY = 1U << 1;
-    constexpr uint8_t MAG_OVERFLOW = 1U << 2;
-    constexpr uint8_t MAG_SAMPLE_VALID = 1U << 3;
     struct GpsTelemetryPacket {
         uint32_t magic;
         int32_t latE7, lonE7, altitudeMm, speedMmS, courseE5;
@@ -239,42 +210,15 @@ namespace RadioProtocol
         uint16_t snapshotId, validForMs; // matched GPS2/GPT2; remaining sensor TTL
         uint8_t fixType, protocol, satellitesView, satellitesUsed;
     };
-    struct MagTelemetryPacket {
-        uint32_t magic, sampleSequence, sampleMs, fcMs;
-        int16_t x, y, z; // raw uncalibrated counts, NOT heading
-        uint16_t sampleAgeMs, errors;
-        uint8_t status, flags;
-    };
-
-    // PWR1 complements IMU1. fcMs + imuSequence identify the exact same
-    // FC snapshot. Current is PowerMonitor.currentAmp (already calibrated
-    // and filtered); motor commands are AFTER mixer/ESC limits, not RPM.
-    constexpr uint32_t POWER_MOTOR_TELEMETRY_MAGIC = 0x50575231UL; // PWR1
-    constexpr uint8_t POWER_CURRENT_VALID = 1U << 0;
-    constexpr uint8_t POWER_MOTORS_VALID = 1U << 1;
-    constexpr uint8_t POWER_ARMED = 1U << 2;
-    constexpr uint8_t POWER_ADC_SATURATED = 1U << 3;
-    constexpr uint32_t POWER_SAMPLE_FRESH_MS = 200;
-    struct PowerMotorTelemetryPacket {
-        uint32_t magic, fcMs, powerSampleMs, currentMilliamps;
-        uint16_t motorCommandUs10[4]; // 0.1 equivalent us/count; DShot output
-        uint16_t powerSampleAgeMs; // age at snapshot (not filter group delay)
-        uint16_t sequence;
-        uint8_t flags, imuSequence;
-        uint16_t snapshotAgeMs; // FC queue age when PWR1 was sent
-    };
 
     constexpr uint32_t FAST_TELEMETRY_FRESH_MS = 300;
     constexpr uint32_t GPS_TELEMETRY_FRESH_MS = 1000;
-    constexpr uint32_t MAG_SAMPLE_FRESH_MS = 200;
     static_assert(sizeof(RcPacket) == 24, "RC size");
     static_assert(sizeof(PidConfigPacket) == 32, "PID size");
     static_assert(sizeof(UiTelemetryPacket) == 32, "UI size");
     static_assert(sizeof(TuneTelemetryPacket) == 32, "IMU size");
     static_assert(sizeof(GpsTelemetryPacket) == 32, "GPS size");
     static_assert(sizeof(GpsTimeTelemetryPacket) == 32, "GPS time size");
-    static_assert(sizeof(MagTelemetryPacket) == 28, "MAG size");
-    static_assert(sizeof(PowerMotorTelemetryPacket) == 32, "Power/motor size");
 
     // MOT1 is common to both logging profiles; existing RC/UI/IMU ABI is unchanged.
     constexpr uint32_t MOTION_TELEMETRY_MAGIC=0x4D4F5431UL;
@@ -404,68 +348,21 @@ namespace RadioProtocol
             (!(value.flags&ALT_GPS_VZ_VALID)||isfinite(value.vzMps));
     }
 
-    constexpr uint32_t GPS_EPOCH_MAGIC=0x47504531UL; // GPE1: paired epoch, 2 fragments
-    constexpr uint8_t GPS_EPOCH_PARTS=2;
-    constexpr uint32_t GPS_EPOCH_FRESH_MS=1500U;
-    struct GpsEpochTelemetry {
-        uint32_t gpsSequence,gpsMs;
-        int32_t rawPositionCm[3],positionCm[3];
-        int16_t rawVelocityMmS[3],velocityMmS[3];
-        uint16_t flags,measurementMasks; // accepted bits0..4, rejected bits8..12
-    };
-    static_assert(sizeof(GpsEpochTelemetry)==48,"GPE1 paired body size");
-
-    // NAV1: observation only. No values feed flight control.
-    constexpr uint32_t NAV_TELEMETRY_MAGIC=0x4E415631UL;
+    // HomeReference status flags shared across navigation and UI telemetry.
     constexpr uint16_t NAV_ORIGIN_READY=1U<<0;
-    constexpr uint16_t NAV_HEADING_VALID=1U<<1;
     constexpr uint16_t NAV_POSITION_VALID=1U<<2;
     constexpr uint16_t NAV_UP_VALID=1U<<3;
     constexpr uint16_t NAV_COLLECTING=1U<<4;
     constexpr uint16_t NAV_GPS_QUALITY=1U<<5;
     constexpr uint16_t NAV_STATIONARY=1U<<6;
-    constexpr uint16_t NAV_MAG_REJECTED=1U<<7;
-    constexpr uint32_t NAV_PACKET_FRESH_MS=300;
-    constexpr uint32_t NAV_HEADING_FRESH_MS=200;
-    constexpr uint32_t NAV_GPS_FRESH_MS=2000;
-    struct NavigationTelemetryPacket {
-        uint32_t magic, fcMs;
-        int32_t northCm, eastCm, upCm;
-        uint16_t magneticHeadingCd, trueHeadingCd;
-        uint16_t flags, headingAgeMs, positionAgeMs;
-        uint8_t originProgress, sequence;
-    };
-    static_assert(sizeof(NavigationTelemetryPacket)==32,"NAV must be 32 bytes");
 
-    // GPS55 compact telemetry. Native little endian; 24 payload bytes per fragment.
-    constexpr uint32_t GPS_TUNE_MAGIC=0x4B544631UL; // KTF1
-    constexpr uint32_t GPS_DEBUG_MAGIC=0x4B444231UL; // KDB1
     constexpr uint32_t PID_CONFIG_ACK_MAGIC=0x50494441UL; // PIDA
     using PidConfigAckPacket=PidConfigPacket;
-    constexpr uint8_t GPS_TUNE_PARTS=4,GPS_DEBUG_PARTS=3,COMPACT_PART_BYTES=24;
-    constexpr uint32_t GPS_TUNE_FRESH_MS=800,GPS_DEBUG_FRESH_MS=2000;
-    struct GpsTuneTelemetry {
-        uint32_t sequence,fcMs,gpsSequence,gpsMs;
-        int32_t rawPositionCm[3],positionCm[3],livePositionCm[3];
-        int16_t rawVelocityMmS[3],velocityMmS[3],liveVelocityMmS[3];
-        uint16_t accuracyMm[3],compassHeadingCd,fusedHeadingCd,fieldNorm;
-        uint16_t flags,compassFlags,xyValidForMs,upValidForMs;
-        uint8_t droneFlags,fixType,satellitesUsed,originState,originProgress,gpsQuality;
-    };
-    struct GpsDebugTelemetry {
-        uint32_t fcMs,gpsSequence,gpsMs,rejectedCount,droppedCount;
-        int32_t baroBiasCm,baroRawCm;
-        int16_t biasMmSS[3];
-        uint16_t positionSigmaMm[3],velocitySigmaMmS[3],testRatioMilli[3];
-        uint16_t resetCount,updateMaxUs,flags,reserved16;
-        uint32_t reserved32[3];
-    };
+    constexpr uint8_t COMPACT_PART_BYTES=24;
     struct CompactTelemetryFragment {
         uint32_t magic;uint16_t snapshotId;uint8_t part,age8Ms;
         uint8_t payload[COMPACT_PART_BYTES];
     };
-    static_assert(sizeof(GpsTuneTelemetry)==96,"KTF1 compact body size");
-    static_assert(sizeof(GpsDebugTelemetry)==72,"KDB1 compact body size");
     static_assert(sizeof(CompactTelemetryFragment)==32,"Compact ACK max size");
 
 
@@ -531,91 +428,6 @@ namespace RadioProtocol
                   "AFD2 fragment count");
 
     static_assert(sizeof(PidConfigAckPacket)==32,"PID ACK size");
-    // POS1 is independent of IMU1: TFT/status consumers retain their old data.
-    constexpr uint32_t POSITION_TUNE_MAGIC = 0x504F5331UL; // POS1
-    struct PositionTuneTelemetryPacket {
-        uint32_t magic;
-        int16_t heightCm10, rawFlowXAt1mCms10, rawFlowYAt1mCms10;
-        int8_t mtfVelocityXCms, mtfVelocityYCms;
-        int16_t velocityXCms10, velocityYCms10;
-        int16_t positionXCm10, positionYCm10;
-        int16_t targetPositionXCm10, targetPositionYCm10;
-        int8_t targetVelocityXCms, targetVelocityYCms;
-        int8_t commandedPitchDeg05, commandedRollDeg05;
-        int8_t actualPitchDeg05, actualRollDeg05;
-        uint8_t flowQuality, sequence;
-    };
-    // Reserved minima mean unavailable or out of representable range.
-    constexpr int16_t POS_INVALID_I16 = -32768;
-    constexpr int8_t POS_INVALID_I8 = -128;
-    constexpr uint32_t GPS_DIAGNOSTIC_MAGIC = 0x47444931UL; // GDI1
-    struct GpsDiagnosticTelemetryPacket {
-        uint32_t magic, fcMs, frames, checksumErrors, receivedBytes;
-    };
-    constexpr uint32_t GPS_DIAGNOSTIC_FRESH_MS = 3000;
-    static_assert(sizeof(PositionTuneTelemetryPacket)==32, "POS1 size");
-    static_assert(sizeof(GpsDiagnosticTelemetryPacket)==20, "GDI1 size");
-
-    // PDB1: observation-only, immutable POS/fusion snapshot split into
-    // 32-byte ACKs. All parts share snapshotId; no mixed-sample UDP rows.
-    constexpr uint32_t POSITION_DEBUG_MAGIC = 0x50444231UL;
-    constexpr uint16_t PDBG_HAS_FLOW = 1U << 0;
-    constexpr uint16_t PDBG_ATTEMPTED = 1U << 1;
-    constexpr uint16_t PDBG_ACCEPT_X = 1U << 2;
-    constexpr uint16_t PDBG_ACCEPT_Y = 1U << 3;
-    constexpr uint16_t PDBG_ESTIMATE = 1U << 4;
-    constexpr uint16_t PDBG_REQUESTED = 1U << 5;
-    constexpr uint16_t PDBG_ACTIVE = 1U << 6;
-    constexpr uint16_t PDBG_IMU_VALID = 1U << 7;
-    constexpr uint16_t PDBG_ALT_VALID = 1U << 8;
-    constexpr uint16_t PDBG_LASER_HEALTHY = 1U << 9;
-    constexpr uint16_t PDBG_RANGE_HEALTHY = 1U << 10;
-    constexpr uint16_t PDBG_ARMED = 1U << 11;
-    constexpr uint16_t PDBG_PILOT_ENABLED = 1U << 12;
-    constexpr uint16_t PDBG_FLOW_FRESH = 1U << 13;
-    constexpr uint16_t PDBG_TUNING_RECEIVED = 1U << 14;
-    // 0 inactive, 1 initialized from flow, 2 fusion accepted (see X/Y flags),
-    // 3 skipped by quality, 4 attempted but rejected, 5 gyro history pending,
-    // 6 sensor fallback, 7 queued for delayed fusion (not accepted yet). Initialization is NOT a normal Kalman correction.
-    struct PositionDebugSnapshot {
-        PositionTuneTelemetryPacket tune;
-        uint32_t capturedMs, flowSampleUs, imuSampleUs, processUs, flowSequence;
-        float measurementVariance, innovationVarianceX, innovationVarianceY;
-        float kpPos, kpVel, kpPilot, kiVel, kdVel, brake;
-        uint32_t tuningRevision;
-        int16_t flowHeightCm10, verticalVelocityCms10;
-        int16_t measuredVXCms10, measuredVYCms10;
-        int16_t targetSmoothVXCms10, targetSmoothVYCms10;
-        int16_t imuAccXCms2, imuAccYCms2; // projected, BEFORE bias subtraction
-        int16_t biasXCms2, biasYCms2; // biases BEFORE this sample's correction
-        int16_t predictedVXCms10, predictedVYCms10;
-        int16_t innovationXCms10, innovationYCms10;
-        int16_t deltaVXCms10, deltaVYCms10;
-        int16_t deltaPositionXCm10, deltaPositionYCm10;
-        int16_t gyroCompXAt1mCms10, gyroCompYAt1mCms10;
-        int16_t gyroRollDps10, gyroPitchDps10, gyroYawDps10;
-        uint16_t flowAgeMs, fusionAgeMs, rangeAgeMs, flags;
-        uint8_t phase, fusionStatus, rangeQuality, reserved;
-    };
-    constexpr uint8_t POSITION_DEBUG_PART_BYTES = 24;
-    constexpr uint8_t POSITION_DEBUG_PART_COUNT =
-        (sizeof(PositionDebugSnapshot) + POSITION_DEBUG_PART_BYTES - 1) /
-        POSITION_DEBUG_PART_BYTES;
-    constexpr uint32_t POSITION_DEBUG_FRESH_MS = 300;
-    // Transport/logging deadlines are separate from the live freshness flag.
-    // A complete delayed snapshot is useful offline; it must not look fresh.
-    constexpr uint32_t POSITION_DEBUG_TRANSFER_MS = 800;
-    constexpr uint32_t POSITION_DEBUG_RETAIN_MS = 1500;
-    struct PositionDebugPacket {
-        uint32_t magic;
-        uint16_t snapshotId;
-        uint8_t partIndex, sourceAge10Ms; // ceil(source age/10), NOT arrival age
-        uint8_t payload[POSITION_DEBUG_PART_BYTES];
-    };
-    static_assert(sizeof(float)==4, "POS debug requires IEEE 32-bit float");
-    static_assert(sizeof(PositionDebugSnapshot)==152, "POS debug layout");
-    static_assert(POSITION_DEBUG_PART_COUNT==7, "POS debug part count");
-    static_assert(sizeof(PositionDebugPacket)==32, "POS debug ACK must be 32 bytes");
 }
 
 // Additive Wind tune wire format. Keep the legacy protocol above unchanged.
