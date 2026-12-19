@@ -1,8 +1,5 @@
 #include "Dshot4F405.h"
-
-// Limit the speed optimization experiment to this driver.
-#pragma GCC push_options
-#pragma GCC optimize ("O3")
+#include <string.h>
 
 Dshot4F405 *Dshot4F405::_instance = nullptr;
 Dshot4F405 dshot4;
@@ -12,15 +9,17 @@ Dshot4F405::Dshot4F405()
     : _requestedValue{0, 0, 0, 0},
       _timerClockHz(0),
       _actualTickHz(0),
+      _bitTicks(0),
+      _t0hTicks(0),
+      _t1hTicks(0),
       _started(false)
 {
 }
 
-uint32_t Dshot4F405::getTimer1ClockHz()
+uint32_t Dshot4F405::getTimer4ClockHz()
 {
     // STM32F405:
-    // TIM1 nằm trên APB2. Khi APB2 prescaler != 1, timer clock = 2 x PCLK2.
-    // Tự đọc RCC để không phụ thuộc HAL.
+    // TIM4 nằm trên APB1. Khi APB1 prescaler != 1, timer clock = 2 x PCLK1 (84 MHz ở SYSCLK 168 MHz).
     const uint32_t cfgr = RCC->CFGR;
 
     const uint32_t hpreBits =
@@ -36,20 +35,41 @@ uint32_t Dshot4F405::getTimer1ClockHz()
 
     const uint32_t hclk = SystemCoreClock / hpreDiv;
 
-    const uint32_t ppre2Bits =
-        (cfgr >> RCC_CFGR_PPRE2_Pos) & 0x07UL;
+    const uint32_t ppre1Bits =
+        (cfgr >> RCC_CFGR_PPRE1_Pos) & 0x07UL;
 
-    uint32_t ppre2Div = 1;
-    if (ppre2Bits >= 4)
+    uint32_t ppre1Div = 1;
+    if (ppre1Bits >= 4)
     {
         static const uint8_t table[4] = {2, 4, 8, 16};
-        ppre2Div = table[ppre2Bits - 4];
+        ppre1Div = table[ppre1Bits - 4];
     }
 
-    const uint32_t pclk2 = hclk / ppre2Div;
+    const uint32_t pclk1 = hclk / ppre1Div;
 
-    // APB timer multiplier = 1 when APB prescaler is 1, else 2.
-    return (ppre2Div == 1) ? pclk2 : (pclk2 * 2UL);
+    return (ppre1Div == 1) ? pclk1 : (pclk1 * 2UL);
+}
+
+void Dshot4F405::computeTiming()
+{
+    _timerClockHz = getTimer4ClockHz();
+    _actualTickHz = _timerClockHz;
+
+    // Với TIM4 clock = 84 MHz và DShot300 = 300 kHz:
+    // _bitTicks = 280 (3.3333 us), _t0hTicks = 105 (1.2500 us), _t1hTicks = 210 (2.5000 us).
+    uint32_t ticks = (_timerClockHz + (DSHOT_RATE_HZ / 2UL)) / DSHOT_RATE_HZ;
+    if (ticks < 8UL)
+    {
+        ticks = 8UL;
+    }
+    if (ticks > 65536UL)
+    {
+        ticks = 65536UL;
+    }
+
+    _bitTicks = ticks;
+    _t0hTicks = static_cast<uint16_t>((ticks * 3UL + 4UL) / 8UL);
+    _t1hTicks = static_cast<uint16_t>((ticks * 6UL + 4UL) / 8UL);
 }
 
 uint16_t Dshot4F405::makePacket(uint16_t value, bool telemetry)
@@ -90,84 +110,99 @@ uint16_t Dshot4F405::throttleToDshot(int throttle)
     return (uint16_t)constrain(out, 0L, 2047L);
 }
 
-void Dshot4F405::configureGpio()
+void Dshot4F405::configureGpioLow()
 {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
     (void)RCC->AHB1ENR;
 
-    // PB6, PB7, PB8, PB9 = output push-pull, very high speed, no pull.
-    const uint8_t pins[] = {6, 7, 8, 9};
+    // Neo chân ở mức LOW trước, cài sẵn AF2 (TIM4), tốc độ Medium để giảm nhiễu cạnh xung.
+    GPIOB->BSRR = ALL_RESET_MASK;
 
+    const uint8_t pins[] = {6, 7, 8, 9};
     for (uint8_t i = 0; i < 4; i++)
     {
         const uint8_t pin = pins[i];
         const uint32_t shift = (uint32_t)pin * 2UL;
 
-        GPIOB->MODER &= ~(3UL << shift);
-        GPIOB->MODER |=  (1UL << shift);       // 01 = output
+        if (pin < 8U)
+        {
+            const uint32_t afShift = (uint32_t)pin * 4UL;
+            GPIOB->AFR[0] = (GPIOB->AFR[0] & ~(0x0FUL << afShift)) | (2UL << afShift); // AF2 = TIM4
+        }
+        else
+        {
+            const uint32_t afShift = (uint32_t)(pin - 8U) * 4UL;
+            GPIOB->AFR[1] = (GPIOB->AFR[1] & ~(0x0FUL << afShift)) | (2UL << afShift); // AF2 = TIM4
+        }
 
         GPIOB->OTYPER &= ~(1UL << pin);        // push-pull
 
         GPIOB->OSPEEDR &= ~(3UL << shift);
-        GPIOB->OSPEEDR |=  (3UL << shift);     // very high speed
+        GPIOB->OSPEEDR |=  (1UL << shift);     // 01 = medium speed (~25 MHz, sạch sườn xung 300 kHz)
 
-        GPIOB->PUPDR &= ~(3UL << shift);       // no pull
+        GPIOB->PUPDR &= ~(3UL << shift);
+        GPIOB->PUPDR |=  (2UL << shift);       // 10 = pull-down
+
+        GPIOB->MODER &= ~(3UL << shift);
+        GPIOB->MODER |=  (1UL << shift);       // 01 = output LOW cho tới khi TIM4 sẵn sàng
     }
 
     GPIOB->BSRR = ALL_RESET_MASK;
 }
 
-void Dshot4F405::clearDmaFlags()
+void Dshot4F405::enableGpioTim4Af()
 {
-    // DMA2 Stream5 nằm ở HIFCR, các cờ của Stream5 là bit 6..11.
-    DMA2->HIFCR =
-        (1UL << 6)  |  // CFEIF5
-        (1UL << 8)  |  // CDMEIF5
-        (1UL << 9)  |  // CTEIF5
-        (1UL << 10) |  // CHTIF5
-        (1UL << 11);   // CTCIF5
+    const uint8_t pins[] = {6, 7, 8, 9};
+    for (uint8_t i = 0; i < 4; i++)
+    {
+        const uint32_t shift = (uint32_t)pins[i] * 2UL;
+        GPIOB->MODER = (GPIOB->MODER & ~(3UL << shift)) | (2UL << shift); // 10 = Alternate Function (AF2 TIM4)
+    }
 }
 
-void Dshot4F405::buildFrame(uint32_t *buffer, const uint16_t values[4])
+void Dshot4F405::clearDmaFlags()
+{
+    DMA1->HIFCR =
+        DMA_HIFCR_CFEIF6  |
+        DMA_HIFCR_CDMEIF6 |
+        DMA_HIFCR_CTEIF6  |
+        DMA_HIFCR_CHTIF6  |
+        DMA_HIFCR_CTCIF6;
+}
+
+void Dshot4F405::buildFrame(uint16_t *buffer, const uint16_t values[4])
 {
     const uint16_t packets[4] = {
-        makePacket(values[0], false),
-        makePacket(values[1], false),
-        makePacket(values[2], false),
-        makePacket(values[3], false)
+        makePacket(values[0], false), // M1 = PB9 = TIM4_CH4 (CCR4)
+        makePacket(values[1], false), // M2 = PB7 = TIM4_CH2 (CCR2)
+        makePacket(values[2], false), // M3 = PB8 = TIM4_CH3 (CCR3)
+        makePacket(values[3], false)  // M4 = PB6 = TIM4_CH1 (CCR1)
     };
 
-    // Rebuild all eight slots per bit, including the original separate falling edges.
-    for (unsigned bit = 0; bit < 16; ++bit)
-    {
-        const uint16_t mask = 0x8000U >> bit;
-        const uint32_t lateReset =
-            ((packets[0] & mask) ? RESET_MASK_M1 : 0U) |
-            ((packets[1] & mask) ? RESET_MASK_M2 : 0U) |
-            ((packets[2] & mask) ? RESET_MASK_M3 : 0U) |
-            ((packets[3] & mask) ? RESET_MASK_M4 : 0U);
+    const uint16_t t0 = _t0hTicks;
+    const uint16_t t1 = _t1hTicks;
 
-        uint32_t *slots = buffer + bit * 8;
-        slots[0] = HIGH_MASK;
-        slots[1] = 0;
-        slots[2] = 0;
-        slots[3] = ALL_RESET_MASK ^ lateReset;
-        slots[4] = 0;
-        slots[5] = 0;
-        slots[6] = lateReset;
-        slots[7] = 0;
-    }
-    buffer[ACTIVE_SLOTS - 1] = ALL_RESET_MASK;
-
-    // Force word stores: the linked memset clears just one byte per iteration.
-    volatile uint32_t *words = buffer;
-    #pragma GCC unroll 8
-    for (unsigned slot = ACTIVE_SLOTS; slot < FRAME_SLOTS; ++slot)
+    // Thứ tự thanh ghi burst của TIM4 bắt đầu từ CCR1:
+    // slot[0] -> CCR1 (PB6 = M4)
+    // slot[1] -> CCR2 (PB7 = M2)
+    // slot[2] -> CCR3 (PB8 = M3)
+    // slot[3] -> CCR4 (PB9 = M1)
+    for (unsigned bit = 0; bit < ACTIVE_BITS; ++bit)
     {
-        words[slot] = 0;
+        const uint16_t mask = static_cast<uint16_t>(0x8000U >> bit);
+        uint16_t *slot = buffer + bit * MOTOR_COUNT;
+        slot[0] = (packets[3] & mask) ? t1 : t0;
+        slot[1] = (packets[1] & mask) ? t1 : t0;
+        slot[2] = (packets[2] & mask) ? t1 : t0;
+        slot[3] = (packets[0] & mask) ? t1 : t0;
     }
 
-    // Report the encoded packets for this bank without skipping future rebuilds.
+    // Sau 16 bit dữ liệu, các slot còn lại đều bằng 0 (CCR=0 => PWM Mode 1 giữ mức LOW 0V).
+    for (unsigned i = ACTIVE_BITS * MOTOR_COUNT; i < (ACTIVE_BITS + 2U) * MOTOR_COUNT; ++i)
+    {
+        buffer[i] = 0;
+    }
+
     const unsigned bank = (buffer == _dmaBuffer0) ? 0U : 1U;
     memcpy(_appliedPacket[bank], packets, sizeof(_appliedPacket[bank]));
     __DSB();
@@ -175,87 +210,80 @@ void Dshot4F405::buildFrame(uint32_t *buffer, const uint16_t values[4])
 
 void Dshot4F405::configureTimerAndDma()
 {
-    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN;
-    RCC->AHB1ENR |= RCC_AHB1ENR_DMA2EN;
-    (void)RCC->APB2ENR;
+    RCC->APB1ENR |= RCC_APB1ENR_TIM4EN;
+    RCC->AHB1ENR |= RCC_AHB1ENR_DMA1EN;
+    (void)RCC->APB1ENR;
     (void)RCC->AHB1ENR;
 
-    TIM1->CR1 = 0;
-    TIM1->CR2 = 0;
-    TIM1->SMCR = 0;
-    TIM1->DIER = 0;
-    TIM1->CCER = 0;
-    TIM1->CNT = 0;
+    TIM4->CR1 = 0;
+    TIM4->CR2 = 0;
+    TIM4->SMCR = 0;
+    TIM4->DIER = 0;
+    TIM4->CCER = 0;
 
-    _timerClockHz = getTimer1ClockHz();
-
-    // Chọn tick gần 2.4 MHz. Với F405 168 MHz -> 2.4 MHz chính xác:
-    // 168 / 70 = 2.4 MHz. Với 84 MHz -> 84 / 35 = 2.4 MHz.
-    uint32_t timerDiv =
-        (_timerClockHz + (TICK_RATE_HZ / 2UL)) / TICK_RATE_HZ;
-
-    if (timerDiv < 1UL)
-    {
-        timerDiv = 1UL;
-    }
-
-    if (timerDiv > 65536UL)
-    {
-        timerDiv = 65536UL;
-    }
-
-    _actualTickHz = _timerClockHz / timerDiv;
-
-    TIM1->PSC = 0;
-    TIM1->ARR = timerDiv - 1UL;
-    TIM1->RCR = 0;
-    TIM1->CNT = 0;
-
-    // Chờ 1 update event mỗi timer tick và dùng nó làm DMA request.
-    TIM1->CR1 = TIM_CR1_ARPE;
-    TIM1->EGR = TIM_EGR_UG;
-    TIM1->SR = 0;
-
-    // ---------------- DMA2 Stream5 / Channel6 = TIM1_UP ----------------
-    // Theo RM0090 của STM32F405, TIM1_UP có DMA2 Stream5 Channel6.
-    DMA2_Stream5->CR &= ~DMA_SxCR_EN;
-    while (DMA2_Stream5->CR & DMA_SxCR_EN)
+    DMA1_Stream6->CR &= ~DMA_SxCR_EN;
+    while (DMA1_Stream6->CR & DMA_SxCR_EN)
     {
     }
-
     clearDmaFlags();
 
-    DMA2_Stream5->PAR  = (uint32_t)&GPIOB->BSRR;
-    DMA2_Stream5->M0AR = (uint32_t)_dmaBuffer0;
-    DMA2_Stream5->M1AR = (uint32_t)_dmaBuffer1;
-    DMA2_Stream5->NDTR = FRAME_SLOTS;
+    TIM4->PSC = 0;
+    TIM4->ARR = _bitTicks - 1UL;
+    TIM4->CNT = 0;
+    TIM4->CCR1 = 0;
+    TIM4->CCR2 = 0;
+    TIM4->CCR3 = 0;
+    TIM4->CCR4 = 0;
 
-    DMA2_Stream5->FCR = 0; // Direct mode
+    // PWM Mode 1 (OCxM = 110) + Output Compare Preload (OCxPE = 1) cho cả 4 kênh.
+    TIM4->CCMR1 =
+        TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1 | TIM_CCMR1_OC1PE |
+        TIM_CCMR1_OC2M_2 | TIM_CCMR1_OC2M_1 | TIM_CCMR1_OC2PE;
+    TIM4->CCMR2 =
+        TIM_CCMR2_OC3M_2 | TIM_CCMR2_OC3M_1 | TIM_CCMR2_OC3PE |
+        TIM_CCMR2_OC4M_2 | TIM_CCMR2_OC4M_1 | TIM_CCMR2_OC4PE;
 
-    DMA2_Stream5->CR =
-        (6UL << DMA_SxCR_CHSEL_Pos) | // Channel 6: TIM1_UP
-        DMA_SxCR_PL_1 |               // High priority
-        DMA_SxCR_MSIZE_1 |            // 32-bit memory
-        DMA_SxCR_PSIZE_1 |            // 32-bit peripheral
-        DMA_SxCR_MINC |                // next BSRR word from buffer
-        DMA_SxCR_DIR_0 |               // memory -> peripheral
-        DMA_SxCR_DBM |                 // double buffer mode
-        DMA_SxCR_TCIE;                 // TC interrupt
+    TIM4->CR1 = TIM_CR1_ARPE;
+    // Chốt ARR và CCR1..CCR4 = 0 vào thanh ghi shadow trước khi nối ra chân PB6..PB9.
+    TIM4->EGR = TIM_EGR_UG;
+    TIM4->SR = 0;
 
-    NVIC_SetPriority(DMA2_Stream5_IRQn, 1);
-    NVIC_EnableIRQ(DMA2_Stream5_IRQn);
+    TIM4->CCER =
+        TIM_CCER_CC1E |
+        TIM_CCER_CC2E |
+        TIM_CCER_CC3E |
+        TIM_CCER_CC4E;
 
-    // Enable DMA request source, then start DMA, then generate one UG to send
-    // the first HIGH_MASK word immediately, finally run TIM1.
-    TIM1->DIER = TIM_DIER_UDE;
+    // TIM4_DCR: DBA = 13 (offset CCR1 = 0x34 / 4), DBL = 3 (burst 4 thanh ghi CCR1..CCR4 mỗi UEV).
+    TIM4->DCR = (3UL << TIM_DCR_DBL_Pos) | (13UL << TIM_DCR_DBA_Pos);
 
-    DMA2_Stream5->CR |= DMA_SxCR_EN;
+    // Chuyển PB6..PB9 sang AF2 (TIM4) khi đầu ra OC1..OC4 đã ở mức LOW ổn định.
+    enableGpioTim4Af();
 
-    // UG vừa tạo ở đây là request đầu tiên để phát buffer[0].
-    TIM1->CNT = 0;
-    TIM1->EGR = TIM_EGR_UG;
+    // ---------------- DMA1 Stream6 / Channel2 = TIM4_UP ----------------
+    DMA1_Stream6->PAR  = (uint32_t)&TIM4->DMAR;
+    DMA1_Stream6->M0AR = (uint32_t)_dmaBuffer0;
+    DMA1_Stream6->M1AR = (uint32_t)_dmaBuffer1;
+    DMA1_Stream6->NDTR = FRAME_WORDS;
 
-    TIM1->CR1 |= TIM_CR1_CEN;
+    DMA1_Stream6->FCR = 0; // Direct mode; preload OCxPE hấp thụ mọi jitter nhỏ hơn 3.33 us.
+
+    DMA1_Stream6->CR =
+        (2UL << DMA_SxCR_CHSEL_Pos) |   // Channel 2: TIM4_UP
+        DMA_SxCR_PL_1 | DMA_SxCR_PL_0 | // Very High priority
+        DMA_SxCR_MSIZE_0 |              // 16-bit memory
+        DMA_SxCR_PSIZE_0 |              // 16-bit peripheral (TIM4->DMAR)
+        DMA_SxCR_MINC |                 // memory increment
+        DMA_SxCR_DIR_0 |                // memory -> peripheral
+        DMA_SxCR_DBM |                  // double buffer mode
+        DMA_SxCR_TCIE;                  // transfer complete interrupt
+
+    NVIC_SetPriority(DMA1_Stream6_IRQn, 1);
+    NVIC_EnableIRQ(DMA1_Stream6_IRQn);
+
+    DMA1_Stream6->CR |= DMA_SxCR_EN;
+    TIM4->DIER = TIM_DIER_UDE;
+    TIM4->CR1 |= TIM_CR1_CEN;
 }
 
 void Dshot4F405::begin()
@@ -267,16 +295,20 @@ void Dshot4F405::begin()
 
     _instance = this;
 
-    configureGpio();
+    configureGpioLow();
+    computeTiming();
 
-    const uint16_t zero[4] = {0, 0, 0, 0};
-    buildFrame(_dmaBuffer0, zero);
-    buildFrame(_dmaBuffer1, zero);
+    memset(_dmaBuffer0, 0, sizeof(_dmaBuffer0));
+    memset(_dmaBuffer1, 0, sizeof(_dmaBuffer1));
 
     _requestedValue[0] = 0;
     _requestedValue[1] = 0;
     _requestedValue[2] = 0;
     _requestedValue[3] = 0;
+
+    const uint16_t zero[4] = {0, 0, 0, 0};
+    buildFrame(_dmaBuffer0, zero);
+    buildFrame(_dmaBuffer1, zero);
 
     configureTimerAndDma();
 
@@ -292,6 +324,7 @@ void Dshot4F405::write(uint16_t m1, uint16_t m2, uint16_t m3, uint16_t m4)
 
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
+
     _requestedValue[0] = m1;
     _requestedValue[1] = m2;
     _requestedValue[2] = m3;
@@ -310,15 +343,14 @@ void Dshot4F405::updateInactiveBufferFromRequested()
 {
     uint16_t values[4];
 
-    // Đọc 4 giá trị đã được ghi nguyên tử trong write().
     values[0] = _requestedValue[0];
     values[1] = _requestedValue[1];
     values[2] = _requestedValue[2];
     values[3] = _requestedValue[3];
 
-    // CT=1 => DMA đang phát M1 (buffer1), buffer0 là buffer inactive.
-    // CT=0 => DMA đang phát M0 (buffer0), buffer1 là inactive.
-    if (DMA2_Stream5->CR & DMA_SxCR_CT)
+    // CT=1 => DMA đang phát M1 (_dmaBuffer1), _dmaBuffer0 là inactive.
+    // CT=0 => DMA đang phát M0 (_dmaBuffer0), _dmaBuffer1 là inactive.
+    if (DMA1_Stream6->CR & DMA_SxCR_CT)
     {
         buildFrame(_dmaBuffer0, values);
     }
@@ -332,24 +364,29 @@ void Dshot4F405::stop()
 {
     if (!_started)
     {
-        GPIOB->BSRR = ALL_RESET_MASK;
+        configureGpioLow();
         return;
     }
 
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
 
-    TIM1->CR1 &= ~TIM_CR1_CEN;
-    TIM1->DIER &= ~TIM_DIER_UDE;
+    TIM4->DIER &= ~TIM_DIER_UDE;
+    TIM4->CR1 &= ~TIM_CR1_CEN;
+    TIM4->CCR1 = 0;
+    TIM4->CCR2 = 0;
+    TIM4->CCR3 = 0;
+    TIM4->CCR4 = 0;
+    TIM4->EGR = TIM_EGR_UG;
+    TIM4->CCER = 0;
 
-    DMA2_Stream5->CR &= ~DMA_SxCR_EN;
-    while (DMA2_Stream5->CR & DMA_SxCR_EN)
+    DMA1_Stream6->CR &= ~DMA_SxCR_EN;
+    while (DMA1_Stream6->CR & DMA_SxCR_EN)
     {
     }
 
     clearDmaFlags();
-
-    GPIOB->BSRR = ALL_RESET_MASK;
+    configureGpioLow();
 
     _requestedValue[0] = 0;
     _requestedValue[1] = 0;
@@ -358,68 +395,66 @@ void Dshot4F405::stop()
 
     _started = false;
 
-    if (primask == 0)
-    {
-        __enable_irq();
-    }
+    __set_PRIMASK(primask);
 }
 
 void Dshot4F405::dmaIrqHandler()
 {
-    const uint32_t startCycles=DWT->CYCCNT;
-    // Transfer complete: DMA vừa chuyển sang buffer còn lại.
-    if (DMA2->HISR & (1UL << 11)) // TCIF5
+    const uint32_t startCycles = DWT->CYCCNT;
+    if (DMA1->HISR & DMA_HISR_TCIF6)
     {
-        DMA2->HIFCR = (1UL << 11);
+        DMA1->HIFCR = DMA_HIFCR_CTCIF6;
 
         if (_instance != nullptr)
         {
             _instance->updateInactiveBufferFromRequested();
-            const uint32_t cycles=uint32_t(DWT->CYCCNT-startCycles);
-            _instance->_irqCycles.fetch_add(cycles,std::memory_order_relaxed);
-            _instance->_irqCalls.fetch_add(1,std::memory_order_relaxed);
-            if(cycles>_instance->_irqMaxCycles.load(std::memory_order_relaxed))
-                _instance->_irqMaxCycles.store(cycles,std::memory_order_relaxed);
+            const uint32_t cycles = uint32_t(DWT->CYCCNT - startCycles);
+            _instance->_irqCycles.fetch_add(cycles, std::memory_order_relaxed);
+            _instance->_irqCalls.fetch_add(1, std::memory_order_relaxed);
+            if (cycles > _instance->_irqMaxCycles.load(std::memory_order_relaxed))
+            {
+                _instance->_irqMaxCycles.store(cycles, std::memory_order_relaxed);
+            }
         }
     }
 }
 
-Dshot4F405::IrqTiming Dshot4F405::irqTiming() const{
-    return {_irqCalls.load(std::memory_order_relaxed),_irqCycles.load(std::memory_order_relaxed),
-            _irqMaxCycles.load(std::memory_order_relaxed)};
+Dshot4F405::IrqTiming Dshot4F405::irqTiming() const
+{
+    return {
+        _irqCalls.load(std::memory_order_relaxed),
+        _irqCycles.load(std::memory_order_relaxed),
+        _irqMaxCycles.load(std::memory_order_relaxed)
+    };
 }
 
 Dshot4F405::OutputState Dshot4F405::outputState() const
 {
     OutputState result{};
-    // A task-level BASEPRI lock does not mask this priority-1 ISR. Take a
-    // brief PRIMASK snapshot of raw requests and applied packets; never format inside it.
-    const uint32_t primask=__get_PRIMASK();
+    const uint32_t primask = __get_PRIMASK();
     __disable_irq();
-    for(unsigned motor=0;motor<4;++motor){
-        result.requested[motor]=_requestedValue[motor];
-        result.applied[0][motor]=_appliedPacket[0][motor];
-        result.applied[1][motor]=_appliedPacket[1][motor];
+    for (unsigned motor = 0; motor < 4; ++motor)
+    {
+        result.requested[motor] = _requestedValue[motor];
+        result.applied[0][motor] = _appliedPacket[0][motor];
+        result.applied[1][motor] = _appliedPacket[1][motor];
     }
-    const uint32_t control=DMA2_Stream5->CR;
-    result.dmaErrors=DMA2->HISR&((1UL<<6)|(1UL<<8)|(1UL<<9));
-    result.remaining=uint16_t(DMA2_Stream5->NDTR);
-    result.activeBuffer=(control&DMA_SxCR_CT)?1U:0U;
-    result.timerEnabled=(TIM1->CR1&TIM_CR1_CEN)!=0;
-    result.dmaEnabled=(control&DMA_SxCR_EN)!=0;
+    const uint32_t control = DMA1_Stream6->CR;
+    result.dmaErrors = DMA1->HISR & (DMA_HISR_FEIF6 | DMA_HISR_DMEIF6 | DMA_HISR_TEIF6);
+    result.remaining = uint16_t(DMA1_Stream6->NDTR);
+    result.activeBuffer = (control & DMA_SxCR_CT) ? 1U : 0U;
+    result.timerEnabled = (TIM4->CR1 & TIM_CR1_CEN) != 0;
+    result.dmaEnabled = (control & DMA_SxCR_EN) != 0;
     __set_PRIMASK(primask);
 
-    // Keep Serial pkt fields encoded while doing CRC work outside the lock.
-    for (auto& value : result.requested)
+    for (auto &value : result.requested)
     {
         value = makePacket(value, false);
     }
     return result;
 }
 
-extern "C" void DMA2_Stream5_IRQHandler(void)
+extern "C" void DMA1_Stream6_IRQHandler(void)
 {
     Dshot4F405::dmaIrqHandler();
 }
-
-#pragma GCC pop_options

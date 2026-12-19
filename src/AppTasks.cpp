@@ -531,8 +531,8 @@ void rateTask(void*)
     AppTasks::initializeFlight();
     AppExchange::closeStartup();
     taskHandles[5]=xTaskGetIdleTaskHandle();
-    configASSERT(NVIC_GetPriority(DMA2_Stream5_IRQn) == 1U);
-    configASSERT(NVIC_GetEnableIRQ(DMA2_Stream5_IRQn) != 0U);
+    configASSERT(NVIC_GetPriority(Dshot4F405::DMA_IRQN) == 1U);
+    configASSERT(NVIC_GetEnableIRQ(Dshot4F405::DMA_IRQN) != 0U);
 
     TickType_t wake=xTaskGetTickCount();
     for (;;) {
