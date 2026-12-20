@@ -725,10 +725,11 @@ bool queuePidConfigAck(const PidTuningState&);
         const uint32_t age=now-rc.lastPacketTimeMs;
         // Select the most overdue common stream. A repeatedly due UI packet
         // must not starve ARM, motion or RC feedback on a slow return path.
-        // BASIC has 20 physical slots/s. Rotate four common packet types.
+        // BASIC has 20 physical slots/s. Prioritize UIT4 (battery/alt/GPS/HOME)
+        // at ~10 Hz so long-range TFT status stays responsive under packet loss.
         // Tune unlocks additional slots for the existing diagnostic fragments.
-        const uint32_t periods[4]={stream?50U:180U,stream?100U:180U,
-                                   stream?200U:180U,stream?200U:180U};
+        const uint32_t periods[4]={stream?50U:100U,stream?100U:250U,
+                                   stream?200U:250U,stream?200U:350U};
         const uint32_t last[4]={lastUiQueuedMs,lastImuQueuedMs,lastMotionQueuedMs,lastLinkQueuedMs};
         const bool seen[4]={haveQueuedUi,haveQueuedImu,haveQueuedMotion,haveQueuedLink};
         const bool ready[4]={true,true,snapshot->motion.sequence!=0,rc.haveSequence&&age<150U};

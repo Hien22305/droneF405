@@ -90,6 +90,7 @@ unsigned head=0,count=0,eventCount=0;
 uint32_t lastImu=0,coreUs=0,startUs=0,lastBaro=0,lastRange=0,lastGps=0,lastGround=0,lastFlowAttempt=0;
 uint32_t groundQuietSince=0;
 bool initialized=false,fault=false,gpsDatum=false,wasArmed=false,baroDatumPending=false;
+bool altBaroTestActive=false;
 float gpsZOffset=0;
 // Keep the existing local XY frame. True heading is clockwise; the ESKF's
 // RH local yaw is counterclockwise: frameHeading = trueHeading + localYaw.
@@ -1139,6 +1140,9 @@ void fuse(const Event& e){
         float r[3][3];Filter::rotation(ekf.x,r);
         if(windLoggingEnabled)windRangeInput={e.t,e.z[0]*r[2][2],
             isfinite(e.z[0])&&e.z[0]>=.02f&&e.z[0]<=RANGE_MAX_DISTANCE_M&&r[2][2]>=.7f};
+        // Check at fusion time so queued range events cannot restore Z or
+        // terrain authority during the test. Raw logging and Flow stay live.
+        if(altBaroTestActive)return;
         if(!isfinite(e.z[0])||e.z[0]<.019f||e.z[0]>RANGE_MAX_DISTANCE_M||!isfinite(r[2][2])||r[2][2]<.7f){
             blockBaroBiasRange();return;
         }
@@ -1507,6 +1511,7 @@ void begin(){
     correctionStartUs=0;correctionSamples=false;
     lastBaro=lastRange=lastGps=lastGround=lastFlowAttempt=groundQuietSince=0;
     initialized=fault=gpsDatum=wasArmed=baroDatumPending=false;
+    altBaroTestActive=false;
     predictor=Nominal{};delayedOutput=Snapshot{};
     rangeTracker=RangeTracker{};baroInput.reset();
     gpsVzMotion.reset();
@@ -1747,6 +1752,22 @@ void update(DroneState& s,const ImuICM20602::RawSample& input,bool healthy){
     const bool liveBaro=baroFresh(s,now);
     const float sourceHeight=qualifiedRange?rangeTracker.height:
         fmaxf(0,predictor.p[2]-predictor.terrain);
+    if(ALT_BARO_TEST_ENABLED){
+        // AltitudeHold phase persists during hover-throttle fallback. A lost
+        // Baro or a false-low laser return must not unlock range fusion.
+        const float estimatedHeight=predictor.p[2]-predictor.terrain;
+        const bool belowReentry=out.heightValid&&isfinite(estimatedHeight)&&
+            estimatedHeight<ALT_LASER_REENTRY_M;
+        const bool test=s.altitude.armed&&s.altitude.phase==FlightPhase::AltitudeHold&&
+            !s.control.positionHoldEnabled&&
+            (altBaroTestActive?!belowReentry:estimatedHeight>ALT_LASER_EXIT_M);
+        if(test&&!altBaroTestActive){
+            blockBaroBiasRange();
+            rangeMotion.reset();terrainCandidate=terrainRangeMode=false;
+            rangeGood=0;out.rangeUs=out.rangeHeightUs=0;
+        }
+        altBaroTestActive=test;
+    }
     const float temperature=s.barometer.temperatureC+273.15f;
     const float density=s.barometer.pressureRawHpa*100/(287.05f*temperature);
     if(isfinite(density)&&density>.1f&&density<2.0f)windRuntime.airDensity=density;
@@ -1783,7 +1804,7 @@ void update(DroneState& s,const ImuICM20602::RawSample& input,bool healthy){
             e.sourceMs=s.mtf.lastRangeUpdateMs;
             e.z[0]=s.mtf.distanceMm*.001f;
             e.z[1]=squareValue(RANGE_STD_M);
-            e.z[2]=1.0f; // laser Z eligibility is the same in ALT and POS
+            e.z[2]=1.0f; // ALT test veto is applied in fuse(), after raw logging.
             e.z[3]=s.altitude.armed?1.0f:0.0f;
             // Raw quality is necessary but cannot pre-confirm a NEW change.
             // RangeMotion starts its own dwell at the first motion discrepancy.

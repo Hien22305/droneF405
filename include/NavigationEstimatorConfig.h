@@ -55,6 +55,11 @@ constexpr unsigned GROUND_INTERVAL_US=100000;
 // Laser Z is independent of ALT/POS and of the FLOW horizontal ceiling.
 // Retain the existing 6m driver envelope; quality/tilt/motion gates still apply.
 constexpr float RANGE_MAX_DISTANCE_M=6.0f;
+// Indoor ALT test only. POS keeps the full reliable range envelope.
+constexpr bool ALT_BARO_TEST_ENABLED=true;
+constexpr float ALT_LASER_EXIT_M=1.20f, ALT_LASER_REENTRY_M=1.00f;
+static_assert(ALT_LASER_REENTRY_M>0 && ALT_LASER_REENTRY_M<ALT_LASER_EXIT_M &&
+              ALT_LASER_EXIT_M<RANGE_MAX_DISTANCE_M,"Invalid ALT laser hysteresis");
 constexpr float FLOW_MAX_HEIGHT_M=1.8f; // NavigationMeasurements retains 1.6m re-entry
 // Broad input envelope after calibrated gyro compensation, before the EKF
 // innovation gate. At 0.5m, 10rad/s permits up to 5m/s on each camera axis.
