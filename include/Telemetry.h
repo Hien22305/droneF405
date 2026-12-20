@@ -7,34 +7,14 @@ namespace Telemetry {
 // Frozen by the control owner; the radio task never reads live controller data.
 struct Snapshot {
     DroneState drone;
-    NavigationEstimator::Output estimate;
-    NavigationEstimator::AltitudeDiagnostics altitude;
-    NavigationEstimator::AltitudeFusionDiagnostics altitudeFusion;
-    NavigationEstimator::PositionDiagnostics position;
-    NavigationEstimator::GpsCoordinates gps;
-    PosWaitDebug::Snapshot wait;
-    WindTune::Fast wind;
-    WindTune::Diag windDiag;
     HomeReference::State home;
     MotionMonitor::State motion;
     RadioProtocol::AltitudeConfigPacket altitudeTuning{};
-    bool haveGps=false,waitValid=false;
-};
-struct Receipts {
-    bool altitudeQueued=false,waitQueued=false;
-    uint32_t altitudeUs=0,waitSequence=0;
 };
 struct Frame { uint32_t preparedMs=0; uint8_t data[32]{}; };
-// All producers live in Telemetry.cpp. RadioLink selects the log wire
-// interpretation; UI/IMU/MOT1 and tuning ACKs are common to both profiles.
-enum class Profile : uint8_t { Altitude, BarometerSurvey, PositionWaitDebug, Wind };
-void captureSnapshot(Snapshot&,const DroneState&,bool captureWait=false,const RadioProtocol::AltitudeConfigPacket* tuning=nullptr); // Estimator owner only.
-void captureBarometer(const Snapshot&); // Background task only.
-Receipts takeReceipts();
-bool needsWaitSnapshot(); // Background owner only; diagnostic getter consumes counters.
+void captureSnapshot(Snapshot&); // Estimator owner only.
 void requestAltitudeAck();
-void begin(Profile profile=Profile::PositionWaitDebug);
-Profile profile();
+void begin();
 void requestPidAck();void requestPositionAck();
 void update(const Snapshot&);
 bool takePrepared(Frame&); // Radio owner, at most one frame per grant.

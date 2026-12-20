@@ -34,6 +34,12 @@ namespace Pins
     constexpr uint32_t MTF_RX = PC11;
     constexpr uint32_t MTF_TX = PC10;
 
+    // MicroSD (SDIO 1-bit: chỉ dùng D0/CK/CMD để không chạm MTF-02P trên PC10/PC11)
+    constexpr uint32_t SD_D0     = PC8;
+    constexpr uint32_t SD_CK     = PC12;
+    constexpr uint32_t SD_CMD    = PD2;
+    constexpr uint32_t SD_DETECT = PA8;
+
     // DShot300
     constexpr uint32_t MOTOR_1 = PB9;
     constexpr uint32_t MOTOR_2 = PB7;

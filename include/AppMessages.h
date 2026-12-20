@@ -30,11 +30,8 @@ struct RadioRequest {
 };
 struct RadioResponse {
     RadioInput input;
-    Telemetry::Receipts receipts;
-    Telemetry::Profile profile=Telemetry::Profile::PositionWaitDebug;
-    bool needsWaitSnapshot=false;
 };
-enum class UartJob : uint8_t { BeginGps, BeginMtf, Gps, Mtf };
+enum class UartJob : uint8_t { BeginGps, BeginMtf, DeferMtf, Gps, Mtf };
 struct UartRequest {
     UartJob job=UartJob::Gps;
     bool allowConfiguration=false;
@@ -60,6 +57,7 @@ struct SensorResponse {
 // Mailboxes have one writer and any number of non-consuming readers.
 struct RateTiming {
     uint32_t samples=0,windowUs=0,dtMin=UINT32_MAX,dtMax=0,workMax=0,late=0;
+    uint32_t sdCopyMaxCycles=0;
     uint32_t stageMaxUs[4]={}; // IMU, exchange, predictor, control/output.
 };
 // Latched by the Rate task, so a brief STOP survives the slower USB report.
@@ -90,7 +88,7 @@ struct EstimatorInput {
     ControlState control;
     bool rawHealthy=false;
 };
-enum class EstimatorCommandKind : uint8_t { Datum, Wait, Recovery, AltitudeReceipt, WaitReceipt };
+enum class EstimatorCommandKind : uint8_t { Datum, Wait, Recovery };
 struct EstimatorCommand { EstimatorCommandKind kind; uint32_t value=0; uint8_t phase=0; };
 struct NavigationReport {
     NavigationEstimator::Output estimate;

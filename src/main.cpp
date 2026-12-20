@@ -20,6 +20,7 @@
 #include "MotionMonitor.h"
 #include "Debug.h"
 #include "Telemetry.h"
+#include "FlightLogger.h"
 #if !defined(STM32F405xx)
 #error "This CCM linker layout is for STM32F405 only"
 #endif
@@ -51,7 +52,9 @@ void AppTasks::initializeFlight(){
     AttitudeController::begin(droneState.flight);
     AppTasks::beginBarometer(droneState.barometer);
     AppTasks::beginGps(droneState.gps);AppTasks::beginMagnetometer(droneState.mag);
-    AppTasks::beginMtf(droneState.mtf);AppTasks::beginRadio(droneState);
+    const bool sdReady=FlightLogger::begin();
+    AppTasks::finishUartStartup(droneState.mtf,sdReady);
+    AppTasks::beginRadio(droneState);
 }
 void AppTasks::runFlightCycle(){
     auto& s=droneState;

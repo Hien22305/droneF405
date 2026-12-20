@@ -1,11 +1,8 @@
 #pragma once
 #include <stdint.h>
 
-// Observation only. Identical wire definition on FC and controller.
+// Local observation shared by the estimator and flight logger.
 namespace PosWaitDebug {
-constexpr uint32_t MAGIC=0x50574431UL; // PWD1
-constexpr uint8_t PARTS=5, PART_BYTES=24;
-constexpr uint32_t TRANSFER_MS=1500, FRESH_MS=2500;
 enum Drop : uint16_t {
     INPUT_STALE=1, RANGE_PAIR=2, HEIGHT=4, TILT=8, QUALITY=16,
     ESTIMATOR=32, ATTITUDE_HISTORY=64, GYRO_HISTORY=128,
@@ -44,12 +41,4 @@ struct Snapshot {
     uint8_t eventQuality,eventStatus;
     uint16_t session,eventTiltCos10000;
 };
-struct Fragment {
-    uint32_t magic;
-    uint16_t snapshotId;
-    uint8_t part,age8Ms;
-    uint8_t payload[PART_BYTES];
-};
-static_assert(sizeof(Snapshot)==120,"PWD1 snapshot layout");
-static_assert(sizeof(Fragment)==32,"PWD1 NRF payload");
 }

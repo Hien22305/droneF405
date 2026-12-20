@@ -210,7 +210,7 @@ namespace
 
                 state.lastPacketTimeMs = millis();
                 state.linkActive = true;
-                state.tuneStream = (packet.controlFlags & RadioProtocol::CONTROL_FLAG_TUNE_STREAM)!=0;
+                state.sdLogRequested = (packet.controlFlags & RadioProtocol::CONTROL_FLAG_SD_LOG) != 0;
                 grant=(packet.controlFlags & RadioProtocol::CONTROL_FLAG_REPLY_SLOT)!=0;
 
                 control.throttleCommand = packet.throttleCommand;
@@ -286,6 +286,7 @@ namespace
         if (static_cast<uint32_t>(nowMs - state.lastPacketTimeMs) > AppConfig::LINK_TIMEOUT_MS)
         {
             state.linkActive = false;
+            state.sdLogRequested = false;
             resetCommands(control);
         }
     }
@@ -331,7 +332,7 @@ bool RadioLink::begin(RadioState& state)
     // The Turn phase enforces settling before the CE pulse.
     radio.txDelay=1;
     resumeListening();
-    Telemetry::begin(Telemetry::Profile::PositionWaitDebug);
+    Telemetry::begin();
 
     state.initialized = true;
     state.linkActive = false;

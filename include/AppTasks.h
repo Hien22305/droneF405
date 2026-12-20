@@ -16,7 +16,7 @@ void beginRadio(DroneState&);
 void serviceRadio(DroneState&);
 void captureBarometer(const DroneState&);
 void beginGps(GpsData&);
-void beginMtf(MtfState&);
+void finishUartStartup(MtfState&,bool sdReady);
 void serviceGps(GpsData&,bool allowConfiguration,uint32_t budgetUs);
 void serviceMtf(MtfState&);
 void beginPower(PowerState&);

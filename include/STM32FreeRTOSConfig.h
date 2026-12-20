@@ -17,6 +17,8 @@
 // Existing DShot DMA priority 1 stays above that ceiling and calls no RTOS API.
 
 // Static stacks for application workers and the mandatory idle task.
+#undef configMAX_PRIORITIES
+#define configMAX_PRIORITIES                     8
 #define configSUPPORT_STATIC_ALLOCATION          1
 #define configSUPPORT_DYNAMIC_ALLOCATION         1
 #define INCLUDE_xTaskGetCurrentTaskHandle        1
