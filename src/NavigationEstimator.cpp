@@ -97,7 +97,8 @@ float gpsZOffset=0;
 float frameHeadingDeg=INITIAL_TRUE_HEADING_DEG,headingCandidate=0;
 bool headingAligned=INITIAL_HEADING_VALID;
 uint8_t headingGood=0;
-uint32_t lastMagSequence=0,headingSinceUs=0,lastHeadingFusionUs=0;
+uint32_t lastMagSequence=0,headingSinceUs=0,lastHeadingFusionUs=0,lastHeadingQueueUs=0;
+HeadingDiagnostics headingDiag{};
 uint32_t gpsPositionUs=0,gpsVelocityUs=0,gpsVzUs=0;
 uint32_t gpsPartialSinceUs=0;
 bool gpsPartialActive=false;
@@ -111,7 +112,7 @@ bool flowAcquired=false;
 struct WindRuntime {
     uint32_t firstUs=0,sinceUs=0;
     float dt=0,offsetTime=0,deltaVelocity[2]={},gyro[3]={},airDensity=1.225f;
-    bool tracking=false;
+    bool tracking=false,windowAirborne=false;
     void clearWindow(){firstUs=0;dt=offsetTime=0;deltaVelocity[0]=deltaVelocity[1]=0;}
 } windRuntime;
 bool windLoggingEnabled=false;
@@ -548,10 +549,19 @@ struct BaroInput {
 } baroInput;
 float squareValue(float x){return x*x;}
 float wrapDegrees(float v){v=fmodf(v+180,360);if(v<0)v+=360;return v-180;}
-bool headingUsable(uint32_t t){
+bool headingFresh(uint32_t t){
     return headingAligned&&(INITIAL_HEADING_VALID||
         (lastHeadingFusionUs&&int32_t(t-lastHeadingFusionUs)>=-20000&&
          int32_t(t-lastHeadingFusionUs)<int32_t(HEADING_COAST_US)));
+}
+bool headingCoasting(uint32_t t){
+    return headingAligned&&!INITIAL_HEADING_VALID&&wasArmed&&
+        !headingFresh(t)&&lastHeadingFusionUs&&
+        int32_t(t-lastHeadingFusionUs)>=int32_t(HEADING_COAST_US)&&
+        int32_t(t-lastHeadingFusionUs)<int32_t(HEADING_MAX_COAST_US);
+}
+bool headingUsable(uint32_t t){
+    return headingFresh(t)||headingCoasting(t);
 }
 bool newer(uint32_t a,uint32_t b){return int32_t(a-b)>0;}
 bool baroFresh(const DroneState& s,uint32_t now){
@@ -773,26 +783,34 @@ void submitCompass(const DroneState& s,const ImuICM20602::RawSample& raw,uint32_
     if(!USE_COMPASS_HEADING||INITIAL_HEADING_VALID)return;
     const auto& m=s.mag;
     if(!m.configured||!m.healthy||m.overflow||!m.sequence||
-       uint32_t(now-m.sampleMs)>20||m.sequence==lastMagSequence)return;
+       uint32_t(now-m.sampleMs)>20){headingDiag.reject=1;return;}
+    if(m.sequence==lastMagSequence)return;
     lastMagSequence=m.sequence;
     const uint32_t t=nowUs-uint32_t(now-m.sampleMs)*1000U;
-    float roll,pitch,yaw;if(!compassAttitude(t,roll,pitch,yaw))return;
+    float roll,pitch,yaw;if(!compassAttitude(t,roll,pitch,yaw)){headingDiag.reject=2;return;}
     using namespace NavigationMonitorConfig;
     const float rad=.01745329252f;
     // Reuse the old airframe's offset, soft-iron matrix, mounting signs and
     // tilt compensation. Apply published IMU mounting offsets exactly once.
     roll-=raw.rollOffsetDeg*rad;pitch-=raw.pitchOffsetDeg*rad;
-    if(fabsf(roll)>MAX_HEADING_TILT_DEG*rad||fabsf(pitch)>MAX_HEADING_TILT_DEG*rad)return;
-    const float input[3]={m.x-BIAS[0],m.y-BIAS[1],m.z-BIAS[2]};float c[3]={};
+    if(fabsf(roll)>MAX_HEADING_TILT_DEG*rad||fabsf(pitch)>MAX_HEADING_TILT_DEG*rad){headingDiag.reject=3;return;}
+    const float currentA=isfinite(s.power.currentAmp)&&s.power.currentAmp>0.0f?
+        fminf(s.power.currentAmp,80.0f):0.0f;
+    const float input[3]={
+        m.x-BIAS[0]-MAG_CURRENT_COMP[0]*currentA,
+        m.y-BIAS[1]-MAG_CURRENT_COMP[1]*currentA,
+        m.z-BIAS[2]-MAG_CURRENT_COMP[2]*currentA
+    };float c[3]={};
     for(unsigned j=0;j<3;++j)for(unsigned k=0;k<3;++k)c[j]+=SOFT_IRON[j][k]*input[k];
     const float body[3]={BODY_SIGN[0]*c[BODY_AXIS[0]],BODY_SIGN[1]*c[BODY_AXIS[1]],BODY_SIGN[2]*c[BODY_AXIS[2]]};
     const float norm=sqrtf(squareValue(body[0])+squareValue(body[1])+squareValue(body[2]));
-    if(!isfinite(norm)||norm<FIELD_COUNTS*MIN_FIELD_RATIO||norm>FIELD_COUNTS*MAX_FIELD_RATIO)return;
+    headingDiag.norm=isfinite(norm)&&norm>=0?uint16_t(fminf(65534.0f,norm)):UINT16_MAX;
+    if(!isfinite(norm)||norm<FIELD_COUNTS*MIN_FIELD_RATIO||norm>FIELD_COUNTS*MAX_FIELD_RATIO){headingDiag.reject=4;return;}
     // Old IMU: roll-right positive, pitch-nose-DOWN positive; compass FRD
     // uses nose-UP pitch, hence p=-pitch below.
     const float cr=cosf(roll),sr=sinf(roll),cp=cosf(-pitch),sp=sinf(-pitch);
     const float x=cp*body[0]+sp*sr*body[1]+sp*cr*body[2],y=cr*body[1]-sr*body[2];
-    if(hypotf(x,y)<=.15f*norm)return;
+    if(hypotf(x,y)<=.15f*norm){headingDiag.reject=5;return;}
     const float trueHeading=wrapDegrees(atan2f(-y,x)/rad+DECLINATION_DEG);
     const float candidate=wrapDegrees(trueHeading+yaw/rad);
     if(!headingAligned){
@@ -809,9 +827,14 @@ void submitCompass(const DroneState& s,const ImuICM20602::RawSample& raw,uint32_
     }
     // The old 30-degree consistency check rejects disturbed compass samples.
     // Accepted samples constrain gyro yaw drift without rotating XY targets.
-    if(fabsf(wrapDegrees(candidate-frameHeadingDeg))>HEADING_GATE_DEG)return;
+    const float errDeg=wrapDegrees(candidate-frameHeadingDeg);
+    headingDiag.errCd=isfinite(errDeg)?int16_t(fmaxf(-32767.0f,fminf(32767.0f,errDeg*100.0f))):INT16_MIN;
+    if(fabsf(errDeg)>HEADING_GATE_DEG){headingDiag.reject=6;return;}
+    headingDiag.reject=0;
+    if(lastHeadingQueueUs&&uint32_t(t-lastHeadingQueueUs)<HEADING_FUSION_INTERVAL_US)return;
     Event e;e.kind=HEADING;e.t=t;e.z[0]=wrapDegrees(frameHeadingDeg-trueHeading)*rad;
-    e.z[1]=squareValue(HEADING_STD_DEG*rad);queue(e);
+    e.z[1]=squareValue(HEADING_STD_DEG*rad);
+    if(queue(e))lastHeadingQueueUs=t;
 }
 // PX4-style FLOW gate: test both marginal innovations at a fixed 3 sigma
 // against the same prior, before either scalar correction changes the state.
@@ -921,6 +944,11 @@ void collectDrag(const Imu& sample,bool airborne){
     for(unsigned a=0;a<3;++a)if(!isfinite(sample.f[a])||!isfinite(sample.g[a])){
         windRuntime.clearWindow();return;
     }
+    // A logging-only ground window must never contribute to an airborne update.
+    if(windRuntime.windowAirborne!=airborne){
+        windRuntime.clearWindow();
+        windRuntime.windowAirborne=airborne;
+    }
     if(windRuntime.dt==0)windRuntime.firstUs=sample.end-uint32_t(sample.dt*1e6f+.5f);
     const float offset=uint32_t(sample.end-windRuntime.firstUs)*1e-6f-.5f*sample.dt;
     windRuntime.offsetTime+=offset*sample.dt;
@@ -988,6 +1016,7 @@ void captureWindLog(const Event& e){
     };
     for(unsigned k=0;k<count;++k){const auto& sample=history[(head+k)%IMUS];
         consider(sample.end,sample.output,sample.g);
+        if(int32_t(sample.end-e.t)>=0)break; // Remaining samples are all later.
     }
     for(unsigned k=0;k<windConsumedCount;++k){const auto& sample=windConsumed[k];
         consider(sample.t,sample.output,sample.gyro);}
@@ -1031,7 +1060,6 @@ void captureWindLog(const Event& e){
     p.gyroNormMilliRadS=unsignedValue(rate,1000);
     if(isfinite(rate)&&rate>.5f)p.flags|=ROTATION_FAST;
     p.airDensityMilliKgM3=unsignedValue(e.z[2],1000);
-    windLog=p;
     Diag d{};d.magic=DIAG_MAGIC;d.sampleUs=e.t;
     for(unsigned a=0;a<2;++a){
         d.windVariance[a]=ekf.covariance[WIND+a][WIND+a];
@@ -1041,6 +1069,7 @@ void captureWindLog(const Event& e){
     }
     d.sAccMmS=unsignedValue(gps?windGpsInput.sAcc:NAN,1000);
     d.maxUpdateUs=out.maxUpdateUs;d.imuWindowUs=unsignedValue(e.z[4],1e6f);d.session=out.session;
+    windLog=p; // Include saturation detected while packing diagnostics.
     windLogDiag=d;
 }
 float baroWindHeightDeltaM(const Nominal& state,const float coefficients[5],
@@ -1133,6 +1162,7 @@ void fuse(const Event& e){
         debug.variance[0]=e.z[1];debug.variance[1]=baroDiag.appliedVarianceM2;
         debug.variance[2]=baroDiag.innovationVarianceM2;
         debug.measurementM=measurement;debug.innovationM=innovation;debug.testRatio=ratio;
+        debug.pressureCorrectionM=measurement-e.z[0];
         debug.intervalMs=altitudeDiag.baroIntervalMs;debug.status=altitudeDiag.status;
         if(++altitudeFusionSequence==0)++altitudeFusionSequence;
         debug.sequence=altitudeFusionSequence;
@@ -1256,6 +1286,7 @@ void fuse(const Event& e){
             ok=fabsf(residual)<=HEADING_GATE_DEG*.01745329252f&&ekf.scalar(residual,h,e.z[1],5,ratio);
         }
         if(finishSource(Source::Heading,e.t,ok,numericBefore))lastHeadingFusionUs=e.t;
+        else headingDiag.reject=7;
     }else if(e.kind==GPS){
         const float xyVelocityGate=GPS_XY_VEL_GATE_SIGMA;
         const float vzGate=gpsVzGateForEvent(e);
@@ -1360,8 +1391,13 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
     }
     out.positionSigma=sqrtf(fmaxf(pv[0],pv[1]));out.velocitySigma=sqrtf(fmaxf(vv[0],vv[1]));
     out.yawSigma=sqrtf(fmaxf(0,ekf.covariance[2][2]+squareValue(tau)*ekf.covariance[11][11]+squareValue(ekf.noise.gyro)*tau));
+    headingDiag.yawSigmaCd=isfinite(out.yawSigma)&&out.yawSigma>=0?
+        uint16_t(fminf(65534.0f,out.yawSigma*5729.57795f)):UINT16_MAX;
     out.frameHeadingDeg=fmodf(frameHeadingDeg+720,360);
-    out.headingValid=headingUsable(raw.sampleUs)&&out.yawSigma<MAX_YAW_STD_RAD;
+    const bool hdgFresh=headingFresh(raw.sampleUs);
+    const bool hdgCoast=headingCoasting(raw.sampleUs)&&out.yawSigma<MAX_YAW_STD_RAD;
+    out.headingValid=(hdgFresh||hdgCoast)&&out.yawSigma<MAX_YAW_STD_RAD;
+    if(!out.headingValid&&headingDiag.reject==0)headingDiag.reject=8;
     out.ready=uint32_t(raw.sampleUs-startUs)>2000000&&count>0&&coreUs!=startUs;
     out.healthy=!fault&&ekf.healthy;
     const bool zFinite=isfinite(out.nominal.p[2])&&isfinite(out.nominal.v[2])&&
@@ -1389,7 +1425,8 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
     const float flowHeight=flowSlant*flowRotation[2][2];
     out.altitudeSourceFlags=uint8_t((rangeOwnsHeightAt(coreUs)?1U:0U)|(terrainCandidate?2U:0U)|
         (terrainRangeMode?4U:0U)|(freshRange?8U:0U)|
-        ((altitudeDiag.status>>4)==2?16U:0U));
+        ((altitudeDiag.status>>4)==2?16U:0U)|(altBaroTestActive?32U:0U)|
+        ((out.gpsVerticalAccepted&2U)?64U:0U));
     const bool flowEnvelope=flowSlant>0&&out.flowUs&&uint32_t(raw.sampleUs-out.flowUs)<FLOW_CONTROL_MAX_AGE_US&&
         flowHeight>=.05f&&flowHeight<=FLOW_MAX_HEIGHT_M&&flowRotation[2][2]>.82f;
     if(flowAcquired&&!flowEnvelope){flowAcquired=false;flowGood=0;}
@@ -1447,12 +1484,14 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
     p.fusionFlags=(p.estimatorReady?READY:0)|(flowLive?FLOW_USED:0)|
         (gpsPositionLive?GPS_POS_USED:0)|(gpsVelocityLive?GPS_VEL_USED:0)|
         (headingAligned&&out.consumedGpsSampleUs?GPS_ALIGNED:0)|(out.headingValid?HEADING_VALID:0)|
+        (hdgCoast?HEADING_COAST:0)|
         (s.altitude.armed?ARMED:0)|(!out.healthy?NUMERIC_FAULT:0);
     if(!flowLive&&!gpsAnyAid)p.fusionFlags|=PREDICTED;
     if(!out.xyValid||predictionCoast)p.fusionFlags|=CONTROL_COAST;
     if(!flowAcquired)p.fusionFlags|=FLOW_REACQUIRING;
     p.fusionReasons=(!out.ready?WAIT_INITIALIZATION:0)|(!out.heightValid?ALT_INVALID:0)|
-        (!out.headingValid?HEADING_UNAVAILABLE:0)|(!flowLive&&!flowCoast&&!gpsControlAid?AID_UNAVAILABLE:0)|
+        (!out.headingValid?HEADING_UNAVAILABLE:0)|(hdgCoast?HEADING_PROPAGATED:0)|
+        (!flowLive&&!flowCoast&&!gpsControlAid?AID_UNAVAILABLE:0)|
         (predictionCoast?PREDICTION_COAST:0)|(flowCoast&&!gpsFullAid?FLOW_ACQUIRING:0)|
         (out.velocitySigma>=.5f||(gpsAnyAid&&!gpsFullAid&&out.positionSigma>=GPS_PARTIAL_MAX_POS_SIGMA_M)?UNCERTAINTY_HIGH:0)|
         (!out.healthy?NUMERIC_INVALID:0);
@@ -1504,7 +1543,8 @@ void begin(){
     controlDebugFlags=controlDebugPhase=waitDebugPhase=waitDebugFlags=0;
     out=Output{};head=count=eventCount=0;lastImu=coreUs=startUs=0;
     frameHeadingDeg=INITIAL_TRUE_HEADING_DEG;headingCandidate=0;headingAligned=INITIAL_HEADING_VALID;
-    headingGood=0;lastMagSequence=headingSinceUs=lastHeadingFusionUs=0;
+    headingGood=0;lastMagSequence=headingSinceUs=lastHeadingFusionUs=lastHeadingQueueUs=0;
+    headingDiag=HeadingDiagnostics{};
     gpsPositionUs=gpsVelocityUs=gpsVzUs=0;
     gpsPartialSinceUs=0;gpsPartialActive=false;
     altitudeDiag=AltitudeDiagnostics{};altitudeFusionDiag=AltitudeFusionDiagnostics{};correctionPositionSum=correctionVelocitySum=0;
@@ -1531,6 +1571,7 @@ const WindTune::Fast& windTuneSnapshot(){return windLog;}
 const WindTune::Diag& windTuneDiagnostics(){return windLogDiag;}
 GpsQuality::Status gpsQualityStatus(uint32_t nowUs){return gpsQuality.status(nowUs);}
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics(){return altitudeFusionDiag;}
+HeadingDiagnostics headingDiagnostics(){return headingDiag;}
 AltitudeDiagnostics altitudeDiagnostics(uint32_t nowUs){
     AltitudeDiagnostics d=altitudeDiag;
     d.correctionWindowUs=correctionStartUs?uint32_t(nowUs-correctionStartUs):0;

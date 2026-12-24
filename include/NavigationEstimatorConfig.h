@@ -12,6 +12,8 @@ constexpr unsigned RECOVERY_STABLE_US=1000000;
 // remains only as an explicit test override.
 constexpr bool USE_COMPASS_HEADING=true;
 constexpr unsigned HEADING_COAST_US=1500000,HEADING_ACQUIRE_US=200000;
+constexpr unsigned HEADING_FUSION_INTERVAL_US=50000; // 20 Hz max compass fusion
+constexpr unsigned HEADING_MAX_COAST_US=20000000;    // 20 s max airborne gyro-only heading coast
 constexpr float HEADING_ACQUIRE_SPREAD_DEG=5,HEADING_GATE_DEG=30,HEADING_STD_DEG=8;
 constexpr unsigned GPS_POS_INTERVAL_US=100000,GPS_POS_VALID_US=1200000,GPS_VEL_VALID_US=1000000;
 // A single accepted GPS channel can support short prediction, not unlimited
@@ -133,6 +135,7 @@ constexpr bool USB_DEBUG=true;
 constexpr bool USB_DEBUG_DISARM_ONLY=true;
 constexpr unsigned USB_DEBUG_INTERVAL_MS=100;
 static_assert(RANGE_MAX_DISTANCE_M>0&&RANGE_MAX_DISTANCE_M<=6.0f,"Range exceeds driver envelope");
+static_assert(HEADING_FUSION_INTERVAL_US>=10000&&HEADING_MAX_COAST_US>HEADING_COAST_US,"Invalid heading coast timing");
 static_assert(FLOW_MAX_HEIGHT_M>0&&FLOW_MAX_HEIGHT_M<=1.8f,"Flow exceeds horizontal envelope");
 static_assert(FLOW_MAX_RATE_RAD_S>0&&FLOW_MAX_RATE_RAD_S<=100,"Invalid Flow input rate limit");
 static_assert(GROUND_DATUM_MAX_HEIGHT_M>0&&GROUND_DATUM_MAX_HEIGHT_M<=RANGE_MAX_DISTANCE_M,"Invalid ground datum height");

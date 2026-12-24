@@ -93,7 +93,8 @@ namespace
     bool ioHealthy=true;
     ImuICM20602::Diagnostics ioDiagnostics;
     constexpr uint32_t SPI_FLAG_TIMEOUT_US=30;
-    // Dedicated SPI2: retain 1 MHz/mode 3 and bound every hardware flag wait.
+    constexpr uint32_t SPI_SETUP_HZ=1000000;  // Register access and gyro calibration.
+    constexpr uint32_t SPI_SAMPLE_HZ=5250000; // SPI2 PCLK1 / 8 after calibration.
     // DWT runs through interrupts, unlike a potentially masked HAL tick.
     bool waitFlag(uint32_t mask,bool set,uint32_t start,uint32_t budget){
         while(bool(SPI2->SR&mask)!=set){
@@ -104,8 +105,8 @@ namespace
         }
         return true;
     }
-    bool exchange(uint8_t reg,const uint8_t* tx,uint8_t* rx,unsigned count){
-        spiImu.beginTransaction(SPISettings(1000000,MSBFIRST,SPI_MODE3));
+    bool exchange(uint8_t reg,const uint8_t* tx,uint8_t* rx,unsigned count,uint32_t clockHz=SPI_SETUP_HZ){
+        spiImu.beginTransaction(SPISettings(clockHz,MSBFIRST,SPI_MODE3));
         const uint32_t budget=(SystemCoreClock/1000000U)*SPI_FLAG_TIMEOUT_US;
         digitalWrite(Pins::ICM_CS,LOW);
         bool ok=true;
@@ -138,9 +139,9 @@ namespace
     }
     void writeReg(uint8_t reg,uint8_t value){exchange(reg&0x7f,&value,nullptr,1);}
     uint8_t readReg(uint8_t reg){uint8_t value=0;exchange(reg|0x80,nullptr,&value,1);return value;}
-    bool readImuRaw(int16_t& ax,int16_t& ay,int16_t& az,int16_t& gx,int16_t& gy,int16_t& gz){
+    bool readImuRaw(int16_t& ax,int16_t& ay,int16_t& az,int16_t& gx,int16_t& gy,int16_t& gz,uint32_t clockHz){
         uint8_t data[14];
-        if(!exchange(REG_ACCEL_XOUT_H|0x80,nullptr,data,sizeof(data)))return false;
+        if(!exchange(REG_ACCEL_XOUT_H|0x80,nullptr,data,sizeof(data),clockHz))return false;
         ax=int16_t((data[0]<<8)|data[1]);ay=int16_t((data[2]<<8)|data[3]);az=int16_t((data[4]<<8)|data[5]);
         gx=int16_t((data[8]<<8)|data[9]);gy=int16_t((data[10]<<8)|data[11]);gz=int16_t((data[12]<<8)|data[13]);
         return true;
@@ -214,7 +215,7 @@ namespace
             int16_t ax, ay, az;
             int16_t gx, gy, gz;
 
-            if(!readImuRaw(ax,ay,az,gx,gy,gz)){state.initialized=false;return;}
+            if(!readImuRaw(ax,ay,az,gx,gy,gz,SPI_SETUP_HZ)){state.initialized=false;return;}
 
             sumGX += gx; sumGY += gy; sumGZ += gz;
             squareGX+=int64_t(gx)*gx;squareGY+=int64_t(gy)*gy;squareGZ+=int64_t(gz)*gz;
@@ -368,7 +369,7 @@ void ImuICM20602::update(ImuState& state, bool scheduled)
     int16_t axRaw, ayRaw, azRaw;
     int16_t gxRaw, gyRaw, gzRaw;
 
-    if(!readImuRaw(axRaw,ayRaw,azRaw,gxRaw,gyRaw,gzRaw)){
+    if(!readImuRaw(axRaw,ayRaw,azRaw,gxRaw,gyRaw,gzRaw,SPI_SAMPLE_HZ)){
         sampleHealthy=false;state.rawHealthy=state.attitudeHealthy=state.healthy=false;return;
     }
 

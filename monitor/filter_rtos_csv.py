@@ -1,7 +1,11 @@
-"""PlatformIO RTOS CSV logger; firmware Serial output remains unchanged.
+"""PlatformIO RTOS CSV logger. Live capture is compact by default.
 
 From droneF405:
   pio device monitor -p COM4 -b 115200 --dtr 1 -f rtos_csv
+
+Set RTOS_CSV_FULL=1 on the PC for all debug columns and complete raw lines.
+Sensor count includes all update calls. Samples count fresh results only.
+Times exclude other tasks, but include interrupts during the measured calls.
 
 Existing logs can also be converted without opening a serial port:
   python "monitor/filter_rtos_csv.py" logs/device-monitor-....log
@@ -10,6 +14,7 @@ Existing logs can also be converted without opening a serial port:
 import argparse
 import atexit
 import csv
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -85,18 +90,30 @@ GROUPS = {
            "sd_ring_peak", "sd_write_max_us", "cpu_sd_percent", "stack_sd_words",
            "sd_copy_max_cycles"),
     "pa8": ("sd_pa8",),
+    "profUs": ("sensor_window_us",),
     "sync": ("predictor_aligned_reports", "predictor_replayed_samples", "predictor_rejected_reports",
              "predictor_report_age_us", "predictor_report_age_max_us", "predictor_angle_error_mdeg",
              "predictor_velocity_error_mmps", "predictor_position_error_mm"),
 }
 
+SENSORS = ("adc", "baro", "mag")
+for sensor in SENSORS:
+    GROUPS[sensor + "T"] = tuple(sensor + suffix for suffix in
+                                 ("_count", "_samples", "_total_us", "_max_us"))
+
 FIELDNAMES = ["received_at", "source", "line_number", "record_type"]
 FIELDNAMES += [column for columns in GROUPS.values() for column in columns]
+FIELDNAMES += [s + suffix for s in SENSORS for suffix in ("_avg_us", "_cpu_pct")]
 FIELDNAMES += ["parse_errors", "raw_line"]
+DEBUG_GROUPS = ("motorUs", "baseUs", "mixUs", "minUs", "lastStop", "pkt", "pb9",
+                "rp", "rJobs", "ack", "ui", "sync", "reject")
+DEBUG_COLUMNS = {c for key in DEBUG_GROUPS for c in GROUPS[key]}
+DEBUG_COLUMNS -= {"predictor_rejected_reports", "predictor_latched"}
+COMPACT_FIELDS = [c for c in FIELDNAMES if c not in DEBUG_COLUMNS]
 TOKEN = re.compile(r"\b([A-Za-z_]\w*)=(\S+)")
 
 
-def parse_line(line, source="", line_number=0, received_at="", complete=True):
+def parse_line(line, source="", line_number=0, received_at="", complete=True, compact=False):
     """Parse one complete record; retain raw text and errors for partial/bad rows."""
     row = {"received_at": received_at, "source": source,
            "line_number": line_number, "raw_line": line}
@@ -104,12 +121,21 @@ def parse_line(line, source="", line_number=0, received_at="", complete=True):
     row["record_type"] = "rtos" if line.startswith("RTOS ") else "text"
     if row["record_type"] == "rtos":
         seen = set()
-        for key, value in TOKEN.findall(line):
+        extras = []
+        for token in line.split()[1:]:
+            match = TOKEN.fullmatch(token)
+            if not match:
+                if complete:
+                    errors.append("invalid token: " + token)
+                continue
+            key, value = match.groups()
             if key in seen:
                 errors.append("duplicate field: " + key)
             seen.add(key)
             if key not in GROUPS:
-                continue  # Future fields are still preserved in raw_line.
+                if key not in ("down", "turn"):
+                    extras.append(token)
+                continue
             columns = GROUPS[key]
             values = value.split(".." if key == "dt" else "/")
             if len(values) != len(columns):
@@ -125,6 +151,21 @@ def parse_line(line, source="", line_number=0, received_at="", complete=True):
                 except ValueError:
                     row[column] = item
                     errors.append("invalid value: " + column)
+        if complete and seen.intersection(("profUs", "adcT", "baroT", "magT")) and not errors:
+            window = row.get("sensor_window_us", 0)
+            for sensor in SENSORS:
+                calls = row.get(sensor + "_count")
+                if window <= 0 or calls is None or not 0 <= row[sensor + "_samples"] <= calls:
+                    errors.append("invalid timing: " + sensor)
+                    continue
+                total = row[sensor + "_total_us"]
+                if calls:
+                    row[sensor + "_avg_us"] = round(total / calls, 2)
+                row[sensor + "_cpu_pct"] = round(100 * total / window, 3)
+        if compact:
+            row = {k: v for k, v in row.items() if k not in DEBUG_COLUMNS}
+            if complete and not errors:
+                row["raw_line"] = " ".join(extras)
     if not complete:
         row["record_type"] = "partial"
         errors.append("serial capture ended before newline")
@@ -132,7 +173,7 @@ def parse_line(line, source="", line_number=0, received_at="", complete=True):
     return row
 
 
-def open_csv(stem, directory=DATA_DIR):
+def open_csv(stem, directory=DATA_DIR, compact=False):
     """Create a new UTF-8 CSV, never overwrite an earlier capture."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -145,7 +186,7 @@ def open_csv(stem, directory=DATA_DIR):
             break
         except FileExistsError:
             number += 1
-    writer = csv.DictWriter(handle, fieldnames=FIELDNAMES)
+    writer = csv.DictWriter(handle, fieldnames=COMPACT_FIELDS if compact else FIELDNAMES)
     writer.writeheader()
     handle.flush()
     return path, handle, writer
@@ -166,7 +207,9 @@ class RtosCsv(DeviceMonitorFilterBase):
             port = str(self.options.get("port") or "serial")
             safe_port = re.sub(r"[^A-Za-z0-9_.-]", "_", port)
             stamp = datetime.now(LOCAL_TIMEZONE).strftime("%Y%m%d-%H%M%S")
-            self.csv_path, self._file, self._writer = open_csv("RTOS-%s-%s" % (safe_port, stamp))
+            self._compact = os.environ.get("RTOS_CSV_FULL") != "1"
+            self.csv_path, self._file, self._writer = open_csv(
+                "RTOS-%s-%s" % (safe_port, stamp), compact=self._compact)
             atexit.register(self.close)
             print("--- CSV logging to %s" % self.csv_path)
         return self
@@ -177,7 +220,7 @@ class RtosCsv(DeviceMonitorFilterBase):
             return
         stamp = datetime.now(LOCAL_TIMEZONE).isoformat(timespec="milliseconds")
         self._writer.writerow(parse_line(line, str(self.options.get("port") or ""),
-                                        self._line_number, stamp, complete))
+                                        self._line_number, stamp, complete, self._compact))
         self._file.flush()
 
     def rx(self, text):

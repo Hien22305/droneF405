@@ -57,9 +57,13 @@ extern "C" {
 #endif
 void appRtosFailure(void) __attribute__((noreturn));
 uint32_t appRtosRunTimeCounter(void);
+void appSensorTaskSwitch(const void *task, int entering);
 #ifdef __cplusplus
 }
 #endif
+
+#define traceTASK_SWITCHED_OUT() appSensorTaskSwitch(pxCurrentTCB, 0)
+#define traceTASK_SWITCHED_IN()  appSensorTaskSwitch(pxCurrentTCB, 1)
 
 #undef configASSERT
 #define configASSERT(condition) do { if (!(condition)) appRtosFailure(); } while (0)

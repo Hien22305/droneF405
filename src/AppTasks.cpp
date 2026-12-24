@@ -82,6 +82,37 @@ unsigned latestCpuShares[8]={};
 AppMessages::RateTiming timingWindow,timingPublished;
 uint32_t timingStartUs=0;
 struct RadioTiming { uint32_t jobs=0,maxUs[4]={}; } radioTiming;
+
+struct SensorTiming {
+    uint32_t calls=0,samples=0,totalCycles=0,maxCycles=0;
+};
+struct SensorWindow {
+    SensorTiming adc,baro,mag;
+} sensorWindow;
+volatile bool sensorProfiling=false;
+volatile uint32_t sensorPausedCycles=0;
+
+// Remove time switched away from I2cPower. IRQ time on this task still counts.
+uint32_t sensorCycles(){
+    uint32_t paused,now;
+    do {
+        paused=sensorPausedCycles;
+        now=DWT->CYCCNT;
+    } while(paused!=sensorPausedCycles);
+    return now-paused;
+}
+
+template<class Update>
+void measureSensor(SensorTiming& timing,const uint32_t& stamp,Update update){
+    if(!sensorProfiling){update();return;}
+    const uint32_t before=stamp,start=sensorCycles();
+    update();
+    const uint32_t elapsed=sensorCycles()-start;
+    ++timing.calls;
+    if(stamp!=before)++timing.samples;
+    timing.totalCycles+=elapsed;
+    timing.maxCycles=max(timing.maxCycles,elapsed);
+}
 AppMessages::MotorDiagnostics motorDiagnostics;
 bool motorWasArmed=false;
 uint8_t previousMotorStopMask=0;
@@ -148,10 +179,16 @@ void updateCpuShares(){
     lastUs=now;
 }
 void printTiming(const AppMessages::FlightState& flight){
-    static char line[1664];static size_t length=0,offset=0;static uint32_t last=0;
+    static char line[1856];static size_t length=0,offset=0;static uint32_t last=0,profileStartUs=0;
     // STM32duino's USBSerial::operator bool() waits 10 ms on every call.
     // Read DTR directly so diagnostics cannot stall Radio or starve the ESKF.
-    if(!Serial.dtr()){length=offset=0;return;}
+    if(!Serial.dtr()){length=offset=0;sensorProfiling=false;return;}
+    if(!sensorProfiling){
+        sensorWindow={};
+        profileStartUs=micros();
+        last=millis();
+        sensorProfiling=true;
+    }
     if(offset<length){
         const int room=Serial.availableForWrite();
         if(room>0){const size_t n=min(size_t(64),min(size_t(room),length-offset));offset+=Serial.write(
@@ -171,9 +208,14 @@ void printTiming(const AppMessages::FlightState& flight){
     const auto& b=sensors.barometer;const auto& p=sensors.power;
     RadioLink::Diagnostics radio;
     RadioTiming radioWindow;
+    SensorWindow profile;
     taskENTER_CRITICAL();
+    const uint32_t profileEndUs=micros();
+    profile=sensorWindow;sensorWindow={};
     radio=RadioLink::diagnostics();radioWindow=radioTiming;radioTiming={};
     taskEXIT_CRITICAL();
+    const uint32_t profileUs=profileEndUs-profileStartUs;
+    profileStartUs=profileEndUs;
     const auto irq=dshot4.irqTiming();
     const auto output=dshot4.outputState();
     const auto& motors=flight.motors;
@@ -201,7 +243,8 @@ void printTiming(const AppMessages::FlightState& flight){
         " sync=%lu/%lu/%lu/%lu/%lu/%ld/%ld/%ld"
         " pollMaxUs=%lu rxFull=%lu staleDrain=%lu ackReject=%lu down=%lu/%lu/%lu/%lu/%lu turn=%lu/%lu/%lu/%lu"
         " reject=%u/%lu/%ld/%lu/%ld/%u/%u/%u/%lu/%lu bg=%u/%u"
-        " sd=%u/%u/%u/%lu/%lu/%u/%lu/%u/%u/%lu pa8=%u\n",
+        " sd=%u/%u/%u/%lu/%lu/%u/%lu/%u/%u/%lu pa8=%u"
+        " profUs=%lu adcT=%lu/%lu/%lu/%lu baroT=%lu/%lu/%lu/%lu magT=%lu/%lu/%lu/%lu\n",
         (unsigned long)t.samples,(unsigned long)t.windowUs,(unsigned long)t.dtMin,
         (unsigned long)t.dtMax,(unsigned long)t.workMax,(unsigned long)t.late,
         (unsigned long)AppExchange::runtimeDiagnostics().inputOverflow.load(),
@@ -271,7 +314,14 @@ void printTiming(const AppMessages::FlightState& flight){
         unsigned(sd.state),unsigned(sd.errorCode),unsigned(sd.fileIndex),
         (unsigned long)sd.bytesWritten,(unsigned long)sd.droppedRecords,unsigned(sd.ringHighWater),
         (unsigned long)sd.writeMaxUs,cpu[7],unsigned(uxTaskGetStackHighWaterMark(sdLogHandle)),
-        (unsigned long)t.sdCopyMaxCycles,unsigned(digitalRead(Pins::SD_DETECT)));
+        (unsigned long)t.sdCopyMaxCycles,unsigned(digitalRead(Pins::SD_DETECT)),
+        (unsigned long)profileUs,
+        (unsigned long)profile.adc.calls,(unsigned long)profile.adc.samples,
+        (unsigned long)(profile.adc.totalCycles/cyclesPerUs),(unsigned long)(profile.adc.maxCycles/cyclesPerUs),
+        (unsigned long)profile.baro.calls,(unsigned long)profile.baro.samples,
+        (unsigned long)(profile.baro.totalCycles/cyclesPerUs),(unsigned long)(profile.baro.maxCycles/cyclesPerUs),
+        (unsigned long)profile.mag.calls,(unsigned long)profile.mag.samples,
+        (unsigned long)(profile.mag.totalCycles/cyclesPerUs),(unsigned long)(profile.mag.maxCycles/cyclesPerUs));
     if(count<0||size_t(count)>=sizeof(line)){
         length=offset=0;return; // Never emit a truncated CSV record.
     }
@@ -308,14 +358,24 @@ void sensorTask(void*)
         // consume the rest of the queue's jobs through immediate retries.
         switch(phase){
         case 0:
-            BarometerBMP388::update(response.barometer);
+            measureSensor(sensorWindow.baro,response.barometer.sampleUs,[&]{
+                BarometerBMP388::update(response.barometer);
+            });
             if(calibrating&&BarometerBMP388::updateRecalibration(response.barometer)){
                 calibrating=false;calibration.complete=true;
             }
             break;
-        case 1:Magnetometer::update(response.mag,!flight.armed&&
-            uint32_t(micros()-flight.publishedUs)<100000U);break;
-        case 2:PowerMonitor::update(response.power);break;
+        case 1:
+            measureSensor(sensorWindow.mag,response.mag.sequence,[&]{
+                Magnetometer::update(response.mag,!flight.armed&&
+                    uint32_t(micros()-flight.publishedUs)<100000U);
+            });
+            break;
+        case 2:
+            measureSensor(sensorWindow.adc,response.power.lastUpdateMs,[&]{
+                PowerMonitor::update(response.power);
+            });
+            break;
         }
         phase=(phase+1)%3;
         ++response.serviceCycles;
@@ -497,7 +557,7 @@ void estimatorTask(void*)
             }
             NavigationEstimator::update(state,input.raw,input.rawHealthy);
             NavigationMeasurements::update(state.imu,state.mtf,state.position);
-            FlightLogger::checkEvents();
+            FlightLogger::checkEvents(input.raw.accelClippingMask);
             HomeReference::update(state.imu,state.gps,state.altitude.armed);
             MotionMonitor::update(state.imu,state.mtf,state.gps,state.barometer,state.altitude,state.position);
             report.estimate=NavigationEstimator::output();report.position=state.position;
@@ -698,6 +758,14 @@ extern "C" void vApplicationGetIdleTaskMemory(StaticTask_t** taskStorage,
 }
 
 extern "C" uint32_t appRtosRunTimeCounter(void){return micros();}
+
+extern "C" void appSensorTaskSwitch(const void* task,int entering){
+    if(task!=taskHandles[4])return;
+    static uint32_t switchedOutAt;
+    const uint32_t now=DWT->CYCCNT;
+    if(entering)sensorPausedCycles+=now-switchedOutAt;
+    else switchedOutAt=now;
+}
 
 extern "C" void appRtosFailure(void)
 {

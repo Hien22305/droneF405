@@ -15,6 +15,9 @@ constexpr float SOFT_IRON[3][3] = {
 };
 constexpr float FIELD_COUNTS = 1470.0f;
 constexpr float MIN_FIELD_RATIO = 0.75f, MAX_FIELD_RATIO = 1.25f;
+// CompassMot linear compensation in raw sensor counts per Amp (fitted from F018, 0..40 A).
+// Set all zeros to disable. Re-fit if XT60 tail wire routing changes materially.
+constexpr float MAG_CURRENT_COMP[3] = {9.77f, -8.72f, -4.66f};
 // INAV QMC5883P driver first maps raw -> (-Y,-X,-Z).
 // Connector-towards-nose CW90FLIP maps that -> (-X,-Y,+Z).
 // Our driver returns raw register axes, so both transforms are composed here.

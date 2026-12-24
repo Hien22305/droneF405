@@ -2,6 +2,8 @@
 #include "FlightLogger.h"
 #include "Pins.h"
 #include "GpsReader.h"
+#include "NavigationEstimatorConfig.h"
+#include "FusionStatus.h"
 #include "bsp_sd.h"
 #include "ff_gen_drv.h"
 #include <semphr.h>
@@ -20,7 +22,58 @@ namespace
     constexpr uint32_t SD_DMA_TIMEOUT_MS = 500U;
     constexpr uint32_t SD_READY_TIMEOUT_MS = 500U;
 
-    enum Packet : uint8_t { FMT = 128, FAST, NAV, NFUS, SLOW, PERF, EVT, WAIT, FLOW, FDRP };
+    enum Packet : uint8_t { FMT = 128, FAST, NAV, NFUS, SLOW, PERF, EVT, WAIT, FLOW, FDRP,
+                            ZACC, ZCTL, GTIM, ZPID, BARO, WIND, DRAG, WVAR, MAG };
+
+    // Append packets to the existing groups in a single enqueue. Never
+    // interleave another producer between the two parts of one sample.
+#pragma pack(push, 1)
+    struct AccRecord {
+        Header header; uint32_t timeUs; int16_t verticalAccelCms2;
+    };
+    struct ControlRecord {
+        Header header; uint32_t timeUs, baroUs, rangeRxUs, rangeUs;
+        uint16_t hoverUs; int16_t integralUs10, tiltUs10, correctionUs10;
+        uint16_t blend1000; uint8_t sources, clip;
+    };
+    struct GpsTimeRecord {
+        Header header; uint32_t timeUs, receivedUs, sampleUs, sequence;
+    };
+    struct PidRecord {
+        Header header; uint32_t timeUs, revision;
+        float kpPos, kpVel, kiVel, kdVel, piScale, dScale;
+    };
+    struct BaroRecord {
+        Header header; uint32_t sampleUs, coreUs;
+        float measurement, correction, bias, innovation, variance, noise, ratio;
+        uint8_t status;
+    };
+    struct WindRecord {
+        Header header; uint32_t sampleUs; float baroM;
+        uint16_t sequence, flags;
+        int16_t velocity[3], force[2], bias[2];
+        uint16_t rangeMm, baroAge, rangeAge, velocityAge;
+        Header drag; uint32_t dragUs;
+        int16_t wind[2], angles[3], innovation[2];
+        uint16_t ratio[2], gyro, density, sAcc, windowUs, session;
+    };
+    struct VarianceRecord {
+        Header header; uint32_t sampleUs; float x, y;
+    };
+    struct MagRecord {
+        Header header; uint32_t timeUs;
+        int16_t mx, my, mz;
+        uint16_t errors, norm;
+        int16_t errCd;
+        uint16_t yawSigCd;
+        uint8_t status, flags, reject;
+    };
+    struct FastBundle { FastRecord base; AccRecord accel; };
+    struct NavBundle { NavRecord base; ControlRecord control; MagRecord mag; };
+    struct SlowBundle { SlowRecord base; GpsTimeRecord gps; };
+#pragma pack(pop)
+    // Owned by the estimator task. Include clipping between NAV samples.
+    uint8_t clipSinceNav = 0;
 
     template<size_t N, size_t F, size_t L>
     constexpr Format describe(Packet type, uint8_t length, const char (&name)[N],
@@ -56,6 +109,20 @@ namespace
                  "TimeUS,Input,RecvUS,Mask,Mm,Age,Skew,FQ,RQ,Phase,Ctrl"),
         describe(FLOW, sizeof(FlowRecord), "FLOW", "IIIIffffffffHhBB",
                  "TimeUS,Seq,Sample,Core,MX,MY,PX,PY,VX,VY,RX,RY,Mm,Skew,Q,St"),
+        describe(ZACC, sizeof(AccRecord), "ZACC", "Ih", "TimeUS,AZ"),
+        describe(ZCTL, sizeof(ControlRecord), "ZCTL", "IIIIHhhhHBB",
+                 "TimeUS,BarUS,RxUS,RngUS,Hov,Int,Tilt,Corr,Mix,Src,Clip"),
+        describe(GTIM, sizeof(GpsTimeRecord), "GTIM", "IIII", "TimeUS,RxUS,GpsUS,Seq"),
+        describe(ZPID, sizeof(PidRecord), "ZPID", "IIffffff", "TimeUS,Rev,KP,VP,VI,VD,PI,D"),
+        describe(BARO, sizeof(BaroRecord), "BARO", "IIfffffffB",
+                 "TimeUS,Core,Z,Comp,Bias,Inn,S,R,Ratio,Status"),
+        describe(WIND, offsetof(WindRecord, drag), "WIND", "IfHHhhhhhhhHHHH",
+                 "TimeUS,Bar,Seq,Flg,VX,VY,VZ,FX,FY,BX,BY,Rng,BA,RA,VA"),
+        describe(DRAG, sizeof(WindRecord)-offsetof(WindRecord, drag), "DRAG", "IhhhhhhhHHHHHHH",
+                 "TimeUS,WX,WY,R,P,Y,IX,IY,TX,TY,Gyr,Rho,SA,Win,Sess"),
+        describe(WVAR, sizeof(VarianceRecord), "WVAR", "Iff", "TimeUS,VarX,VarY"),
+        describe(MAG, sizeof(MagRecord), "MAG", "IhhhHHhHBBB",
+                 "TimeUS,MX,MY,MZ,Err,Norm,ErrCd,YSig,St,Flg,Rej"),
     };
 
     // Only main SRAM is DMA accessible. Keep each in-flight chunk reserved
@@ -515,7 +582,7 @@ namespace
     // RateTask is the sole producer. Pack/scaling work runs in background.
     struct Sample {
         uint32_t timeUs;
-        float angles[3], gyro[3], acc[3], alt, targetAlt, vz, targetVz, throttle, motors[4];
+        float angles[3], gyro[3], acc[3], alt, targetAlt, vz, targetVz, throttle, motors[4], az;
         int16_t rc[4];
         uint16_t flags;
     };
@@ -526,7 +593,8 @@ namespace
     {
         while (tail.load() != head.load()) {
             const auto& s = samples[tail.load() % 8];
-            FastRecord r{};
+            FastBundle packet{};
+            auto& r = packet.base;
             r.fast.type = FAST;
             r.timeUs = s.timeUs;
             r.rollCd = clampI16(s.angles[0], 100);
@@ -546,7 +614,10 @@ namespace
                 r.outputs |= uint64_t(clampU16(s.motors[i]) & 0xFFFU) << (12*(i+1));
                 r.commands |= uint64_t(s.rc[i] & 0xFFFU) << (12*i);
             }
-            enqueue(r);
+            packet.accel.header.type = ZACC;
+            packet.accel.timeUs = s.timeUs;
+            packet.accel.verticalAccelCms2 = clampI16(s.az);
+            enqueue(packet);
             ++tail;
         }
     }
@@ -574,7 +645,8 @@ namespace
     {
         const auto& s = f.drone;
         const auto& g = s.gps;
-        SlowRecord r{};
+        SlowBundle packet{};
+        auto& r = packet.base;
         r.slow.type = SLOW;
         r.perf.type = PERF;
         r.timeUs = r.perfTimeUs = f.publishedUs;
@@ -602,7 +674,15 @@ namespace
         r.dropped = statDroppedRecords.load();
         r.ringPeak = ringHighWater.load();
         r.writeMaxUs10 = min<uint32_t>(65535, statWriteMaxUs.load()/10U);
-        enqueue(r);
+        auto& timing = packet.gps;
+        timing.header.type = GTIM;
+        timing.timeUs = f.publishedUs;
+        timing.sequence = g.sequence;
+        if (g.protocol == 2 && g.epochComplete) {
+            timing.receivedUs = g.receivedUs;
+            timing.sampleUs = g.receivedUs - NavigationEstimatorConfig::GPS_DELAY_US;
+        }
+        enqueue(packet);
     }
 }
 
@@ -685,6 +765,7 @@ namespace FlightLogger
         v.alt = a.altitudeEstimateCm;
         v.targetAlt = a.targetAltitudeCm;
         v.vz = a.verticalVelocityCms;
+        v.az = a.verticalAccelerationCms2;
         v.targetVz = a.targetVelocitySmoothedCms;
         v.throttle = a.baseThrottleUs;
         memcpy(v.motors, s.esc.motorMicroseconds, sizeof(v.motors));
@@ -701,6 +782,7 @@ namespace FlightLogger
     void update(const AppMessages::FlightState& f, uint8_t idlePct, uint8_t sdPct)
     {
         static uint32_t lastStop = 0, nextSlow = 0;
+        static uint32_t lastPidUs = 0, lastRevision = 0;
         const auto& s = f.drone;
         const bool armed = s.altitude.armed;
         const bool ground = !armed && !s.control.armSwitchEnabled;
@@ -721,6 +803,7 @@ namespace FlightLogger
             statRecordStartMs = millis();
             statLastElapsedMs = 0;
             nextSlow = f.publishedUs;
+            lastPidUs = f.publishedUs - 1000000U;
             tail = head.load();
             autoSession = armed;
             stage = Capturing;
@@ -744,13 +827,25 @@ namespace FlightLogger
             if (int32_t(f.publishedUs-nextSlow) >= 0) nextSlow = f.publishedUs+100000U;
             logSlow(f, idlePct, sdPct);
         }
+        const auto& tune = f.altitudeTuning;
+        if (uint32_t(f.publishedUs-lastPidUs)>=1000000U || tune.revision!=lastRevision) {
+            PidRecord pid{};
+            pid.header.type = ZPID;
+            pid.timeUs = lastPidUs = f.publishedUs;
+            pid.revision = lastRevision = tune.revision;
+            pid.kpPos = tune.kpPos; pid.kpVel = tune.kpVel;
+            pid.kiVel = tune.kiVel; pid.kdVel = tune.kdVel;
+            pid.piScale = tune.piScale; pid.dScale = tune.dScale;
+            enqueue(pid);
+        }
     }
 
     void logNav(const DroneState& s, const NavigationEstimator::Output& est, uint32_t timeUs)
     {
         if (stage.load() != Capturing) return;
         const auto& p = s.position;
-        NavRecord r{};
+        NavBundle packet{};
+        auto& r = packet.base;
         r.nav.type = NAV;
         r.nfus.type = NFUS;
         r.timeUs = r.fusionTimeUs = timeUs;
@@ -782,16 +877,104 @@ namespace FlightLogger
         r.reasons = p.fusionReasons;
         r.altPhase = uint8_t(s.altitude.phase);
         r.posPhase = uint8_t(p.phase);
+        auto& z = packet.control;
+        z.header.type = ZCTL;
+        z.timeUs = timeUs;
+        z.baroUs = s.barometer.sampleUs;
+        z.rangeRxUs = s.mtf.rangeReceivedUs;
+        if (s.mtf.lastRangeUpdateMs)
+            z.rangeUs = z.rangeRxUs - NavigationEstimatorConfig::RANGE_DELAY_US;
+        const auto& a = s.altitude;
+        z.hoverUs = clampU16(a.hoverThrottleUs);
+        z.integralUs10 = clampI16(a.velocityIntegralUs, 10);
+        z.tiltUs10 = clampI16(a.tiltBoostUs, 10);
+        z.correctionUs10 = clampI16(a.altitudeCorrectionUs, 10);
+        z.blend1000 = clampU16(a.altitudeGainBlend, 1000);
+        z.sources = est.altitudeSourceFlags;
+        z.clip = clipSinceNav;
+        clipSinceNav = 0;
+        auto& mg = packet.mag;
+        const auto hd = NavigationEstimator::headingDiagnostics();
+        mg.header.type = MAG;
+        mg.timeUs = timeUs;
+        mg.mx = s.mag.x; mg.my = s.mag.y; mg.mz = s.mag.z;
+        mg.errors = s.mag.errors;
+        mg.norm = hd.norm;
+        mg.errCd = hd.errCd;
+        mg.yawSigCd = hd.yawSigmaCd;
+        mg.status = s.mag.status;
+        mg.flags = (s.mag.configured ? 1U : 0U) | (s.mag.healthy ? 2U : 0U) |
+                   (s.mag.overflow ? 4U : 0U) | (est.headingValid ? 8U : 0U) |
+                   ((p.fusionFlags & FusionStatus::HEADING_VALID) ? 16U : 0U);
+        mg.reject = hd.reject;
+        enqueue(packet);
+    }
+
+    static void logWind(const WindTune::Fast& w, const WindTune::Diag& d)
+    {
+        WindRecord r{};
+        r.header.type = WIND; r.drag.type = DRAG;
+        r.sampleUs = r.dragUs = w.sampleUs;
+        r.baroM = w.baroHeightM;
+        r.sequence = w.sequence; r.flags = w.flags;
+        memcpy(r.velocity, w.groundVelocityBodyMmS, sizeof(r.velocity));
+        memcpy(r.force, w.specificForceMmSS, sizeof(r.force));
+        memcpy(r.bias, w.accelBiasMmSS, sizeof(r.bias));
+        r.rangeMm = w.rangeVerticalMm;
+        r.baroAge = w.baroAge100Us; r.rangeAge = w.rangeAge100Us;
+        r.velocityAge = w.velocityAge100Us;
+        memcpy(r.wind, w.windWorldMmS, sizeof(r.wind));
+        memcpy(r.angles, w.eulerCd, sizeof(r.angles));
+        memcpy(r.innovation, d.innovationMmSS, sizeof(r.innovation));
+        memcpy(r.ratio, d.testRatioMilli, sizeof(r.ratio));
+        r.gyro = w.gyroNormMilliRadS; r.density = w.airDensityMilliKgM3;
+        r.sAcc = d.sAccMmS; r.windowUs = d.imuWindowUs; r.session = d.session;
         enqueue(r);
+        if (w.sequence & 1U) {
+            VarianceRecord v{};
+            v.header.type = WVAR;
+            v.sampleUs = w.sampleUs;
+            v.x = d.windVariance[0]; v.y = d.windVariance[1];
+            enqueue(v);
+        }
     }
 
     // Called by the estimator owner, before the next input can replace an event.
-    void checkEvents()
+    void checkEvents(uint8_t accelClippingMask)
     {
+        static bool logging = false;
+        static uint32_t baroSequence = 0;
+        static uint16_t windSequence = 0;
+        const bool capturing = stage.load() == Capturing;
+        const auto& b = NavigationEstimator::altitudeFusionDiagnostics();
+        if (capturing != logging) {
+            logging = capturing;
+            NavigationEstimator::setWindLogging(logging);
+            windSequence = 0;
+            baroSequence = b.sequence;
+            clipSinceNav = 0;
+        }
         static uint32_t prevWait = 0, prevFlow = 0, prevInput = 0;
         static uint16_t prevDrop = 0;
         const auto d = NavigationEstimator::positionWaitDebug();
-        if (stage.load() == Capturing) {
+        if (capturing) {
+            clipSinceNav |= accelClippingMask;
+            if (b.sequence && b.sequence != baroSequence) {
+                baroSequence = b.sequence;
+                BaroRecord r{};
+                r.header.type = BARO;
+                r.sampleUs = b.sampleUs; r.coreUs = b.coreUs;
+                r.measurement = b.measurementM; r.correction = b.pressureCorrectionM;
+                r.bias = b.after[2]; r.innovation = b.innovationM;
+                r.variance = b.variance[2]; r.noise = b.variance[1];
+                r.ratio = b.testRatio; r.status = b.status;
+                enqueue(r);
+            }
+            const auto& w = NavigationEstimator::windTuneSnapshot();
+            if (w.sequence != windSequence) {
+                windSequence = w.sequence;
+                logWind(w, NavigationEstimator::windTuneDiagnostics());
+            }
             if (d.waitWord != prevWait && d.waitWord) {
                 WaitRecord r{};
                 r.wait.type = WAIT;

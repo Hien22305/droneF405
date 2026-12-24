@@ -39,6 +39,7 @@ using namespace AltitudeControlConfig;
         state.targetVelocitySmoothedCms = 0.0f;
         state.altitudeCorrectionUs = 0.0f;
         state.velocityIntegralUs = 0.0f;
+        state.tiltBoostUs = state.altitudeGainBlend = 0.0f;
         state.stickWasActive = false;
         state.altitudeBraking = false;
         state.altitudeBrakeQuietTimeS = 0.0f;
@@ -250,6 +251,8 @@ using namespace AltitudeControlConfig;
         const float hoverPower = state.hoverThrottleUs - 1000.0f;
         const float angleCompensatedThrottle =
             1000.0f + hoverPower * tiltFactor;
+        state.tiltBoostUs = angleCompensatedThrottle - state.hoverThrottleUs;
+        state.altitudeGainBlend = baroBlend;
 
         state.baseThrottleUs = constrain(
             angleCompensatedThrottle + state.altitudeCorrectionUs,

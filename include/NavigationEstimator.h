@@ -63,7 +63,7 @@ struct Output {
     uint32_t rangeHeightUs=0; // genuine Z support; terrain-only updates do not renew it
     float baroGateSigma=5;
     bool flowHeightValid=false; // fresh raw laser support for FLOW, independent of Z validity
-    uint8_t altitudeSourceFlags=0; // bit0 range owns Z,1 candidate,2 terrain mode,3 range fresh,4 baro bias-only
+    uint8_t altitudeSourceFlags=0; // bits 0..6: range Z, candidate, terrain, fresh, bias-only, ALT test, last GPS Vz accepted
     bool terrainFollowingRange=false; // range now measures terrain, NOT an absolute-Z reference
     bool attitudeValid=false;
     bool ready=false,healthy=false,heightValid=false,xyValid=false,headingValid=false;
@@ -100,6 +100,7 @@ struct AltitudeFusionDiagnostics {
     float accelerationZ=0,accelBiasZ=0; // world Z accel; body Z accel bias
     uint32_t sampleUs=0,coreUs=0,sequence=0,captureMs=0;
     float measurementM=0,innovationM=0,testRatio=0;
+    float pressureCorrectionM=0;
     uint16_t intervalMs=0;
     uint8_t status=0,predictionValid=0;
     // Diagnostic integral at coreUs, BEFORE this measurement. Seeded from the
@@ -110,6 +111,12 @@ struct AltitudeFusionDiagnostics {
     uint32_t imuPredictionAgeUs=UINT32_MAX;
 };
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics();
+struct HeadingDiagnostics {
+    uint16_t norm=0,yawSigmaCd=0;
+    int16_t errCd=0;
+    uint8_t reject=0; // 0=OK,1=driver/stale,2=att,3=tilt,4=norm,5=horiz,6=gate30,7=ekf5sig,8=expired/yawSig
+};
+HeadingDiagnostics headingDiagnostics();
 struct GpsCoordinates {
     float gpsZM=NAN,gpsVzMps=NAN;
     uint32_t sequence=0,sampleMs=0;

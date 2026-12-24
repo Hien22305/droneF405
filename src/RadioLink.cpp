@@ -41,7 +41,7 @@ namespace
         if(magic==RadioProtocol::RC_LINK_MAGIC){
             // Capture every counter at the same instant, even after missed slots.
             RadioProtocol::RcLinkReport p{magic,state.lastSequence,state.rcReceived,
-                state.rcMissing,state.rcMaxGapMs,state.rcSpanMs,3,
+                state.rcMissing,state.rcMaxGapMs,state.rcSpanMs,0,
                 uint8_t(state.rcSpanMs!=0),uint16_t(millis()-state.lastPacketTimeMs),
                 ackDiagnostics.rcPackets,ackDiagnostics.rcMaxGapMs,ackDiagnostics.ackQueued+1};
             memcpy(pending.data,&p,sizeof(p));
@@ -321,7 +321,7 @@ bool RadioLink::begin(RadioState& state)
         state.initialized=false;
         return false;
     }
-    radio.setPALevel(RF24_PA_MAX);
+    radio.setPALevel(RF24_PA_MIN);
     radio.setCRCLength(RF24_CRC_16);
     radio.setAutoAck(false);
     radio.setRetries(0,0);
@@ -340,7 +340,7 @@ bool RadioLink::begin(RadioState& state)
     lastPollMs=state.lastPacketTimeMs;
     lastPollUs=micros();
     state.haveSequence=false;
-    ackDiagnostics.powerLevel=ackDiagnostics.powerTarget=state.rcTargetLevel=3;
+    ackDiagnostics.powerLevel=ackDiagnostics.powerTarget=state.rcTargetLevel=0;
     rcCount=0;
     return true;
 }

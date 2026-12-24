@@ -102,6 +102,7 @@ namespace
                 static_cast<float>(targetState->distanceMm) * 0.1f;
 
             targetState->lastRangeUpdateMs = millis();
+            targetState->rangeReceivedUs = micros();
             targetState->rangeHealthy =
                 targetState->distanceMm >= 10U;
 

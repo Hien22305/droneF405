@@ -84,6 +84,7 @@ struct MtfState
     bool rangeHealthy = false;
     bool flowHealthy = false;
     uint32_t lastRangeUpdateMs = 0;
+    uint32_t rangeReceivedUs = 0; // FC clock at receipt for SD alignment
     uint32_t lastFlowUpdateMs = 0;
 
     // Mốc micro giây và sequence giúp NavigationMeasurements chỉ xử lý
@@ -256,6 +257,7 @@ struct AltitudeControlState
     float baseThrottleUs = 1000.0f;
     float altitudeCorrectionUs = 0.0f;
     float velocityIntegralUs = 0.0f;
+    float tiltBoostUs = 0.0f, altitudeGainBlend = 0.0f;
 
     uint32_t armGestureStartMs = 0;
     uint32_t landingStartMs = 0;
