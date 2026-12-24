@@ -1,5 +1,5 @@
 #pragma once
-#include "CalibrationConfig.h"
+#include "FlightConfig.h"
 namespace NavigationEstimatorConfig {
 // ARM uses runtime sensor/estimator checks. No manual bench-confirmation lock.
 constexpr bool BENCH_VERIFIED=true; // legacy host-test/API compatibility

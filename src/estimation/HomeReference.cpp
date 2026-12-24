@@ -4,7 +4,7 @@
 #include "GpsReader.h"
 #include "RadioProtocol.h"
 #include "HomeReference.h"
-#include "HomeReferenceConfig.h"
+#include "FlightConfig.h"
 namespace HomeReference {
 namespace {
 using namespace HomeReferenceConfig;

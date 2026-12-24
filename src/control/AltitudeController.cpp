@@ -1,7 +1,7 @@
 #include <Arduino.h>
 #include <math.h>
 #include "AltitudeController.h"
-#include "AltitudeControlConfig.h"
+#include "FlightConfig.h"
 namespace {using namespace AltitudeControlConfig;
     RadioProtocol::AltitudeConfigPacket applied {
         RadioProtocol::ALT_CONFIG_MAGIC, 0, KP_POS_Z, KP_VEL_Z, KI_VEL_Z, KD_VEL_Z, 1.0f, 1.0f

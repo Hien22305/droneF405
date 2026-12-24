@@ -9,7 +9,7 @@
 #include "MotionMonitor.h"
 #include "GpsReader.h"
 #include "NavigationEstimator.h"
-#include "AppConfig.h"
+#include "FlightConfig.h"
 
 namespace
 {

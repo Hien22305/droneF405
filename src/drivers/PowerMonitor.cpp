@@ -1,7 +1,7 @@
 #include <Arduino.h>
 #include <math.h>
 
-#include "Pins.h"
+#include "FlightConfig.h"
 #include "PowerMonitor.h"
 
 namespace

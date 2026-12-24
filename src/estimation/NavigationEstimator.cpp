@@ -7,8 +7,7 @@
 #include "HomeReference.h"
 #include "GpsReader.h"
 #include "FusionStatus.h"
-#include "CalibrationConfig.h"
-#include "NavigationMonitorConfig.h"
+#include "FlightConfig.h"
 
 namespace NavigationEstimator {
 namespace {

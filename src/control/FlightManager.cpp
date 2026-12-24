@@ -4,7 +4,7 @@
 
 #include "AltitudeController.h"
 #include "FlightManager.h"
-#include "AltitudeControlConfig.h"
+#include "FlightConfig.h"
 #include "NavigationRuntime.h"
 #include "AppTasks.h"
 

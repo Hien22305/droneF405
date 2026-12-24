@@ -2,7 +2,7 @@
 #include <string.h>
 #include "Magnetometer.h"
 #include "SensorI2c.h"
-#include "AppConfig.h"
+#include "FlightConfig.h"
 namespace {
 uint8_t step = 0;
 uint32_t lastPoll = 0, retryAt = 0, configuredAt = 0;

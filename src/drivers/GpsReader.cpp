@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include "GpsReader.h"
-#include "Pins.h"
-#include "AppConfig.h"
+#include "FlightConfig.h"
 #include "RadioProtocol.h"
 #include <string.h>
 namespace {

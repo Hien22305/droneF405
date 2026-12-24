@@ -1,6 +1,6 @@
 #include <Arduino.h>
 
-#include "Pins.h"
+#include "FlightConfig.h"
 #include "OpticalFlowMTF.h"
 
 namespace

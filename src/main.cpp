@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include "AppTasks.h"
-#include "Pins.h"
-#include "AppConfig.h"
+#include "FlightConfig.h"
 #include "DroneState.h"
 #include "ImuICM20602.h"
 #include "BarometerBMP388.h"
@@ -18,7 +17,6 @@
 #include "PositionController.h"
 #include "AttitudeController.h"
 #include "MotionMonitor.h"
-#include "Debug.h"
 #include "Telemetry.h"
 #include "FlightLogger.h"
 #if !defined(STM32F405xx)

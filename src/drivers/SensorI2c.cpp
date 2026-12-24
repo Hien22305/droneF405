@@ -1,5 +1,5 @@
 #include "SensorI2c.h"
-#include "Pins.h"
+#include "FlightConfig.h"
 namespace SensorI2c {
 static_assert(Pins::MAG_SDA == Pins::BMP_SDA && Pins::MAG_SCL == Pins::BMP_SCL,
               "BMP388 and MAG must share the SensorI2c pin pair");

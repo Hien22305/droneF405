@@ -2,11 +2,9 @@
 #include <SPI.h>
 #include <math.h>
 
-#include "Pins.h"
-#include "AppConfig.h"
+#include "FlightConfig.h"
 #include "ImuICM20602.h"
 #include "NavigationEstimator.h"
-#include "CalibrationConfig.h"
 
 namespace
 {

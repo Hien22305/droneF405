@@ -1,8 +1,7 @@
 #include <Arduino.h>
 #include <math.h>
 
-#include "Pins.h"
-#include "AppConfig.h"
+#include "FlightConfig.h"
 #include "EscDshot.h"
 #include "Dshot4F405.h"
 

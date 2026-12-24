@@ -3,7 +3,7 @@
 #include "NavigationMeasurements.h"
 #include "NavigationEstimator.h"
 #include "NavigationEstimatorConfig.h"
-#include "CalibrationConfig.h"
+#include "FlightConfig.h"
 namespace {
 using namespace CalibrationConfig;
 float wrap180(float v){v=fmodf(v+180,360);if(v<0)v+=360;return v-180;}

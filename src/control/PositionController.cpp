@@ -4,7 +4,7 @@
 #include "NavigationRuntime.h"
 #include "NavigationEstimatorConfig.h"
 #include "FusionStatus.h"
-#include "ControlConfig.h"
+#include "FlightConfig.h"
 namespace {
 float holdFrameYawDeg=0;
 bool takeoffHoldPending=true;

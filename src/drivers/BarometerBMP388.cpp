@@ -2,7 +2,7 @@
 #include <Wire.h>
 #include <math.h>
 
-#include "Pins.h"
+#include "FlightConfig.h"
 #include "BarometerBMP388.h"
 #include "SensorI2c.h"
 

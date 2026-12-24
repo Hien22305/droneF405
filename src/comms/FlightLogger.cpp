@@ -1,6 +1,6 @@
 #include "CcmRam.h"
 #include "FlightLogger.h"
-#include "Pins.h"
+#include "FlightConfig.h"
 #include "GpsReader.h"
 #include "NavigationEstimatorConfig.h"
 #include "FusionStatus.h"
