@@ -23,13 +23,21 @@ namespace
     constexpr uint32_t SD_READY_TIMEOUT_MS = 500U;
 
     enum Packet : uint8_t { FMT = 128, FAST, NAV, NFUS, SLOW, PERF, EVT, WAIT, FLOW, FDRP,
-                            ZACC, ZCTL, GTIM, ZPID, BARO, WIND, DRAG, WVAR, MAG };
+                            ALT, ZCTL, GTIM, ZPID, BARO, WIND, DRAG, WVAR, MAG, POS, ZSIG, GVZ };
 
     // Append packets to the existing groups in a single enqueue. Never
     // interleave another producer between the two parts of one sample.
 #pragma pack(push, 1)
-    struct AccRecord {
-        Header header; uint32_t timeUs; int16_t verticalAccelCms2;
+    struct PosRecord {
+        Header header; uint32_t timeUs;
+        int16_t rollCd, pitchCd, integralXCd, integralYCd;
+    };
+    struct SigmaRecord {
+        Header header; uint32_t timeUs; uint16_t zCm, vzCms;
+    };
+    struct GpsVzRecord {
+        Header header; uint32_t sampleUs, sequence;
+        float innovation, ratio; uint8_t result;
     };
     struct ControlRecord {
         Header header; uint32_t timeUs, baroUs, rangeRxUs, rangeUs;
@@ -45,7 +53,7 @@ namespace
     };
     struct BaroRecord {
         Header header; uint32_t sampleUs, coreUs;
-        float measurement, correction, bias, innovation, variance, noise, ratio;
+        float measurement, correction, bias, innovation, variance, noise, ratio, gainZ, gainVz;
         uint8_t status;
     };
     struct WindRecord {
@@ -68,12 +76,11 @@ namespace
         uint16_t yawSigCd;
         uint8_t status, flags, reject;
     };
-    struct FastBundle { FastRecord base; AccRecord accel; };
-    struct NavBundle { NavRecord base; ControlRecord control; MagRecord mag; };
+    struct NavBundle { NavRecord base; ControlRecord control; MagRecord mag; PosRecord pos; };
     struct SlowBundle { SlowRecord base; GpsTimeRecord gps; };
 #pragma pack(pop)
     // Owned by the estimator task. Include clipping between NAV samples.
-    uint8_t clipSinceNav = 0;
+    uint8_t clipSinceNav = 0, sigmaTick = 0;
 
     template<size_t N, size_t F, size_t L>
     constexpr Format describe(Packet type, uint8_t length, const char (&name)[N],
@@ -91,15 +98,16 @@ namespace
     }
     constexpr Format formats[] = {
         describe(FMT, sizeof(Format), "FMT", "BBnNZ", "Type,Length,Name,Format,Columns"),
-        describe(FAST, sizeof(FastRecord), "FAST", "IhhhhhhhhhiihhQQ",
-                 "TimeUS,R,P,Y,Gx,Gy,Gz,Ax,Ay,Az,Alt,TAlt,Vz,TVz,Out,Cmd"),
+        describe(FAST, sizeof(FastRecord), "FAST", "IhhhhhhhhhQ",
+                 "TimeUS,R,P,Y,Gx,Gy,Gz,Ax,Ay,Az,Out"),
+        describe(ALT, sizeof(AltRecord), "ALT", "IiihhhQ", "TimeUS,Alt,TAlt,Vz,TVz,AZ,Cmd"),
         describe(NAV, offsetof(NavRecord, nfus), "NAV", "IiiiihhhhhhhhHBB",
                  "TimeUS,X,Y,TX,TY,VX,VY,TVX,TVY,FX,FY,CX,CY,Range,FQ,RQ"),
         describe(NFUS, sizeof(NavRecord)-offsetof(NavRecord, nfus), "NFUS", "IfihhhhHHHHHHHBB",
                  "TimeUS,HPa,BAlt,Temp,BX,BY,BZ,PS,VS,FR,GR,GV,Fus,Why,AP,PP"),
-        describe(SLOW, offsetof(SlowRecord, perf), "SLOW", "IiiiiiiIIBBHHHI",
+        describe(SLOW, sizeof(SlowRecord), "SLOW", "IiiiiiiIIBBHHHI",
                  "TimeUS,Lat,Lon,GAlt,VN,VE,VD,HAcc,SAcc,Fix,Sat,GFlg,mV,mA,Lost"),
-        describe(PERF, sizeof(SlowRecord)-offsetof(SlowRecord, perf), "PERF", "IHHHHBBIIHH",
+        describe(PERF, sizeof(PerfRecord), "PERF", "IHHHHBBIIHH",
                  "TimeUS,PPS,Gap,Work,Dt,Idle,SDcpu,Late,Drop,Peak,Wr10"),
         describe(EVT, sizeof(StateRecord), "EVT", "IBBBBIHHhhh",
                  "TimeUS,Code,Arm,AP,PP,StopUS,Mask,Base,CR,CP,CY"),
@@ -109,13 +117,15 @@ namespace
                  "TimeUS,Input,RecvUS,Mask,Mm,Age,Skew,FQ,RQ,Phase,Ctrl"),
         describe(FLOW, sizeof(FlowRecord), "FLOW", "IIIIffffffffHhBB",
                  "TimeUS,Seq,Sample,Core,MX,MY,PX,PY,VX,VY,RX,RY,Mm,Skew,Q,St"),
-        describe(ZACC, sizeof(AccRecord), "ZACC", "Ih", "TimeUS,AZ"),
+        describe(POS, sizeof(PosRecord), "POS", "Ihhhh", "TimeUS,Roll,Pitch,IX,IY"),
+        describe(ZSIG, sizeof(SigmaRecord), "ZSIG", "IHH", "TimeUS,Z,VZ"),
+        describe(GVZ, sizeof(GpsVzRecord), "GVZ", "IIffB", "TimeUS,Seq,Inn,Ratio,Result"),
         describe(ZCTL, sizeof(ControlRecord), "ZCTL", "IIIIHhhhHBB",
                  "TimeUS,BarUS,RxUS,RngUS,Hov,Int,Tilt,Corr,Mix,Src,Clip"),
         describe(GTIM, sizeof(GpsTimeRecord), "GTIM", "IIII", "TimeUS,RxUS,GpsUS,Seq"),
         describe(ZPID, sizeof(PidRecord), "ZPID", "IIffffff", "TimeUS,Rev,KP,VP,VI,VD,PI,D"),
-        describe(BARO, sizeof(BaroRecord), "BARO", "IIfffffffB",
-                 "TimeUS,Core,Z,Comp,Bias,Inn,S,R,Ratio,Status"),
+        describe(BARO, sizeof(BaroRecord), "BARO", "IIfffffffffB",
+                 "TimeUS,Core,Z,Comp,Bias,Inn,S,R,Ratio,KZ,KV,Status"),
         describe(WIND, offsetof(WindRecord, drag), "WIND", "IfHHhhhhhhhHHHH",
                  "TimeUS,Bar,Seq,Flg,VX,VY,VZ,FX,FY,BX,BY,Rng,BA,RA,VA"),
         describe(DRAG, sizeof(WindRecord)-offsetof(WindRecord, drag), "DRAG", "IhhhhhhhHHHHHHH",
@@ -432,8 +442,9 @@ namespace
     }
 
     template<class Record>
-    void enqueue(const Record& record)
+    bool enqueue(const Record& record)
     {
+        bool queued = false;
         const size_t len = sizeof(record);
         const auto* src = reinterpret_cast<const uint8_t*>(&record);
         // Background and estimator are the only writers. No file I/O,
@@ -450,9 +461,11 @@ namespace
                 ringUsed += len;
                 if (ringUsed > ringHighWater.load()) ringHighWater = uint16_t(ringUsed);
                 ++statRecordsQueued;
+                queued = true;
             } else ++statDroppedRecords;
         }
         taskEXIT_CRITICAL();
+        return queued;
     }
 
     void fail(uint8_t code)
@@ -585,39 +598,46 @@ namespace
         float angles[3], gyro[3], acc[3], alt, targetAlt, vz, targetVz, throttle, motors[4], az;
         int16_t rc[4];
         uint16_t flags;
+        bool fast, logAlt;
     };
-    Sample samples[8];
+    constexpr uint8_t SAMPLE_COUNT = 16;
+    Sample samples[SAMPLE_COUNT];
     std::atomic<uint8_t> head{0}, tail{0};
 
     void drainFast()
     {
         while (tail.load() != head.load()) {
-            const auto& s = samples[tail.load() % 8];
-            FastBundle packet{};
-            auto& r = packet.base;
-            r.fast.type = FAST;
-            r.timeUs = s.timeUs;
-            r.rollCd = clampI16(s.angles[0], 100);
-            r.pitchCd = clampI16(s.angles[1], 100);
-            r.yawCd = clampI16(s.angles[2], 100);
-            for (unsigned i=0; i<3; ++i) {
-                r.gyroDps10[i] = clampI16(s.gyro[i], 10);
-                r.accMg[i] = clampI16(s.acc[i], 1000);
+            const auto& s = samples[tail.load() % SAMPLE_COUNT];
+            if (s.fast) {
+                FastRecord r{};
+                r.fast.type = FAST;
+                r.timeUs = s.timeUs;
+                r.rollCd = clampI16(s.angles[0], 100);
+                r.pitchCd = clampI16(s.angles[1], 100);
+                r.yawCd = clampI16(s.angles[2], 100);
+                r.outputs = clampU16(s.throttle) & 0xFFFU;
+                for (unsigned i=0; i<3; ++i) {
+                    r.gyroDps10[i] = clampI16(s.gyro[i], 10);
+                    r.accMg[i] = clampI16(s.acc[i], 1000);
+                }
+                for (unsigned i=0; i<4; ++i)
+                    r.outputs |= uint64_t(clampU16(s.motors[i]) & 0xFFFU) << (12*(i+1));
+                enqueue(r);
             }
-            r.altMm = clampI32(s.alt, 10);
-            r.targetAltMm = clampI32(s.targetAlt, 10);
-            r.vzMmS = clampI16(s.vz, 10);
-            r.targetVzMmS = clampI16(s.targetVz, 10);
-            r.outputs = clampU16(s.throttle) & 0xFFFU;
-            r.commands = uint64_t(s.flags) << 48;
-            for (unsigned i=0; i<4; ++i) {
-                r.outputs |= uint64_t(clampU16(s.motors[i]) & 0xFFFU) << (12*(i+1));
-                r.commands |= uint64_t(s.rc[i] & 0xFFFU) << (12*i);
+            if (s.logAlt) {
+                AltRecord r{};
+                r.header.type = ALT;
+                r.timeUs = s.timeUs;
+                r.altMm = clampI32(s.alt, 10);
+                r.targetAltMm = clampI32(s.targetAlt, 10);
+                r.vzMmS = clampI16(s.vz, 10);
+                r.targetVzMmS = clampI16(s.targetVz, 10);
+                r.verticalAccelCms2 = clampI16(s.az);
+                r.commands = uint64_t(s.flags) << 48;
+                for (unsigned i=0; i<4; ++i)
+                    r.commands |= uint64_t(s.rc[i] & 0xFFFU) << (12*i);
+                enqueue(r);
             }
-            packet.accel.header.type = ZACC;
-            packet.accel.timeUs = s.timeUs;
-            packet.accel.verticalAccelCms2 = clampI16(s.az);
-            enqueue(packet);
             ++tail;
         }
     }
@@ -641,15 +661,32 @@ namespace
         enqueue(r);
     }
 
-    void logSlow(const AppMessages::FlightState& f, uint8_t idlePct, uint8_t sdPct)
+    void logPerf(const AppMessages::FlightState& f, uint8_t idlePct, uint8_t sdPct, uint16_t gapMs)
+    {
+        PerfRecord r{};
+        r.perf.type = PERF;
+        r.perfTimeUs = f.publishedUs;
+        r.rcPps = min<uint32_t>(65535, f.drone.radio.packetsPerSecond);
+        r.maxGapMs = gapMs;
+        r.workMaxUs = min<uint32_t>(65535, f.timing.workMax);
+        r.dtMaxUs = min<uint32_t>(65535, f.timing.dtMax);
+        r.idlePct = idlePct;
+        r.sdPct = sdPct;
+        r.late = f.timing.late;
+        r.dropped = statDroppedRecords.load();
+        r.ringPeak = ringHighWater.load();
+        r.writeMaxUs10 = min<uint32_t>(65535, statWriteMaxUs.load()/10U);
+        enqueue(r);
+    }
+
+    void logSlow(const AppMessages::FlightState& f)
     {
         const auto& s = f.drone;
         const auto& g = s.gps;
         SlowBundle packet{};
         auto& r = packet.base;
         r.slow.type = SLOW;
-        r.perf.type = PERF;
-        r.timeUs = r.perfTimeUs = f.publishedUs;
+        r.timeUs = f.publishedUs;
         r.latE7 = g.latE7;
         r.lonE7 = g.lonE7;
         r.altMm = g.altitudeMm;
@@ -664,16 +701,6 @@ namespace
         r.vbatMv = clampU16(s.power.batteryVoltage, 1000);
         r.currMa = clampU16(s.power.currentAmp, 1000);
         r.rcLost = s.radio.lostPacketsTotal;
-        r.rcPps = min<uint32_t>(65535, s.radio.packetsPerSecond);
-        r.maxGapMs = s.radio.rcMaxGapMs;
-        r.workMaxUs = min<uint32_t>(65535, f.timing.workMax);
-        r.dtMaxUs = min<uint32_t>(65535, f.timing.dtMax);
-        r.idlePct = idlePct;
-        r.sdPct = sdPct;
-        r.late = f.timing.late;
-        r.dropped = statDroppedRecords.load();
-        r.ringPeak = ringHighWater.load();
-        r.writeMaxUs10 = min<uint32_t>(65535, statWriteMaxUs.load()/10U);
         auto& timing = packet.gps;
         timing.header.type = GTIM;
         timing.timeUs = f.publishedUs;
@@ -746,43 +773,51 @@ namespace FlightLogger
         return st;
     }
 
-    void captureFast(const DroneState& s, uint32_t timeUs, uint8_t eskfMask)
+    void captureFast(const DroneState& s, uint32_t timeUs, uint8_t eskfMask, bool fast, bool alt)
     {
         if (stage.load() != Capturing) return;
         const uint8_t next = head.load();
-        if (uint8_t(next-tail.load()) >= 8) {
+        if (uint8_t(next-tail.load()) >= SAMPLE_COUNT) {
             ++statDroppedRecords;
             return;
         }
         const auto& i = s.imu;
         const auto& a = s.altitude;
         const auto& c = s.control;
-        Sample& v = samples[next % 8];
+        Sample& v = samples[next % SAMPLE_COUNT];
         v.timeUs = timeUs;
-        v.angles[0] = i.rollDeg; v.angles[1] = i.pitchDeg; v.angles[2] = i.yawDeg;
-        v.gyro[0] = i.gyroRollDps; v.gyro[1] = i.gyroPitchDps; v.gyro[2] = i.gyroYawDps;
-        v.acc[0] = i.accXg; v.acc[1] = i.accYg; v.acc[2] = i.accZg;
-        v.alt = a.altitudeEstimateCm;
-        v.targetAlt = a.targetAltitudeCm;
-        v.vz = a.verticalVelocityCms;
-        v.az = a.verticalAccelerationCms2;
-        v.targetVz = a.targetVelocitySmoothedCms;
-        v.throttle = a.baseThrottleUs;
-        memcpy(v.motors, s.esc.motorMicroseconds, sizeof(v.motors));
-        v.rc[0] = c.throttleCommand; v.rc[1] = c.rollAngleCd;
-        v.rc[2] = c.pitchAngleCd; v.rc[3] = c.yawRateDps10;
-        v.flags = a.armed | (c.armSwitchEnabled<<1) | (s.position.requested<<2) |
-            (s.position.active<<3) | (a.altitudeHoldActive<<4) | (a.altitudeBraking<<5) |
-            (a.autoLandingActive<<6) | (a.altitudeDegraded<<7) | (a.laserHealthy<<8) |
-            (a.laserAltitudeAidHealthy<<9) | (i.rawHealthy<<10) | (i.attitudeHealthy<<11) |
-            (eskfMask<<12);
+        v.fast = fast;
+        v.logAlt = alt;
+        if (fast) {
+            v.angles[0] = i.rollDeg; v.angles[1] = i.pitchDeg; v.angles[2] = i.yawDeg;
+            v.gyro[0] = i.gyroRollDps; v.gyro[1] = i.gyroPitchDps; v.gyro[2] = i.gyroYawDps;
+            v.acc[0] = i.accXg; v.acc[1] = i.accYg; v.acc[2] = i.accZg;
+            v.throttle = a.baseThrottleUs;
+            memcpy(v.motors, s.esc.motorMicroseconds, sizeof(v.motors));
+        }
+        if (alt) {
+            v.alt = a.altitudeEstimateCm;
+            v.targetAlt = a.targetAltitudeCm;
+            v.vz = a.verticalVelocityCms;
+            v.az = a.verticalAccelerationCms2;
+            v.targetVz = a.targetVelocitySmoothedCms;
+            v.rc[0] = c.throttleCommand; v.rc[1] = c.rollAngleCd;
+            v.rc[2] = c.pitchAngleCd; v.rc[3] = c.yawRateDps10;
+            v.flags = a.armed | (c.armSwitchEnabled<<1) | (s.position.requested<<2) |
+                (s.position.active<<3) | (a.altitudeHoldActive<<4) | (a.altitudeBraking<<5) |
+                (a.autoLandingActive<<6) | (a.altitudeDegraded<<7) | (a.laserHealthy<<8) |
+                (a.laserAltitudeAidHealthy<<9) | (i.rawHealthy<<10) | (i.attitudeHealthy<<11) |
+                (eskfMask<<12);
+        }
         head.store(uint8_t(next+1));
     }
 
     void update(const AppMessages::FlightState& f, uint8_t idlePct, uint8_t sdPct)
     {
         static uint32_t lastStop = 0, nextSlow = 0;
-        static uint32_t lastPidUs = 0, lastRevision = 0;
+        static uint32_t lastWindow = 0, lastRevision = 0;
+        static uint16_t peakGapMs = 0;
+        static bool firstPid = true;
         const auto& s = f.drone;
         const bool armed = s.altitude.armed;
         const bool ground = !armed && !s.control.armSwitchEnabled;
@@ -803,7 +838,9 @@ namespace FlightLogger
             statRecordStartMs = millis();
             statLastElapsedMs = 0;
             nextSlow = f.publishedUs;
-            lastPidUs = f.publishedUs - 1000000U;
+            firstPid = true;
+            lastWindow = f.timing.windowEndUs;
+            peakGapMs = 0;
             tail = head.load();
             autoSession = armed;
             stage = Capturing;
@@ -811,12 +848,19 @@ namespace FlightLogger
         }
         if (stage.load() != Capturing) return;
         drainFast();
+        peakGapMs = max(peakGapMs, s.radio.rcMaxGapMs);
+        const bool closing = !armed && (autoSession.load() || !manual);
+        if (lastWindow != f.timing.windowEndUs || closing) {
+            logPerf(f, idlePct, sdPct, peakGapMs);
+            peakGapMs = 0;
+            lastWindow = f.timing.windowEndUs;
+        }
         if (armed && !autoSession.load()) {
             autoSession = true;
             logState(ARM, f);
         }
         if (newStop) logState(MOTOR_STOP, f);
-        if (!armed && (autoSession.load() || !manual)) {
+        if (closing) {
             logState(autoSession.load() ? DISARM : MANUAL_STOP, f);
             statLastElapsedMs = millis()-statRecordStartMs.load();
             stage = Draining;
@@ -825,18 +869,21 @@ namespace FlightLogger
         if (int32_t(f.publishedUs-nextSlow) >= 0) {
             nextSlow += 100000U;
             if (int32_t(f.publishedUs-nextSlow) >= 0) nextSlow = f.publishedUs+100000U;
-            logSlow(f, idlePct, sdPct);
+            logSlow(f);
         }
         const auto& tune = f.altitudeTuning;
-        if (uint32_t(f.publishedUs-lastPidUs)>=1000000U || tune.revision!=lastRevision) {
+        if (firstPid || tune.revision!=lastRevision) {
             PidRecord pid{};
             pid.header.type = ZPID;
-            pid.timeUs = lastPidUs = f.publishedUs;
-            pid.revision = lastRevision = tune.revision;
+            pid.timeUs = f.publishedUs;
+            pid.revision = tune.revision;
             pid.kpPos = tune.kpPos; pid.kpVel = tune.kpVel;
             pid.kiVel = tune.kiVel; pid.kdVel = tune.kdVel;
             pid.piScale = tune.piScale; pid.dScale = tune.dScale;
-            enqueue(pid);
+            if (enqueue(pid)) {
+                firstPid = false;
+                lastRevision = tune.revision;
+            }
         }
     }
 
@@ -892,7 +939,6 @@ namespace FlightLogger
         z.blend1000 = clampU16(a.altitudeGainBlend, 1000);
         z.sources = est.altitudeSourceFlags;
         z.clip = clipSinceNav;
-        clipSinceNav = 0;
         auto& mg = packet.mag;
         const auto hd = NavigationEstimator::headingDiagnostics();
         mg.header.type = MAG;
@@ -907,7 +953,23 @@ namespace FlightLogger
                    (s.mag.overflow ? 4U : 0U) | (est.headingValid ? 8U : 0U) |
                    ((p.fusionFlags & FusionStatus::HEADING_VALID) ? 16U : 0U);
         mg.reject = hd.reject;
-        enqueue(packet);
+        auto& pos = packet.pos;
+        pos.header.type = POS;
+        pos.timeUs = timeUs;
+        pos.rollCd = clampI16(p.commandedRollDeg, 100);
+        pos.pitchCd = clampI16(p.commandedPitchDeg, 100);
+        pos.integralXCd = clampI16(p.velocityIntegralXDeg, 100);
+        pos.integralYCd = clampI16(p.velocityIntegralYDeg, 100);
+        if (enqueue(packet)) clipSinceNav = 0;
+        if (sigmaTick == 0) {
+            SigmaRecord sig{};
+            sig.header.type = ZSIG;
+            sig.timeUs = timeUs;
+            sig.zCm = clampU16(est.heightSigma, 100);
+            sig.vzCms = clampU16(est.verticalVelocitySigma, 100);
+            enqueue(sig);
+        }
+        if (++sigmaTick == 5) sigmaTick = 0;
     }
 
     static void logWind(const WindTune::Fast& w, const WindTune::Diag& d)
@@ -947,11 +1009,14 @@ namespace FlightLogger
         static uint16_t windSequence = 0;
         const bool capturing = stage.load() == Capturing;
         const auto& b = NavigationEstimator::altitudeFusionDiagnostics();
+        const auto& gps = NavigationEstimator::gpsVzDiagnostics();
+        static uint32_t prevGpsSequence = 0;
         if (capturing != logging) {
             logging = capturing;
             NavigationEstimator::setWindLogging(logging);
             windSequence = 0;
             baroSequence = b.sequence;
+            sigmaTick = 0;
             clipSinceNav = 0;
         }
         static uint32_t prevWait = 0, prevFlow = 0, prevInput = 0;
@@ -959,6 +1024,16 @@ namespace FlightLogger
         const auto d = NavigationEstimator::positionWaitDebug();
         if (capturing) {
             clipSinceNav |= accelClippingMask;
+            if (gps.sequence != prevGpsSequence && (gps.sequence || gps.sampleUs)) {
+                GpsVzRecord r{};
+                r.header.type = GVZ;
+                r.sampleUs = gps.sampleUs;
+                r.sequence = gps.sequence;
+                r.innovation = gps.innovationMps;
+                r.ratio = gps.testRatio;
+                r.result = gps.result;
+                enqueue(r);
+            }
             if (b.sequence && b.sequence != baroSequence) {
                 baroSequence = b.sequence;
                 BaroRecord r{};
@@ -968,6 +1043,7 @@ namespace FlightLogger
                 r.bias = b.after[2]; r.innovation = b.innovationM;
                 r.variance = b.variance[2]; r.noise = b.variance[1];
                 r.ratio = b.testRatio; r.status = b.status;
+                r.gainZ = b.gain[0]; r.gainVz = b.gain[1];
                 enqueue(r);
             }
             const auto& w = NavigationEstimator::windTuneSnapshot();
@@ -1027,6 +1103,7 @@ namespace FlightLogger
                 enqueue(r);
             }
         }
+        prevGpsSequence = gps.sequence;
         prevInput = d.inputSequence;
         prevDrop = d.inputDropMask;
         prevWait = d.waitWord;

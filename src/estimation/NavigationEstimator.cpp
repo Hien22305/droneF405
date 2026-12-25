@@ -98,6 +98,7 @@ bool headingAligned=INITIAL_HEADING_VALID;
 uint8_t headingGood=0;
 uint32_t lastMagSequence=0,headingSinceUs=0,lastHeadingFusionUs=0,lastHeadingQueueUs=0;
 HeadingDiagnostics headingDiag{};
+GpsVzDiagnostics gpsVzDiag{};
 uint32_t gpsPositionUs=0,gpsVelocityUs=0,gpsVzUs=0;
 uint32_t gpsPartialSinceUs=0;
 bool gpsPartialActive=false;
@@ -1312,7 +1313,10 @@ void fuse(const Event& e){
             pos=finishSource(Source::GpsPosition,e.t,pos,numericBefore);
             if(pos){accepted|=1;gpsPositionUs=e.t;}
         }else if(e.positionUpdate)out.gpsPosRatio=NAN;
-                out.gpsVerticalAccepted = 0;
+        out.gpsVerticalAccepted = 0;
+        gpsVzDiag={};
+        gpsVzDiag.sampleUs=e.t;
+        gpsVzDiag.sequence=e.sequence;
 
         if (GPS_VZ_FUSION_ENABLED &&
             isfinite(e.z[5]) &&
@@ -1325,6 +1329,8 @@ void fuse(const Event& e){
                 e.sAccCms * 0.01f * GPS_VZ_STD_SCALE
             );
 
+            // Same prior and up-positive convention as Filter::velocity, before correction.
+            gpsVzDiag.innovationMps=e.z[5]-ekf.x.v[2];
             float vzRatio = 0.0f;
 
             if (ekf.velocity(2, e.z[5],
@@ -1332,6 +1338,8 @@ void fuse(const Event& e){
                 out.gpsVerticalAccepted |= 2U;
                 gpsVzUs=e.t;
             }
+            gpsVzDiag.testRatio=vzRatio;
+            gpsVzDiag.result=out.gpsVerticalAccepted ? 1 : 2;
         }
         out.gpsAccepted=accepted;
         out.gpsX=aligned?e.z[0]:NAN;out.gpsY=aligned?-e.z[1]:NAN;
@@ -1360,6 +1368,13 @@ void fuse(const Event& e){
         independentHeightState(P+2,e.z[0],squareValue(RANGE_STD_M));
         independentHeightState(V+2,0,.0025f);
         independentHeightState(TERRAIN,0,1e-6f);
+        // Also zero horizontal velocity/variance when confirmed stationary on
+        // the ground while DISARMED, preventing carry-induced FLOW_REJECT/POS_WAIT.
+        for(unsigned a=0;a<2;++a){
+            for(unsigned j=0;j<N;++j)ekf.covariance[V+a][j]=ekf.covariance[j][V+a]=0;
+            ekf.covariance[V+a][V+a]=.0025f;
+            ekf.x.v[a]=0;
+        }
         ekf.rebaseBarometer(e.z[1]);
         if(!ekf.endMeasurement(true))return;
         terrainCandidate=terrainRangeMode=false;rangeMotion.reset();
@@ -1545,6 +1560,7 @@ void begin(){
     headingGood=0;lastMagSequence=headingSinceUs=lastHeadingFusionUs=lastHeadingQueueUs=0;
     headingDiag=HeadingDiagnostics{};
     gpsPositionUs=gpsVelocityUs=gpsVzUs=0;
+    gpsVzDiag={};
     gpsPartialSinceUs=0;gpsPartialActive=false;
     altitudeDiag=AltitudeDiagnostics{};altitudeFusionDiag=AltitudeFusionDiagnostics{};correctionPositionSum=correctionVelocitySum=0;
     correctionStartUs=0;correctionSamples=false;
@@ -1570,6 +1586,7 @@ const WindTune::Fast& windTuneSnapshot(){return windLog;}
 const WindTune::Diag& windTuneDiagnostics(){return windLogDiag;}
 GpsQuality::Status gpsQualityStatus(uint32_t nowUs){return gpsQuality.status(nowUs);}
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics(){return altitudeFusionDiag;}
+const GpsVzDiagnostics& gpsVzDiagnostics(){return gpsVzDiag;}
 HeadingDiagnostics headingDiagnostics(){return headingDiag;}
 AltitudeDiagnostics altitudeDiagnostics(uint32_t nowUs){
     AltitudeDiagnostics d=altitudeDiag;
@@ -2038,8 +2055,9 @@ void update(DroneState& s,const ImuICM20602::RawSample& input,bool healthy){
         // datum. Align output history too, so stale Z is not fed back later.
         predictor.p[2]=delayedOutput.p[2]=groundOutputHeight;
         predictor.v[2]=delayedOutput.v[2]=0;
+        for(unsigned a=0;a<2;++a)predictor.v[a]=delayedOutput.v[a]=0;
         for(unsigned j=0;j<count;++j){auto& h=history[(head+j)%IMUS].output;
-            h.p[2]=groundOutputHeight;h.v[2]=0;}
+            h.p[2]=groundOutputHeight;h.v[0]=h.v[1]=h.v[2]=0;}
         verticalAcceleration=0;snapGroundOutput=false;
     }
     out.nominal=predictor;out.lagUs=uint32_t(sample.end-coreUs);

@@ -658,7 +658,7 @@ void recordTiming(uint32_t costUs,uint32_t intervalUs,const uint32_t (&stageUs)[
     timingWindow.workMax=max(timingWindow.workMax,costUs);if(intervalUs>2500)++timingWindow.late;
     for(unsigned i=0;i<4;++i)timingWindow.stageMaxUs[i]=max(timingWindow.stageMaxUs[i],stageUs[i]);
     if(uint32_t(now-timingStartUs)>=500000U){
-        timingWindow.windowUs=now-timingStartUs;timingPublished=timingWindow;
+        timingWindow.windowUs=now-timingStartUs;timingWindow.windowEndUs=now;timingPublished=timingWindow;
         timingWindow=AppMessages::RateTiming{};timingStartUs=now;
     }
 }
@@ -673,14 +673,16 @@ void publishFlight(const DroneState& s){
     flight.timing=timingPublished;
     AppExchange::publish(flight);
 
-    static bool logFastTick=false;
-    logFastTick=!logFastTick;
-    if(logFastTick){
+    // 500 Hz Rate: FAST every second tick, ALT every fifth, one copy when both are due.
+    static uint8_t logTick=0;
+    const bool fast=(logTick & 1U)==0, alt=logTick==0 || logTick==5;
+    if(++logTick==10)logTick=0;
+    if(fast || alt){
         const uint32_t startCycles=DWT->CYCCNT;
         const auto& est=NavigationRuntime::output();
         const uint8_t eskfMask=(est.ready?1U:0U)|(est.healthy?2U:0U)|
                                (est.heightValid?4U:0U)|(est.xyValid?8U:0U);
-        FlightLogger::captureFast(s,flight.publishedUs,eskfMask);
+        FlightLogger::captureFast(s,flight.publishedUs,eskfMask,fast,alt);
         timingWindow.sdCopyMaxCycles=max(timingWindow.sdCopyMaxCycles,uint32_t(DWT->CYCCNT-startCycles));
     }
 }

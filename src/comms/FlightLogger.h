@@ -21,13 +21,19 @@ namespace FlightLogger
         Header fast;
         uint32_t timeUs;
         int16_t rollCd, pitchCd, yawCd, gyroDps10[3], accMg[3];
-        int32_t altMm, targetAltMm;
-        int16_t vzMmS, targetVzMmS;
-        // Low to high: throttle + M1..4 in unsigned 12-bit microseconds;
-        // four signed 12-bit RC axes (throttle, roll, pitch, yaw) + 16 flags.
-        uint64_t outputs, commands;
+        // Low to high: throttle + M1..4 in unsigned 12-bit microseconds.
+        uint64_t outputs;
     };
-    static_assert(sizeof(FastRecord) == 53, "FAST wire size");
+    static_assert(sizeof(FastRecord) == 33, "FAST wire size");
+    struct AltRecord {
+        Header header;
+        uint32_t timeUs;
+        int32_t altMm, targetAltMm;
+        int16_t vzMmS, targetVzMmS, verticalAccelCms2;
+        // Four signed 12-bit RC axes (throttle, roll, pitch, yaw) + 16 flags.
+        uint64_t commands;
+    };
+    static_assert(sizeof(AltRecord) == 29, "ALT wire size");
     struct NavRecord {
         Header nav;
         uint32_t timeUs;
@@ -52,6 +58,8 @@ namespace FlightLogger
         uint8_t fix, sats;
         uint16_t gpsFlags, vbatMv, currMa;
         uint32_t rcLost;
+    };
+    struct PerfRecord {
         Header perf;
         uint32_t perfTimeUs;
         uint16_t rcPps, maxGapMs, workMaxUs, dtMaxUs;
@@ -99,7 +107,7 @@ namespace FlightLogger
     bool begin();
     void taskLoop();
     Status status();
-    void captureFast(const DroneState&, uint32_t timeUs, uint8_t eskfMask);
+    void captureFast(const DroneState&, uint32_t timeUs, uint8_t eskfMask, bool fast, bool alt);
     void update(const AppMessages::FlightState&, uint8_t idlePct, uint8_t sdPct);
     void logNav(const DroneState&, const NavigationEstimator::Output&, uint32_t timeUs);
     void checkEvents(uint8_t accelClippingMask);

@@ -111,6 +111,12 @@ struct AltitudeFusionDiagnostics {
     uint32_t imuPredictionAgeUs=UINT32_MAX;
 };
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics();
+struct GpsVzDiagnostics {
+    uint32_t sampleUs=0, sequence=0;
+    float innovationMps=NAN, testRatio=NAN;
+    uint8_t result=0; // 0 skipped, 1 accepted, 2 rejected
+};
+const GpsVzDiagnostics& gpsVzDiagnostics();
 struct HeadingDiagnostics {
     uint16_t norm=0,yawSigmaCd=0;
     int16_t errCd=0;

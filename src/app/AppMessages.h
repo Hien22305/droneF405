@@ -57,7 +57,7 @@ struct SensorResponse {
 // Mailboxes have one writer and any number of non-consuming readers.
 struct RateTiming {
     uint32_t samples=0,windowUs=0,dtMin=UINT32_MAX,dtMax=0,workMax=0,late=0;
-    uint32_t sdCopyMaxCycles=0;
+    uint32_t windowEndUs=0,sdCopyMaxCycles=0;
     uint32_t stageMaxUs[4]={}; // IMU, exchange, predictor, control/output.
 };
 // Latched by the Rate task, so a brief STOP survives the slower USB report.
