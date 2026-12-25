@@ -33,6 +33,9 @@ namespace RadioProtocol
     constexpr uint16_t CONTROL_FLAG_ARM_ENABLE = 1U << 0;
     constexpr uint16_t CONTROL_FLAG_POSITION_HOLD = 1U << 1;
     constexpr uint16_t CONTROL_FLAG_SD_LOG = 1U << 4;
+    constexpr uint8_t  CONTROL_FLAG_PA_SHIFT = 5;
+    constexpr uint16_t CONTROL_FLAG_PA_MASK = 3U << CONTROL_FLAG_PA_SHIFT;
+    constexpr uint16_t CONTROL_FLAG_PA_PRESENT = 1U << 7;
 
     constexpr uint32_t SD_LOG_STATUS_MAGIC = 0x53444C31UL; // "SDL1"
     enum SdLogStateCode : uint8_t {

@@ -269,11 +269,11 @@ namespace
         const auto sd = FlightLogger::status();
         const bool sdStateChanged = (sd.state != lastSentSdState) || (sd.fileIndex != lastSentSdFile);
 
-        // 20 physical return grants/s at 200 Hz RC:
-        // UIT4: 100 ms (~10 Hz), IMU1: 333 ms (3 Hz), MOT1: 333 ms (3 Hz),
-        // RCL2: 500 ms (2 Hz), SDL1: 500 ms (2 Hz, or 120 ms on state change).
-        const uint32_t sdPeriod = sdStateChanged ? 120U : 500U;
-        const uint32_t periods[5] = {100U, 333U, 333U, 500U, sdPeriod};
+        // 50 physical return grants/s at 200 Hz RC (1 grant every 4 RC packets):
+        // UIT4: 50 ms (20 Hz), IMU1: 100 ms (10 Hz), MOT1: 100 ms (10 Hz),
+        // RCL2: 200 ms (5 Hz), SDL1: 250 ms (4 Hz, or 100 ms on state change).
+        const uint32_t sdPeriod = sdStateChanged ? 100U : 250U;
+        const uint32_t periods[5] = {50U, 100U, 100U, 200U, sdPeriod};
         const uint32_t last[5] = {lastUiQueuedMs, lastImuQueuedMs, lastMotionQueuedMs, lastLinkQueuedMs, lastSdQueuedMs};
         const bool seen[5] = {haveQueuedUi, haveQueuedImu, haveQueuedMotion, haveQueuedLink, haveQueuedSd};
         const bool ready[5] = {true, true, snapshot->motion.sequence != 0, rc.haveSequence && age < 150U, true};

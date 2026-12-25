@@ -15,6 +15,29 @@ namespace
     RF24 radio(Pins::NRF_CE, Pins::NRF_CSN);
     RadioLink::Diagnostics ackDiagnostics;
     uint32_t lastPollUs=0, lastPollMs=0;
+    const rf24_pa_dbm_e PA_LEVELS[4]={RF24_PA_MIN,RF24_PA_LOW,RF24_PA_HIGH,RF24_PA_MAX};
+    uint8_t currentPowerLevel=1, requestedPowerLevel=1;
+    uint32_t bootMs=0, lastPaSyncMs=0;
+    bool seenLink=false;
+
+    uint8_t desiredPowerLevel(const RadioState& state,uint32_t nowMs){
+        if(!state.linkActive){
+            return (seenLink || uint32_t(nowMs-bootMs)>=500U) ? 3U : 1U;
+        }
+        return requestedPowerLevel<=3U ? requestedPowerLevel : 3U;
+    }
+
+    // Must only be called while CE is LOW (Standby-I).
+    void applyPowerInStandby(uint8_t target,uint32_t nowMs){
+        if(target>3U)target=3U;
+        ackDiagnostics.powerTarget=target;
+        if(currentPowerLevel!=target){
+            radio.setPALevel(PA_LEVELS[target]);
+            currentPowerLevel=target;
+            ackDiagnostics.powerLevel=target;
+            lastPaSyncMs=nowMs;
+        }
+    }
 
     // A grant is valid for this RC interval only. Timestamp the previous
     // empty poll as a conservative lower bound on when RX completed.
@@ -40,7 +63,7 @@ namespace
         if(magic==RadioProtocol::RC_LINK_MAGIC){
             // Capture every counter at the same instant, even after missed slots.
             RadioProtocol::RcLinkReport p{magic,state.lastSequence,state.rcReceived,
-                state.rcMissing,state.rcMaxGapMs,state.rcSpanMs,0,
+                state.rcMissing,state.rcMaxGapMs,state.rcSpanMs,currentPowerLevel,
                 uint8_t(state.rcSpanMs!=0),uint16_t(millis()-state.lastPacketTimeMs),
                 ackDiagnostics.rcPackets,ackDiagnostics.rcMaxGapMs,ackDiagnostics.ackQueued+1};
             memcpy(pending.data,&p,sizeof(p));
@@ -209,6 +232,13 @@ namespace
 
                 state.lastPacketTimeMs = millis();
                 state.linkActive = true;
+                seenLink = true;
+                if (packet.controlFlags & RadioProtocol::CONTROL_FLAG_PA_PRESENT) {
+                    requestedPowerLevel = uint8_t((packet.controlFlags & RadioProtocol::CONTROL_FLAG_PA_MASK) >>
+                                                  RadioProtocol::CONTROL_FLAG_PA_SHIFT);
+                } else {
+                    requestedPowerLevel = 3U;
+                }
                 state.sdLogRequested = (packet.controlFlags & RadioProtocol::CONTROL_FLAG_SD_LOG) != 0;
                 grant=(packet.controlFlags & RadioProtocol::CONTROL_FLAG_REPLY_SLOT)!=0;
 
@@ -320,7 +350,7 @@ bool RadioLink::begin(RadioState& state)
         state.initialized=false;
         return false;
     }
-    radio.setPALevel(RF24_PA_MIN);
+    radio.setPALevel(RF24_PA_LOW);
     radio.setCRCLength(RF24_CRC_16);
     radio.setAutoAck(false);
     radio.setRetries(0,0);
@@ -336,10 +366,12 @@ bool RadioLink::begin(RadioState& state)
     state.initialized = true;
     state.linkActive = false;
     state.lastPacketTimeMs = millis();
-    lastPollMs=state.lastPacketTimeMs;
+    bootMs=lastPaSyncMs=lastPollMs=state.lastPacketTimeMs;
     lastPollUs=micros();
     state.haveSequence=false;
-    ackDiagnostics.powerLevel=ackDiagnostics.powerTarget=state.rcTargetLevel=0;
+    seenLink=false;
+    currentPowerLevel=requestedPowerLevel=1U;
+    ackDiagnostics.powerLevel=ackDiagnostics.powerTarget=state.rcTargetLevel=1U;
     rcCount=0;
     return true;
 }
@@ -398,6 +430,7 @@ bool RadioLink::poll(AppMessages::RadioInput& input,bool blockConfig)
                 else {
                     radio.stopListening();
                     turnedUs=micros();
+                    applyPowerInStandby(desiredPowerLevel(input.radio,nowMs),nowMs);
                     phase=Phase::Turn;
                 }
             }
@@ -407,7 +440,18 @@ bool RadioLink::poll(AppMessages::RadioInput& input,bool blockConfig)
     const uint32_t previousRate=input.radio.packetsPerSecond;
     updateLinkStatus(input.control,input.radio);
     updatePacketRate(input.radio);
+    const uint8_t targetPa=desiredPowerLevel(input.radio,nowMs);
+    ackDiagnostics.powerTarget=targetPa;
+    if(phase==Phase::Listen && currentPowerLevel!=targetPa &&
+       (!input.radio.linkActive || uint32_t(nowMs-lastPaSyncMs)>=100U)){
+        radio.stopListening();
+        applyPowerInStandby(targetPa,nowMs);
+        radio.startListening();
+    }
+    const bool paChanged=(input.radio.rcTargetLevel!=currentPowerLevel);
+    input.radio.rcTargetLevel=currentPowerLevel;
     ackDiagnostics.rcLost=input.radio.lostPacketsTotal;
     ackDiagnostics.ackRejected=ackDiagnostics.downLate+ackDiagnostics.downFailed;
-    return input.exchanges || wasActive!=input.radio.linkActive || previousRate!=input.radio.packetsPerSecond;
+    return input.exchanges || wasActive!=input.radio.linkActive ||
+           previousRate!=input.radio.packetsPerSecond || paChanged;
 }
