@@ -278,6 +278,21 @@ void GpsParser::parseNmea(uint32_t now) {
         if (!data.courseValid) data.velN = data.velE = 0;
         data.velocity3d = false;
         if (!data.fixValid) { data.altitudeValid = false; data.fixType = 0; }
+        unsigned dmy = 0;
+        if (data.fixValid && strlen(f[9]) == 6U && integer(f[9], 311299U, dmy)) {
+            const uint8_t dy = uint8_t(dmy / 10000U);
+            const uint8_t mo = uint8_t((dmy / 100U) % 100U);
+            const uint16_t yr = uint16_t(2000U + (dmy % 100U));
+            const uint32_t secOfDay = epoch / 1000U;
+            if (yr >= 2025U && mo >= 1U && mo <= 12U && dy >= 1U && dy <= 31U && secOfDay < 86400U) {
+                data.utcYear = yr; data.utcMonth = mo; data.utcDay = dy;
+                data.utcHour = uint8_t(secOfDay / 3600U);
+                data.utcMinute = uint8_t((secOfDay / 60U) % 60U);
+                data.utcSecond = uint8_t(secOfDay % 60U);
+                data.utcTimeMs = now;
+                data.utcDateTimeValid = true;
+            }
+        }
     } else if (!strcmp(type, "GSA") && n >= 18) {
         double fix;
         if (number(f[2], fix) && fix >= 1 && fix <= 3 &&
@@ -337,6 +352,16 @@ void GpsParser::parsePvt(uint32_t now, uint32_t receivedUs) {
     if (!acceptPvtEpoch(epoch, now)) return;
     havePvt = true; data.lastPvtMs = now; data.protocol = 2;
     data.receivedUs = receivedUs;
+    const uint16_t yr = u16(payload + 4);
+    const uint8_t mo = payload[6], dy = payload[7], hr = payload[8], mn = payload[9], sc = payload[10];
+    if ((payload[11] & 0x03U) == 0x03U && yr >= 2025U && yr <= 2099U &&
+        mo >= 1U && mo <= 12U && dy >= 1U && dy <= 31U &&
+        hr <= 23U && mn <= 59U && sc <= 60U) {
+        data.utcYear = yr; data.utcMonth = mo; data.utcDay = dy;
+        data.utcHour = hr; data.utcMinute = mn; data.utcSecond = sc > 59U ? 59U : sc;
+        data.utcTimeMs = now;
+        data.utcDateTimeValid = true;
+    }
     data.fixType = payload[20]; data.satellites = payload[23]; data.quality = 0;
     data.usedValid = true; data.usedMs = now;
     data.fixValid = (payload[21] & 1) && (data.fixType == 2 || data.fixType == 3 || data.fixType == 4);

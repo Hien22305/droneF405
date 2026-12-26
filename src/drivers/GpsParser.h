@@ -25,6 +25,10 @@ struct GpsData {
     bool fixValid = false, hdopValid = false, pdopValid = false;
     bool epochComplete = false; // matching GGA + RMC, or a complete NAV-PVT
     bool accuracyValid = false, velocity3d = false, courseValid = false, epochValid = false;
+    uint32_t utcTimeMs = 0;
+    uint16_t utcYear = 0;
+    uint8_t utcMonth = 0, utcDay = 0, utcHour = 0, utcMinute = 0, utcSecond = 0;
+    bool utcDateTimeValid = false;
 };
 class GpsParser {
 public:

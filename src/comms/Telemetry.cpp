@@ -31,18 +31,21 @@ namespace
     uint8_t uiTelemetrySequence = 0;
     uint8_t tuneTelemetrySequence = 0;
     uint8_t sdStatusSequence = 0;
+    uint8_t gpsTelemetrySequence = 0;
 
     uint32_t lastUiQueuedMs = 0;
     uint32_t lastImuQueuedMs = 0;
     uint32_t lastMotionQueuedMs = 0;
     uint32_t lastLinkQueuedMs = 0;
     uint32_t lastSdQueuedMs = 0;
+    uint32_t lastGpsQueuedMs = 0;
 
     bool haveQueuedUi = false;
     bool haveQueuedImu = false;
     bool haveQueuedMotion = false;
     bool haveQueuedLink = false;
     bool haveQueuedSd = false;
+    bool haveQueuedGps = false;
 
     uint8_t lastSentSdState = 0xFFU;
     uint16_t lastSentSdFile = 0xFFFFU;
@@ -212,6 +215,51 @@ namespace
         return true;
     }
 
+    int16_t mmPerSecToCmPerSec(int32_t mmPerSec)
+    {
+        const int32_t cmPerSec = mmPerSec >= 0 ? (mmPerSec + 5) / 10 : (mmPerSec - 5) / 10;
+        return static_cast<int16_t>(constrain(cmPerSec, -32767L, 32767L));
+    }
+
+    bool queueGpsTelemetry(const GpsData& gps)
+    {
+        using namespace RadioProtocol;
+        GpsTelemetryPacket p{};
+        const uint32_t now = millis();
+        uint16_t f = GpsReader::flags(gps, now);
+        const bool posInRange = gps.latE7 >= -900000000L && gps.latE7 <= 900000000L &&
+                                gps.lonE7 >= -1800000000L && gps.lonE7 <= 1800000000L;
+        if ((f & GPS_POSITION) && !posInRange) f &= uint16_t(~GPS_POSITION);
+
+        p.magic = GPS_TELEMETRY_MAGIC;
+        p.fcMs = now;
+        if (f & GPS_POSITION) {
+            p.latE7 = gps.latE7;
+            p.lonE7 = gps.lonE7;
+            const uint32_t posAgeMs = now - gps.positionMs;
+            p.positionAge10Ms = posAgeMs >= 2540U ? 254U : uint8_t((posAgeMs + 5U) / 10U);
+        } else {
+            p.latE7 = 0;
+            p.lonE7 = 0;
+            p.positionAge10Ms = 255U;
+        }
+        p.altitudeCm = (f & GPS_ALTITUDE)
+            ? (gps.altitudeMm >= 0 ? (gps.altitudeMm + 5) / 10 : (gps.altitudeMm - 5) / 10)
+            : INT32_MIN;
+        const bool velOk = (f & GPS_NED_VELOCITY) != 0 ||
+                           (f & (GPS_SPEED | GPS_COURSE)) == (GPS_SPEED | GPS_COURSE);
+        p.velNCms = velOk ? mmPerSecToCmPerSec(gps.velN) : 0;
+        p.velECms = velOk ? mmPerSecToCmPerSec(gps.velE) : 0;
+        p.flags = f;
+        p.hAccCm = (f & GPS_ACCURACY)
+            ? static_cast<uint16_t>(min<uint32_t>(65534U, (gps.hAccMm + 5U) / 10U))
+            : 65535U;
+        p.satellitesUsed = gps.satellites;
+        p.fixType = gps.fixType;
+        p.sequence = gpsTelemetrySequence++;
+        return send(&p, sizeof(p));
+    }
+
     bool queuePidConfigAck(const PidTuningState& pid)
     {
         using namespace RadioProtocol;
@@ -270,17 +318,24 @@ namespace
         const bool sdStateChanged = (sd.state != lastSentSdState) || (sd.fileIndex != lastSentSdFile);
 
         // 50 physical return grants/s at 200 Hz RC (1 grant every 4 RC packets):
-        // UIT4: 50 ms (20 Hz), IMU1: 100 ms (10 Hz), MOT1: 100 ms (10 Hz),
-        // RCL2: 200 ms (5 Hz), SDL1: 250 ms (4 Hz, or 100 ms on state change).
-        const uint32_t sdPeriod = sdStateChanged ? 100U : 250U;
-        const uint32_t periods[5] = {50U, 100U, 100U, 200U, sdPeriod};
-        const uint32_t last[5] = {lastUiQueuedMs, lastImuQueuedMs, lastMotionQueuedMs, lastLinkQueuedMs, lastSdQueuedMs};
-        const bool seen[5] = {haveQueuedUi, haveQueuedImu, haveQueuedMotion, haveQueuedLink, haveQueuedSd};
-        const bool ready[5] = {true, true, snapshot->motion.sequence != 0, rc.haveSequence && age < 150U, true};
+        // UIT4: 50 ms (20 Hz), IMU1: 125 ms (8 Hz), MOT1: 125 ms (8 Hz),
+        // RCL2: 200 ms (5 Hz), SDL1: 333 ms (3 Hz, or 100 ms on state change),
+        // GPS1: 200 ms (5 Hz). Total steady-state = 49 Hz <= 50 Hz.
+        const uint32_t sdPeriod = sdStateChanged ? 100U : 333U;
+        const uint32_t periods[6] = {50U, 125U, 125U, 200U, sdPeriod, 200U};
+        const uint32_t last[6] = {
+            lastUiQueuedMs, lastImuQueuedMs, lastMotionQueuedMs,
+            lastLinkQueuedMs, lastSdQueuedMs, lastGpsQueuedMs
+        };
+        const bool seen[6] = {
+            haveQueuedUi, haveQueuedImu, haveQueuedMotion,
+            haveQueuedLink, haveQueuedSd, haveQueuedGps
+        };
+        const bool ready[6] = {true, true, snapshot->motion.sequence != 0, rc.haveSequence && age < 150U, true, true};
 
         int selected = -1;
         uint32_t worst = 0;
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             if (!ready[i] || (seen[i] && uint32_t(now - last[i]) < periods[i])) continue;
             const uint32_t overdue = seen[i] ? uint32_t(now - last[i] - periods[i]) : 0x7fffffffU;
             if (selected < 0 || overdue > worst) {
@@ -301,8 +356,10 @@ namespace
                 uint8_t(rc.rcSpanMs != 0), uint16_t(age), 0, 0, 0
             };
             queued = send(&report, sizeof(report));
-        } else {
+        } else if (selected == 4) {
             queued = queueSdLogStatus(sd);
+        } else {
+            queued = queueGpsTelemetry(gps);
         }
 
         if (queued) {
@@ -310,7 +367,8 @@ namespace
             else if (selected == 1) { lastImuQueuedMs = now; haveQueuedImu = true; }
             else if (selected == 2) { lastMotionQueuedMs = now; haveQueuedMotion = true; }
             else if (selected == 3) { lastLinkQueuedMs = now; haveQueuedLink = true; }
-            else { lastSdQueuedMs = now; haveQueuedSd = true; }
+            else if (selected == 4) { lastSdQueuedMs = now; haveQueuedSd = true; }
+            else { lastGpsQueuedMs = now; haveQueuedGps = true; }
         }
     }
 }
@@ -319,8 +377,8 @@ void Telemetry::begin()
 {
     preparedQueue = xQueueCreateStatic(1, sizeof(Frame), preparedBytes, &preparedControl);
     configASSERT(preparedQueue);
-    haveQueuedUi = haveQueuedImu = haveQueuedMotion = haveQueuedLink = haveQueuedSd = false;
-    lastUiQueuedMs = lastImuQueuedMs = lastMotionQueuedMs = lastLinkQueuedMs = lastSdQueuedMs = 0;
+    haveQueuedUi = haveQueuedImu = haveQueuedMotion = haveQueuedLink = haveQueuedSd = haveQueuedGps = false;
+    lastUiQueuedMs = lastImuQueuedMs = lastMotionQueuedMs = lastLinkQueuedMs = lastSdQueuedMs = lastGpsQueuedMs = 0;
     lastSentSdState = 0xFFU;
     lastSentSdFile = 0xFFFFU;
     queuePidConfigAckNext = queuePositionConfigAckNext = queueAltitudeConfigAckNext = false;
@@ -348,6 +406,7 @@ bool Telemetry::canPrepare()
     case RadioProtocol::MOTION_TELEMETRY_MAGIC: haveQueuedMotion = false; break;
     case RadioProtocol::RC_LINK_MAGIC: haveQueuedLink = false; break;
     case RadioProtocol::SD_LOG_STATUS_MAGIC: haveQueuedSd = false; break;
+    case RadioProtocol::GPS_TELEMETRY_MAGIC: haveQueuedGps = false; break;
     case RadioProtocol::PID_CONFIG_ACK_MAGIC: queuePidConfigAckNext = true; break;
     case RadioProtocol::POSITION_CONFIG_ACK_MAGIC: queuePositionConfigAckNext = true; break;
     case RadioProtocol::ALT_CONFIG_ACK_MAGIC: queueAltitudeConfigAckNext = true; break;

@@ -234,6 +234,25 @@ namespace RadioProtocol
         uint16_t speedCms10,headingCd,flags,positionAgeMs,baroAgeMs,headingAgeMs,sequence,speedAgeMs;
     };
     static_assert(sizeof(MotionTelemetryPacket)==32,"MOT1 size");
+
+    constexpr uint32_t GPS_TELEMETRY_MAGIC = 0x47505331UL; // "GPS1"
+    constexpr uint32_t GPS_TELEMETRY_FRESH_MS = 1200U;
+    struct GpsTelemetryPacket {
+        uint32_t magic;
+        uint32_t fcMs;
+        int32_t latE7;
+        int32_t lonE7;
+        int32_t altitudeCm;
+        int16_t velNCms;
+        int16_t velECms;
+        uint16_t flags;
+        uint16_t hAccCm;
+        uint8_t satellitesUsed;
+        uint8_t fixType;
+        uint8_t positionAge10Ms;
+        uint8_t sequence;
+    };
+    static_assert(sizeof(GpsTelemetryPacket) == 32, "GPS1 size");
     // HomeReference status flags shared across navigation and UI telemetry.
     constexpr uint16_t NAV_ORIGIN_READY=1U<<0;
     constexpr uint16_t NAV_POSITION_VALID=1U<<2;

@@ -163,6 +163,66 @@ namespace
     uint16_t nextFileIndex = 0;
     uint32_t lastSyncMs = 0, lastMountAttemptMs = 0;
 
+    constexpr int64_t LOCAL_UTC_OFFSET_SEC = 7LL * 3600LL; // Vietnam UTC+7
+    int64_t clockBaseUnixSec = 0;
+    uint32_t clockAnchorMs = 0;
+    bool clockValid = false;
+
+    struct LocalDateTime {
+        uint16_t year;
+        uint8_t month, day, hour, minute, second;
+    };
+
+    int64_t unixFromUtc(uint16_t y, uint8_t m, uint8_t d, uint8_t hh, uint8_t mm, uint8_t ss)
+    {
+        const int32_t yr = int32_t(y) - (m <= 2U ? 1 : 0);
+        const int32_t era = (yr >= 0 ? yr : yr - 399) / 400;
+        const uint32_t yoe = uint32_t(yr - era * 400);
+        const uint32_t doy = (153U * uint32_t(int32_t(m) + (m > 2U ? -3 : 9)) + 2U) / 5U + d - 1U;
+        const uint32_t doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+        const int64_t days = int64_t(era) * 146097LL + int64_t(doe) - 719468LL;
+        return days * 86400LL + int64_t(hh) * 3600LL + int64_t(mm) * 60LL + int64_t(ss);
+    }
+
+    LocalDateTime civilFromUnix(int64_t sec)
+    {
+        int64_t days = sec / 86400LL;
+        int64_t rem = sec % 86400LL;
+        if (rem < 0) { rem += 86400LL; --days; }
+        days += 719468LL;
+        const int64_t era = (days >= 0 ? days : days - 146096LL) / 146097LL;
+        const uint32_t doe = uint32_t(days - era * 146097LL);
+        const uint32_t yoe = (doe - doe / 1460U + doe / 36524U - doe / 146096U) / 365U;
+        int32_t y = int32_t(yoe) + int32_t(era) * 400;
+        const uint32_t doy = doe - (365U * yoe + yoe / 4U - yoe / 100U);
+        const uint32_t mp = (5U * doy + 2U) / 153U;
+        const uint8_t d = uint8_t(doy - (153U * mp + 2U) / 5U + 1U);
+        const uint8_t m = uint8_t(int32_t(mp) + (mp < 10U ? 3 : -9));
+        y += (m <= 2U ? 1 : 0);
+        return LocalDateTime{
+            uint16_t(y), m, d,
+            uint8_t(rem / 3600LL),
+            uint8_t((rem % 3600LL) / 60LL),
+            uint8_t(rem % 60LL)
+        };
+    }
+
+    bool currentLocalTime(LocalDateTime& out)
+    {
+        int64_t baseSec = 0;
+        uint32_t anchorMs = 0;
+        bool valid = false;
+        taskENTER_CRITICAL();
+        valid = clockValid;
+        baseSec = clockBaseUnixSec;
+        anchorMs = clockAnchorMs;
+        taskEXIT_CRITICAL();
+        if (!valid) return false;
+        const uint32_t elapsedSec = uint32_t(millis() - anchorMs) / 1000U;
+        out = civilFromUnix(baseSec + int64_t(elapsedSec));
+        return out.year >= 2025U && out.year <= 2099U;
+    }
+
     bool cardPresent() { return digitalRead(Pins::SD_DETECT) == SD_DETECT_LEVEL; }
 
     inline int16_t clampI16(float v, float scale = 1.0f)
@@ -426,8 +486,11 @@ namespace
                     if (name[0] != 'F' && name[0] != 'f') continue;
                     char* end;
                     const long index = strtol(name+1, &end, 10);
+                    const size_t nameLen = strlen(name);
                     if (index >= nextFileIndex && index < 10000 && end > name+1 &&
-                        strcasecmp(end, ".BIN") == 0) nextFileIndex = uint16_t(index+1);
+                        (*end == '.' || *end == '_') && nameLen >= 4 &&
+                        strcasecmp(name + nameLen - 4, ".BIN") == 0)
+                        nextFileIndex = uint16_t(index+1);
                 }
                 f_closedir(&dir);
                 if (fr != FR_OK) break;
@@ -486,8 +549,16 @@ namespace
     {
         if (!fileOpen) {
             if (nextFileIndex >= 10000) return fail(0xF3);
-            char name[16];
-            snprintf(name, sizeof(name), "F%03u.BIN", unsigned(nextFileIndex));
+            char name[32];
+            LocalDateTime dt{};
+            if (currentLocalTime(dt)) {
+                snprintf(name, sizeof(name), "F%03u_%04u%02u%02u_%02u%02u%02u.BIN",
+                         unsigned(nextFileIndex),
+                         unsigned(dt.year), unsigned(dt.month), unsigned(dt.day),
+                         unsigned(dt.hour), unsigned(dt.minute), unsigned(dt.second));
+            } else {
+                snprintf(name, sizeof(name), "F%03u.BIN", unsigned(nextFileIndex));
+            }
             const FRESULT fr = f_open(&logFile, name, FA_CREATE_NEW | FA_WRITE);
             if (fr != FR_OK) return fail(uint8_t(fr));
             statFileIndex = nextFileIndex++;
@@ -532,6 +603,21 @@ namespace
             lastSyncMs = millis();
         }
     }
+}
+
+extern "C" DWORD get_fattime(void)
+{
+    LocalDateTime dt{};
+    if (!currentLocalTime(dt)) {
+        return (DWORD(2026U - 1980U) << 25) | (DWORD(1U) << 21) | (DWORD(1U) << 16);
+    }
+    const uint16_t yr = dt.year < 1980U ? 1980U : (dt.year > 2107U ? 2107U : dt.year);
+    return (DWORD(yr - 1980U) << 25) |
+           (DWORD(dt.month & 0x0FU) << 21) |
+           (DWORD(dt.day & 0x1FU) << 16) |
+           (DWORD(dt.hour & 0x1FU) << 11) |
+           (DWORD(dt.minute & 0x3FU) << 5) |
+           (DWORD((dt.second / 2U) & 0x1FU));
 }
 
 // Protect PC9, PC10 (MTF_TX), PC11 (MTF_RX) even if STM32SD weak hooks are ever referenced.
@@ -814,11 +900,22 @@ namespace FlightLogger
 
     void update(const AppMessages::FlightState& f, uint8_t idlePct, uint8_t sdPct)
     {
-        static uint32_t lastStop = 0, nextSlow = 0;
+        static uint32_t lastStop = 0, nextSlow = 0, lastGpsUtcMs = 0;
         static uint32_t lastWindow = 0, lastRevision = 0;
         static uint16_t peakGapMs = 0;
         static bool firstPid = true;
         const auto& s = f.drone;
+        if (s.gps.utcDateTimeValid && s.gps.utcTimeMs != lastGpsUtcMs) {
+            lastGpsUtcMs = s.gps.utcTimeMs;
+            const int64_t localSec = unixFromUtc(s.gps.utcYear, s.gps.utcMonth, s.gps.utcDay,
+                                                 s.gps.utcHour, s.gps.utcMinute, s.gps.utcSecond) +
+                                     LOCAL_UTC_OFFSET_SEC;
+            taskENTER_CRITICAL();
+            clockBaseUnixSec = localSec;
+            clockAnchorMs = s.gps.utcTimeMs;
+            clockValid = true;
+            taskEXIT_CRITICAL();
+        }
         const bool armed = s.altitude.armed;
         const bool ground = !armed && !s.control.armSwitchEnabled;
         const bool manual = ground && s.radio.linkActive && s.radio.sdLogRequested;
