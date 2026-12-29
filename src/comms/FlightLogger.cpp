@@ -23,7 +23,7 @@ namespace
     constexpr uint32_t SD_READY_TIMEOUT_MS = 500U;
 
     enum Packet : uint8_t { FMT = 128, FAST, NAV, NFUS, SLOW, PERF, EVT, WAIT, FLOW, FDRP,
-                            ALT, ZCTL, GTIM, ZPID, BARO, WIND, DRAG, WVAR, MAG, POS, ZSIG, GVZ };
+                            ALT, ZCTL, GTIM, ZPID, BARO, WIND, DRAG, WVAR, MAG, POS, ZSIG, GVZ, GQL };
 
     // Append packets to the existing groups in a single enqueue. Never
     // interleave another producer between the two parts of one sample.
@@ -46,6 +46,11 @@ namespace
     };
     struct GpsTimeRecord {
         Header header; uint32_t timeUs, receivedUs, sampleUs, sequence;
+    };
+    struct GpsQualRecord {
+        Header header; uint32_t timeUs, vAccMm;
+        uint16_t pdop100, qFail, qStrict, homeFlags;
+        uint8_t homeProg;
     };
     struct PidRecord {
         Header header; uint32_t timeUs, revision;
@@ -77,7 +82,7 @@ namespace
         uint8_t status, flags, reject;
     };
     struct NavBundle { NavRecord base; ControlRecord control; MagRecord mag; PosRecord pos; };
-    struct SlowBundle { SlowRecord base; GpsTimeRecord gps; };
+    struct SlowBundle { SlowRecord base; GpsTimeRecord gps; GpsQualRecord qual; };
 #pragma pack(pop)
     // Owned by the estimator task. Include clipping between NAV samples.
     uint8_t clipSinceNav = 0, sigmaTick = 0;
@@ -123,6 +128,7 @@ namespace
         describe(ZCTL, sizeof(ControlRecord), "ZCTL", "IIIIHhhhHBB",
                  "TimeUS,BarUS,RxUS,RngUS,Hov,Int,Tilt,Corr,Mix,Src,Clip"),
         describe(GTIM, sizeof(GpsTimeRecord), "GTIM", "IIII", "TimeUS,RxUS,GpsUS,Seq"),
+        describe(GQL, sizeof(GpsQualRecord), "GQL", "IIHHHHB", "TimeUS,VAcc,PDOP,QFail,QStr,HFlg,HPrg"),
         describe(ZPID, sizeof(PidRecord), "ZPID", "IIffffff", "TimeUS,Rev,KP,VP,VI,VD,PI,D"),
         describe(BARO, sizeof(BaroRecord), "BARO", "IIfffffffffB",
                  "TimeUS,Core,Z,Comp,Bias,Inn,S,R,Ratio,KZ,KV,Status"),
@@ -261,7 +267,8 @@ namespace
         GPIO_InitTypeDef gpio = {};
         gpio.Mode = GPIO_MODE_AF_PP;
         gpio.Pull = GPIO_PULLUP;
-        gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+        // Medium edges are ample for 6.9 MHz and cut GHz harmonics near GNSS L1.
+        gpio.Speed = GPIO_SPEED_FREQ_MEDIUM;
         gpio.Alternate = GPIO_AF12_SDIO;
 
         gpio.Pin = GPIO_PIN_8;
@@ -364,12 +371,14 @@ namespace
         hsd.Instance = SDIO;
         hsd.Init.ClockEdge = SDIO_CLOCK_EDGE_RISING;
         hsd.Init.ClockBypass = SDIO_CLOCK_BYPASS_DISABLE;
-        hsd.Init.ClockPowerSave = SDIO_CLOCK_POWER_SAVE_DISABLE;
+        // Stop SDIO_CK while the bus is idle (between 4 KB writes).
+        hsd.Init.ClockPowerSave = SDIO_CLOCK_POWER_SAVE_ENABLE;
         hsd.Init.BusWide = SDIO_BUS_WIDE_1B;
         // DMA2 services the FIFO even when the rate loop preempts the writer.
         hsd.Init.HardwareFlowControl = SDIO_HARDWARE_FLOW_CONTROL_DISABLE;
-        // 48 MHz / (4 + 2) = 8 MHz in 1-bit mode.
-        hsd.Init.ClockDiv = 4U;
+        // 48 MHz / (5 + 2) = 6.857 MHz in 1-bit mode. 8 MHz had harmonics
+        // inside GPS L1 (197x = 1576.00 MHz) and BeiDou B1I (195x = 1560 MHz).
+        hsd.Init.ClockDiv = 5U;
 
         __HAL_LINKDMA(&hsd, hdmarx, hdmaSdRx);
         __HAL_LINKDMA(&hsd, hdmatx, hdmaSdTx);
@@ -765,7 +774,7 @@ namespace
         enqueue(r);
     }
 
-    void logSlow(const AppMessages::FlightState& f)
+    void logSlow(const AppMessages::FlightState& f, const Telemetry::Snapshot& t)
     {
         const auto& s = f.drone;
         const auto& g = s.gps;
@@ -795,6 +804,15 @@ namespace
             timing.receivedUs = g.receivedUs;
             timing.sampleUs = g.receivedUs - NavigationEstimatorConfig::GPS_DELAY_US;
         }
+        auto& q = packet.qual;
+        q.header.type = GQL;
+        q.timeUs = f.publishedUs;
+        q.vAccMm = g.vAccMm;
+        q.pdop100 = g.pdop100;
+        q.qFail = t.gpsQuality.failures;
+        q.qStrict = t.gpsQuality.strictFailures;
+        q.homeFlags = t.home.flags;
+        q.homeProg = t.home.originProgress;
         enqueue(packet);
     }
 }
@@ -898,7 +916,7 @@ namespace FlightLogger
         head.store(uint8_t(next+1));
     }
 
-    void update(const AppMessages::FlightState& f, uint8_t idlePct, uint8_t sdPct)
+    void update(const AppMessages::FlightState& f, const Telemetry::Snapshot& t, uint8_t idlePct, uint8_t sdPct)
     {
         static uint32_t lastStop = 0, nextSlow = 0, lastGpsUtcMs = 0;
         static uint32_t lastWindow = 0, lastRevision = 0;
@@ -966,7 +984,7 @@ namespace FlightLogger
         if (int32_t(f.publishedUs-nextSlow) >= 0) {
             nextSlow += 100000U;
             if (int32_t(f.publishedUs-nextSlow) >= 0) nextSlow = f.publishedUs+100000U;
-            logSlow(f);
+            logSlow(f, t);
         }
         const auto& tune = f.altitudeTuning;
         if (firstPid || tune.revision!=lastRevision) {
@@ -1110,7 +1128,7 @@ namespace FlightLogger
         static uint32_t prevGpsSequence = 0;
         if (capturing != logging) {
             logging = capturing;
-            NavigationEstimator::setWindLogging(logging);
+            // Wind logging stays off: it queues extra DRAG events only while SD records.
             windSequence = 0;
             baroSequence = b.sequence;
             sigmaTick = 0;

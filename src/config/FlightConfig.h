@@ -62,8 +62,9 @@ namespace Pins
 
 namespace AppConfig
 {
-    // nRF24
-    constexpr uint8_t RADIO_CHANNEL = 115; // 2515 MHz, outside 2.4 GHz Wi-Fi band
+    // nRF24: channel 76 (2476 MHz) stays inside the 2.400-2.4835 GHz PA+LNA &
+    // antenna passband while clearing 20 MHz Wi-Fi channel 11 (2451-2473 MHz).
+    constexpr uint8_t RADIO_CHANNEL = 76;
     // Pipe addresses are shared in RadioProtocol.h.
     constexpr uint32_t LINK_TIMEOUT_MS = 300;
 
@@ -105,6 +106,7 @@ namespace AltitudeControlConfig {
     constexpr float LAND_APPROACH_SPEED_CMS = 40.0f;
     constexpr float LAND_TOUCHDOWN_SPEED_CMS = 40.0f;
     constexpr uint32_t LAND_DISARM_MS = 500;
+    constexpr uint32_t FAILSAFE_DESCENT_DELAY_MS = 500;
     constexpr float MAX_PILOT_VELOCITY_CMS = 200.0f;
     constexpr float MAX_AUTO_VELOCITY_CMS = 100.0f;
     constexpr float TARGET_ACCEL_CMS2 = 200.0f;

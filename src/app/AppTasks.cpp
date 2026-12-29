@@ -406,11 +406,12 @@ void uartTask(void*)
     TickType_t wake=xTaskGetTickCount();
     for(;;){
         AppExchange::read(flight);
-        const bool allow=!flight.armed&&!flight.armSwitchEnabled&&
+        // ARM switch alone must not freeze GPS UBX setup (stuck NMEA 1 Hz, F031).
+        const bool allow=!flight.armed&&
             uint32_t(micros()-flight.publishedUs)<100000U;
         GpsReader::update(response.gps,allow,180);
-        // Keep GPS running while SD retries. Only this task starts the MTF UART.
-        if(!response.mtf.initialized && allow && (FlightLogger::status().flags&RadioProtocol::SD_FLAG_MOUNTED))
+        // MTF no longer waits for an SD mount. Only this task starts the MTF UART.
+        if(!response.mtf.initialized && allow)
             OpticalFlowMTF::begin(response.mtf);
         if(response.mtf.initialized)OpticalFlowMTF::update(response.mtf);
         ++response.serviceCycles;
@@ -514,11 +515,13 @@ void backgroundTask(void*){
         if(!telemetryReadUs||uint32_t(nowUs-telemetryReadUs)>=TELEMETRY_INTERVAL_US){
             AppExchange::read(telemetry);telemetryReadUs=nowUs;
         }
-        if(haveFlight)FlightLogger::update(flight,uint8_t(latestCpuShares[5]),uint8_t(latestCpuShares[7]));
-        telemetry.snapshot.drone=flight.drone;
-        telemetry.snapshot.altitudeTuning=flight.altitudeTuning;
+        if(haveFlight)FlightLogger::update(flight,telemetry.snapshot,uint8_t(latestCpuShares[5]),uint8_t(latestCpuShares[7]));
         // One queued packet maximum. Discard excess credits after a stall.
-        if(credits&&Telemetry::canPrepare())Telemetry::update(telemetry.snapshot);
+        if(credits&&Telemetry::canPrepare()){
+            telemetry.snapshot.drone=flight.drone;
+            telemetry.snapshot.altitudeTuning=flight.altitudeTuning;
+            Telemetry::update(telemetry.snapshot);
+        }
         printTiming(flight);
         waitForNextPeriod(wake,pdMS_TO_TICKS(2));
     }
@@ -697,8 +700,12 @@ void serviceRadio(DroneState& s){
         s.control=input.control;s.imuTuning=input.imuTuning;s.radio=input.radio;
     }
     // Enforce freshness locally too: a stopped radio worker cannot leave RC live.
+    // While armed, keep PosHold active across link loss so failsafe holds XY.
     if(uint32_t(millis()-s.radio.lastPacketTimeMs)>AppConfig::LINK_TIMEOUT_MS){
+        const bool keepPosHold=s.altitude.armed&&
+            (s.control.positionHoldEnabled||NavigationRuntime::output().xyValid);
         s.radio.linkActive=false;s.control=ControlState{};
+        s.control.positionHoldEnabled=keepPosHold;
     }
     AppMessages::TuningRequest t;
     for(unsigned n=0;n<12&&AppExchange::take(t);++n){
@@ -719,7 +726,8 @@ void beginGps(GpsData& s){
     AppExchange::call(uartRequest,uartResponse,true);s=uartResponse.gps;
 }
 void finishUartStartup(MtfState& s,bool sdReady){
-    uartRequest.job=sdReady?AppMessages::UartJob::BeginMtf:AppMessages::UartJob::DeferMtf;
+    (void)sdReady;
+    uartRequest.job=AppMessages::UartJob::BeginMtf;
     AppExchange::call(uartRequest,uartResponse,true);s=uartResponse.mtf;
 }
 void serviceGps(GpsData& s,bool allowConfiguration,uint32_t budgetUs){

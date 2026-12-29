@@ -430,4 +430,5 @@ void Telemetry::captureSnapshot(Snapshot& view)
 {
     view.home = HomeReference::state();
     view.motion = MotionMonitor::state();
+    view.gpsQuality = NavigationEstimator::gpsQualityStatus(micros());
 }

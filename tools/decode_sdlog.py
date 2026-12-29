@@ -110,12 +110,15 @@ SPLIT_FIELDS.update({
     "BARO": ("Core Z Comp Bias Inn S R Ratio KZ KV Status",
              "core_us measurement_m pressure_correction_m baro_bias_m innovation_m "
              "innovation_variance_m2 measurement_variance_m2 test_ratio baro_gain_z baro_gain_vz baro_status"),
+    "GQL": ("VAcc PDOP QFail QStr HFlg HPrg",
+            "vacc_mm pdop100 gps_q_fail gps_q_strict home_flags home_prog"),
 })
 SPLIT_GROUPS = {**GROUPS, "FAST": ("FAST",), "ALT": ("ALT",),
-                "NAV": GROUPS["NAV"] + ("POS",), "SLOW": ("SLOW", "GTIM"),
+                "NAV": GROUPS["NAV"] + ("POS",), "SLOW": ("SLOW", "GTIM", "GQL"),
                 "PERF": ("PERF",), "ZSIG": ("ZSIG",), "GVZ": ("GVZ",)}
 LEGACY = {"FAST", "NAV", "NFUS", "SLOW", "PERF", "EVT", "WAIT", "FDRP", "FLOW"}
 NO_MAG = set(FIELDS) - {"MAG"}
+NO_GQL = set(SPLIT_FIELDS) - {"GQL"}
 WIND_FLAGS = ("armed eskf_ready imu_att_ok velocity_ok baro_ok range_ok imu_raw_ok wind_valid "
               "velocity_gps velocity_flow_ekf drag_enabled terrain_uncertain bias_ok clipped "
               "rotation_fast saturated").split()
@@ -149,7 +152,7 @@ def read_formats(stream):
             raise ValueError(f"Invalid length or duplicate ID for {name}")
         formats[kind] = name, body
     names = {name for name, _ in formats.values()}
-    if len(names) != len(formats) or names not in (LEGACY, NO_MAG, set(FIELDS), set(SPLIT_FIELDS)):
+    if len(names) != len(formats) or names not in (LEGACY, NO_MAG, set(FIELDS), NO_GQL, set(SPLIT_FIELDS)):
         raise ValueError("Incomplete FMT table")
     schema = SPLIT_FIELDS if "ALT" in names else FIELDS
     for name in names:

@@ -9,6 +9,7 @@ struct Snapshot {
     DroneState drone;
     HomeReference::State home;
     MotionMonitor::State motion;
+    GpsQuality::Status gpsQuality;
     RadioProtocol::AltitudeConfigPacket altitudeTuning{};
 };
 struct Frame { uint32_t preparedMs=0; uint8_t data[32]{}; };

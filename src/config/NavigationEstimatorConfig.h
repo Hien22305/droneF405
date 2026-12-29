@@ -72,9 +72,10 @@ constexpr float BARO_STD_M=0.25f, RANGE_STD_M=.02f; //std.2 .189  .02
 // or innovation-dependent R inflation. Bias uncertainty is already in H*P*H'.
 constexpr float BARO_GATE_SIGMA=5.0f;
 // PX4 parameter defaults (not the internal common.h fallback values).
-// Enabled here to exercise wind estimation; PX4 DRAG_CTRL itself defaults off.
+// Kept for a later per-airframe fit; PX4 DRAG_CTRL itself defaults off.
 // B/M and PCOEF must be fitted for this airframe before trusting compensation.
-constexpr bool DRAG_FUSION_ENABLED=true;
+// Off: unfitted B/M coefficients biased tilt/accel bias (Tune Kalman 17 had no drag).
+constexpr bool DRAG_FUSION_ENABLED=false;
 constexpr float DRAG_BCOEF_X=100,DRAG_BCOEF_Y=100,DRAG_MCOEF=.15f;
 constexpr float DRAG_NOISE_VARIANCE=2.5f,DRAG_GATE_SIGMA=5;
 constexpr float WIND_NSD=.05f,WIND_INITIAL_STD_MPS=1;
@@ -103,6 +104,11 @@ constexpr float TERRAIN_SUSPECT_MIN_M=.04f,TERRAIN_SUSPECT_SIGMA=1.5f;
 constexpr float TERRAIN_VZ_STD_FLOOR_MPS=.06f,TERRAIN_ACCEL_STD_MPS2=.25f;
 constexpr float RANGE_RECOVERY_Z_MPS=.25f,RANGE_RECOVERY_VZ_MPS2=.5f;
 constexpr float FLOW_STD_AT_1M_MPS=.15f, FLOW_STD_FLOOR_MPS=.05f;
+// Below FLOW_GPS_HANDOFF_HEIGHT_M while FLOW is active, fuse horizontal GPS
+// only when receiver accuracy is genuinely tight; start handoff before the
+// 1.8m FLOW ceiling so GPS is already live when climbing out of FLOW range.
+constexpr float FLOW_GPS_HANDOFF_HEIGHT_M=1.35f;
+constexpr float GPS_FLOW_AID_MAX_HACC_M=1.20f,GPS_FLOW_AID_MAX_SACC_MPS=.35f;
 constexpr float GPS_POS_FLOOR_M=1, GPS_POS_SCALE=1.5;
 constexpr float GPS_VEL_FLOOR_MPS=.05f;
 // GPS XY velocity returns to the fixed 5-sigma gate of the 3/12 baseline.
@@ -137,6 +143,8 @@ constexpr unsigned USB_DEBUG_INTERVAL_MS=100;
 static_assert(RANGE_MAX_DISTANCE_M>0&&RANGE_MAX_DISTANCE_M<=6.0f,"Range exceeds driver envelope");
 static_assert(HEADING_FUSION_INTERVAL_US>=10000&&HEADING_MAX_COAST_US>HEADING_COAST_US,"Invalid heading coast timing");
 static_assert(FLOW_MAX_HEIGHT_M>0&&FLOW_MAX_HEIGHT_M<=1.8f,"Flow exceeds horizontal envelope");
+static_assert(FLOW_GPS_HANDOFF_HEIGHT_M>.3f&&FLOW_GPS_HANDOFF_HEIGHT_M<FLOW_MAX_HEIGHT_M,"Invalid FLOW/GPS handoff height");
+static_assert(GPS_FLOW_AID_MAX_HACC_M>0&&GPS_FLOW_AID_MAX_SACC_MPS>0,"Invalid low-altitude GPS thresholds");
 static_assert(FLOW_MAX_RATE_RAD_S>0&&FLOW_MAX_RATE_RAD_S<=100,"Invalid Flow input rate limit");
 static_assert(GROUND_DATUM_MAX_HEIGHT_M>0&&GROUND_DATUM_MAX_HEIGHT_M<=RANGE_MAX_DISTANCE_M,"Invalid ground datum height");
 static_assert(EKF_PERIOD_US>=2000&&EKF_PERIOD_US<=20000,"EKF batch period invalid");

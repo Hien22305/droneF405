@@ -102,7 +102,9 @@ GpsVzDiagnostics gpsVzDiag{};
 uint32_t gpsPositionUs=0,gpsVelocityUs=0,gpsVzUs=0;
 uint32_t gpsPartialSinceUs=0;
 bool gpsPartialActive=false;
-uint8_t flowGood=0,rangeGood=0;
+uint8_t flowGood=0,rangeGood=0,flowResetGood=0;
+uint32_t lastFlowResetUs=0;
+float lastFlowResetZ[2]={};
 // Five accepted pairs acquire FLOW initially. A rejected pair thereafter
 // must not immediately revoke POS and erase its brake/hold target.
 // This age includes the delayed fusion horizon, not extra control latency.
@@ -617,6 +619,27 @@ void independentHeightState(unsigned index,float value,float variance){
     if(index==P+2)ekf.x.p[2]=value;
     else if(index==V+2)ekf.x.v[2]=value;
     else if(index==TERRAIN)ekf.x.terrain=value;
+}
+void applyHorizontalVelocityStep(const float vBefore[2]){
+    for(unsigned a=0;a<2;++a){
+        const float dv=ekf.x.v[a]-vBefore[a];
+        predictor.v[a]+=dv;delayedOutput.v[a]+=dv;fastVelocitySum[a]+=dv;
+        for(unsigned k=0;k<count;++k)history[(head+k)%IMUS].output.v[a]+=dv;
+    }
+}
+void applyHorizontalPositionStep(const float pBefore[2]){
+    for(unsigned a=0;a<2;++a){
+        const float dp=ekf.x.p[a]-pBefore[a];
+        predictor.p[a]+=dp;delayedOutput.p[a]+=dp;fastPositionSum[a]+=dp;
+        for(unsigned k=0;k<count;++k)history[(head+k)%IMUS].output.p[a]+=dp;
+    }
+}
+bool horizontalAidInactiveAt(uint32_t stamp){
+    const bool velFresh=headingUsable(coreUs)&&gpsVelocityUs&&
+        int32_t(stamp-gpsVelocityUs)>=0&&uint32_t(stamp-gpsVelocityUs)<GPS_VEL_VALID_US;
+    const bool posFresh=headingUsable(coreUs)&&gpsPositionUs&&
+        int32_t(stamp-gpsPositionUs)>=0&&uint32_t(stamp-gpsPositionUs)<GPS_POS_VALID_US;
+    return !flowAcquired&&!velFresh&&!posFresh;
 }
 bool updateBaroBiasOnly(float measurement,float variance,float gate,float& ratio){
     // Qualified range owns height in ALT and POS. Baro may learn its bias, but its innovation
@@ -1244,19 +1267,50 @@ void fuse(const Event& e){
         const float height=e.z[3]*rotation[2][2];
         const float sigma=fmaxf(FLOW_STD_AT_1M_MPS,FLOW_STD_FLOOR_MPS/fmaxf(.05f,height));
         const float variance=squareValue(sigma)+e.z[4];
-        bool ok=rotation[2][2]>.82f&&height>=.05f&&height<=FLOW_MAX_HEIGHT_M&&
-            flowGate(e,variance,ratio,&debug);
         const bool envelope=rotation[2][2]>.82f&&height>=.05f&&height<=FLOW_MAX_HEIGHT_M;
+        bool ok=envelope&&flowGate(e,variance,ratio,&debug);
+        if(envelope&&!ok&&horizontalAidInactiveAt(e.t)){
+            if(lastFlowResetUs&&int32_t(e.t-lastFlowResetUs)>0&&uint32_t(e.t-lastFlowResetUs)<=150000&&
+               fabsf(e.z[0]-lastFlowResetZ[0])<=1.5f&&fabsf(e.z[1]-lastFlowResetZ[1])<=1.5f){
+                if(flowResetGood<255)++flowResetGood;
+            }else flowResetGood=1;
+            lastFlowResetUs=e.t;lastFlowResetZ[0]=e.z[0];lastFlowResetZ[1]=e.z[1];
+        }else flowResetGood=0;
         debug.eventStatus=envelope?PosWaitDebug::GateRejected:PosWaitDebug::EnvelopeRejected;
         out.flowRatio=ratio;
+        const float vBefore[2]={ekf.x.v[0],ekf.x.v[1]};
+        bool didVelocityReset=false;
         if(beginSource(Source::Flow,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
-            // Gate already checked both axes against the prior. Keep numeric
-            // checks/rollback, without re-gating after the first correction.
-            if(ok)for(unsigned a=0;a<2;++a){const bool accepted=ekf.flowWithRange(a,e.z[a],e.z[3],variance,ratio,FLOW_GATE_SIGMA,GateCheck::AlreadyPassed);ok=accepted&&ok;}
+            if(!ok&&flowResetGood>=3){
+                // Break 3-sigma velocity deadlock when returning to FLOW range
+                // after prolonged unaided inertial drift (PX4-style velocity reset).
+                const float b0=e.z[0]*e.z[3],b1=-e.z[1]*e.z[3];
+                const float b2=(ekf.x.v[2]-rotation[2][0]*b0-rotation[2][1]*b1)/rotation[2][2];
+                const float vxNew=rotation[0][0]*b0+rotation[0][1]*b1+rotation[0][2]*b2;
+                const float vyNew=rotation[1][0]*b0+rotation[1][1]*b1+rotation[1][2]*b2;
+                if(isfinite(vxNew)&&isfinite(vyNew)&&fabsf(vxNew)<25.0f&&fabsf(vyNew)<25.0f){
+                    const float resetVar=fmaxf(.09f,variance*squareValue(e.z[3]));
+                    for(unsigned a=0;a<2;++a){
+                        for(unsigned j=0;j<N;++j){
+                            ekf.covariance[V+a][j]=ekf.covariance[j][V+a]=0;
+                            ekf.covariance[P+a][j]=ekf.covariance[j][P+a]=0;
+                        }
+                        ekf.covariance[V+a][V+a]=resetVar;
+                        ekf.covariance[P+a][P+a]=1.0f;
+                    }
+                    ekf.x.v[0]=vxNew;ekf.x.v[1]=vyNew;
+                    ok=true;ratio=0.0f;out.flowRatio=0.0f;didVelocityReset=true;
+                }
+            }else if(ok){
+                // Gate already checked both axes against the prior. Keep numeric
+                // checks/rollback, without re-gating after the first correction.
+                for(unsigned a=0;a<2;++a){const bool accepted=ekf.flowWithRange(a,e.z[a],e.z[3],variance,ratio,FLOW_GATE_SIGMA,GateCheck::AlreadyPassed);ok=accepted&&ok;}
+            }
             ok=finishSource(Source::Flow,e.t,ok,numericBefore);
             if(ekf.rejectedNumericUpdates!=numericBefore)debug.eventStatus=PosWaitDebug::NumericRejected;
         }else {ok=false;debug.eventStatus=PosWaitDebug::SourceRejected;}
+        if(ok&&didVelocityReset){applyHorizontalVelocityStep(vBefore);flowResetGood=0;}
         if(ok)debug.eventStatus=PosWaitDebug::Accepted;
         retainFlowEvent(debug);
         if(ok){
@@ -1291,27 +1345,78 @@ void fuse(const Event& e){
         const float xyVelocityGate=GPS_XY_VEL_GATE_SIGMA;
         const float vzGate=gpsVzGateForEvent(e);
         uint8_t accepted=0;const bool aligned=e.headingAtQueue&&headingUsable(coreUs);
+        const bool unaided=horizontalAidInactiveAt(e.t);
+        const bool gpsVelWasFresh=headingUsable(coreUs)&&gpsVelocityUs&&
+            int32_t(e.t-gpsVelocityUs)>=0&&uint32_t(e.t-gpsVelocityUs)<GPS_VEL_VALID_US;
+        const bool gpsPosWasFresh=headingUsable(coreUs)&&gpsPositionUs&&
+            int32_t(e.t-gpsPositionUs)>=0&&uint32_t(e.t-gpsPositionUs)<GPS_POS_VALID_US;
+        float r[3][3];Filter::rotation(ekf.x,r);
+        const int32_t flowAge=out.flowUs?int32_t(e.t-out.flowUs):INT32_MAX;
+        const bool flowActive=flowAcquired&&out.flowUs&&flowAge>=-50000&&
+            (flowAge<=0||uint32_t(flowAge)<FLOW_CONTROL_MAX_AGE_US);
+        const float flowHeightM=acceptedFlowSlantM*(isfinite(r[2][2])?r[2][2]:0.0f);
+        // Pure Optical Flow below FLOW_GPS_HANDOFF_HEIGHT_M while FLOW is active;
+        // enable horizontal GPS from 1.35 m upward (or whenever FLOW is inactive).
+        const bool allowHorizontalGps=!wasArmed||!flowActive||
+            flowHeightM>=FLOW_GPS_HANDOFF_HEIGHT_M;
         bool vel=false,pos=false;
-        if(aligned&&beginSource(Source::GpsVelocity,e.t)){
+        if(allowHorizontalGps&&aligned&&beginSource(Source::GpsVelocity,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
+            const float vBefore[2]={ekf.x.v[0],ekf.x.v[1]};
+            bool didVelReset=false;
             vel=gpsGate(e,false,e.z[7],ratio,xyVelocityGate);out.gpsVelRatio=ratio;
-            // Both axes already passed against the prior. Do not gate again
-            // after the first scalar has changed the other axis via covariance.
-            if(vel)for(unsigned a=0;a<2;++a){const bool ok=ekf.velocity(a,e.z[3+a],e.z[7],ratio,xyVelocityGate,GateCheck::AlreadyPassed);vel=ok&&vel;}
+            if(!vel&&unaided&&isfinite(e.z[3])&&isfinite(e.z[4])&&
+               isfinite(e.z[7])&&e.z[7]>0&&fabsf(e.z[3])<35.0f&&fabsf(e.z[4])<35.0f){
+                const float resetVar=fmaxf(.09f,e.z[7]);
+                for(unsigned a=0;a<2;++a){
+                    for(unsigned j=0;j<N;++j)ekf.covariance[V+a][j]=ekf.covariance[j][V+a]=0;
+                    ekf.covariance[V+a][V+a]=resetVar;
+                    ekf.x.v[a]=e.z[3+a];
+                }
+                vel=true;out.gpsVelRatio=0.0f;didVelReset=true;
+            }else if(vel){
+                // Both axes already passed against the prior. Do not gate again
+                // after the first scalar has changed the other axis via covariance.
+                for(unsigned a=0;a<2;++a){const bool ok=ekf.velocity(a,e.z[3+a],e.z[7],ratio,xyVelocityGate,GateCheck::AlreadyPassed);vel=ok&&vel;}
+            }
             vel=finishSource(Source::GpsVelocity,e.t,vel,numericBefore);
-            if(vel){accepted|=2;gpsVelocityUs=e.t;}
+            if(vel){
+                if(didVelReset)applyHorizontalVelocityStep(vBefore);
+                accepted|=2;gpsVelocityUs=e.t;
+            }
         }else out.gpsVelRatio=NAN;
         if(windLoggingEnabled){
             windGpsInput.t=e.t;windGpsInput.valid=vel&&isfinite(e.z[3])&&isfinite(e.z[4])&&isfinite(e.z[5]);
             for(unsigned a=0;a<3;++a)windGpsInput.velocity[a]=e.z[3+a];
             windGpsInput.sAcc=e.sAccCms*.01f;
         }
-        if(aligned&&e.positionUpdate&&beginSource(Source::GpsPosition,e.t)){
+        if(allowHorizontalGps&&aligned&&e.positionUpdate&&beginSource(Source::GpsPosition,e.t)){
             const uint32_t numericBefore=ekf.rejectedNumericUpdates;
+            const float pBefore[2]={ekf.x.p[0],ekf.x.p[1]};
+            bool didPosReset=false;
+            const bool validPosInput=isfinite(e.z[0])&&isfinite(e.z[1])&&
+                isfinite(e.hSigma)&&e.hSigma>0&&fabsf(e.z[0])<100000.0f&&fabsf(e.z[1])<100000.0f;
+            const float rawPosStepM=validPosInput?hypotf(e.z[0]-ekf.x.p[0],e.z[1]-ekf.x.p[1]):INFINITY;
             pos=gpsGate(e,true,squareValue(e.hSigma),ratio);out.gpsPosRatio=ratio;
-            if(pos)for(unsigned a=0;a<2;++a){const bool ok=ekf.position(a,e.z[a],squareValue(e.hSigma),ratio,GateCheck::AlreadyPassed);pos=ok&&pos;}
+            const bool needFrameReanchor=!gpsPosWasFresh&&validPosInput&&
+                (unaided||vel||gpsVelWasFresh)&&
+                (!pos||rawPosStepM>=POS_RESUME_MAX_ERROR_M);
+            if(needFrameReanchor){
+                const float resetVar=fmaxf(1.0f,squareValue(e.hSigma));
+                for(unsigned a=0;a<2;++a){
+                    for(unsigned j=0;j<N;++j)ekf.covariance[P+a][j]=ekf.covariance[j][P+a]=0;
+                    ekf.covariance[P+a][P+a]=resetVar;
+                    ekf.x.p[a]=e.z[a];
+                }
+                pos=true;out.gpsPosRatio=0.0f;didPosReset=true;
+            }else if(pos){
+                for(unsigned a=0;a<2;++a){const bool ok=ekf.position(a,e.z[a],squareValue(e.hSigma),ratio,GateCheck::AlreadyPassed);pos=ok&&pos;}
+            }
             pos=finishSource(Source::GpsPosition,e.t,pos,numericBefore);
-            if(pos){accepted|=1;gpsPositionUs=e.t;}
+            if(pos){
+                if(didPosReset)applyHorizontalPositionStep(pBefore);
+                accepted|=1;gpsPositionUs=e.t;
+            }
         }else if(e.positionUpdate)out.gpsPosRatio=NAN;
         out.gpsVerticalAccepted = 0;
         gpsVzDiag={};
@@ -1368,15 +1473,25 @@ void fuse(const Event& e){
         independentHeightState(P+2,e.z[0],squareValue(RANGE_STD_M));
         independentHeightState(V+2,0,.0025f);
         independentHeightState(TERRAIN,0,1e-6f);
-        // Also zero horizontal velocity/variance when confirmed stationary on
-        // the ground while DISARMED, preventing carry-induced FLOW_REJECT/POS_WAIT.
+        // Also zero horizontal velocity/variance (and clear unanchored local XY
+        // offset from any previous non-GPS flight) when confirmed stationary on
+        // the ground while DISARMED, preventing carry-induced POS_WAIT or pulls.
+        const float pBefore[2]={ekf.x.p[0],ekf.x.p[1]};
+        const bool gpsPosFreshAtDatum=headingUsable(coreUs)&&gpsPositionUs&&
+            int32_t(e.t-gpsPositionUs)>=0&&uint32_t(e.t-gpsPositionUs)<GPS_POS_VALID_US;
         for(unsigned a=0;a<2;++a){
             for(unsigned j=0;j<N;++j)ekf.covariance[V+a][j]=ekf.covariance[j][V+a]=0;
             ekf.covariance[V+a][V+a]=.0025f;
             ekf.x.v[a]=0;
+            if(!gpsPosFreshAtDatum){
+                for(unsigned j=0;j<N;++j)ekf.covariance[P+a][j]=ekf.covariance[j][P+a]=0;
+                ekf.covariance[P+a][P+a]=1.0f;
+                ekf.x.p[a]=0;
+            }
         }
         ekf.rebaseBarometer(e.z[1]);
         if(!ekf.endMeasurement(true))return;
+        if(!gpsPosFreshAtDatum)applyHorizontalPositionStep(pBefore);
         terrainCandidate=terrainRangeMode=false;rangeMotion.reset();
         if(gpsDatum){
             gpsZOffset+=dz;
@@ -1576,7 +1691,8 @@ void begin(){
     groundStableSince=lastGroundDatumMs=0;groundStableHeight=groundOutputHeight=0;
     for(float& v:angleCorrection)v=0;
     lastOutputCorrectionUs=recoverySince=0;
-    flowGood=rangeGood=0;flowAcquired=false;acceptedFlowSlantM=0;verticalAcceleration=0;
+    flowGood=rangeGood=flowResetGood=0;lastFlowResetUs=0;lastFlowResetZ[0]=lastFlowResetZ[1]=0;
+    flowAcquired=false;acceptedFlowSlantM=0;verticalAcceleration=0;
 }
 const Output& output(){return out;}
 void setWindLogging(bool enabled){windLoggingEnabled=enabled;

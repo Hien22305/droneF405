@@ -108,7 +108,7 @@ namespace FlightLogger
     void taskLoop();
     Status status();
     void captureFast(const DroneState&, uint32_t timeUs, uint8_t eskfMask, bool fast, bool alt);
-    void update(const AppMessages::FlightState&, uint8_t idlePct, uint8_t sdPct);
+    void update(const AppMessages::FlightState&, const Telemetry::Snapshot&, uint8_t idlePct, uint8_t sdPct);
     void logNav(const DroneState&, const NavigationEstimator::Output&, uint32_t timeUs);
     void checkEvents(uint8_t accelClippingMask);
 }

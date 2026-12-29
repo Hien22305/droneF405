@@ -121,7 +121,8 @@ namespace
         state.pitchAngleCd = 0;
         state.rollAngleCd = 0;
         state.armSwitchEnabled = false;
-        state.positionHoldEnabled = false;
+        // Preserve positionHoldEnabled across in-flight link loss so Failsafe
+        // keeps holding XY instead of releasing the craft to drift with wind.
         state.verticalVelocityTargetCms = 0.0f;
         state.yawRateTargetDps = 0.0f;
         state.pitchAngleTargetDeg = 0.0f;

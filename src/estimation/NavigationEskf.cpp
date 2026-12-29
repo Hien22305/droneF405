@@ -260,8 +260,12 @@ bool Filter::scalar(float residual,const float h[N],float variance,float gate,fl
     if(measurementFailed)return false;
     if(gateCheck==GateCheck::AlreadyPassed&&!measurementOpen)return false;
     float ph[N]={},projected=0;
-    for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)ph[i]+=covariance[i][j]*h[j];
-    for(unsigned i=0;i<N;++i)projected+=h[i]*ph[i];
+    for(unsigned j=0;j<N;++j){
+        const float hj=h[j];
+        if(hj==0.0f)continue;
+        for(unsigned i=0;i<N;++i)ph[i]+=covariance[i][j]*hj;
+    }
+    for(unsigned i=0;i<N;++i)if(h[i]!=0.0f)projected+=h[i]*ph[i];
     const float s=variance+projected;
     if(!isfinite(s)||s<variance*.99f){++rejectedNumericUpdates;lastRejectedValidation=6;return false;}
     if(diagnostics)diagnostics->innovationVarianceM2=s;
@@ -366,8 +370,12 @@ bool Filter::range(float z,float variance,float& ratio){
     float h[N];const float predicted=observation(x,0,0,h),residual=z-predicted;
     if(!healthy||!isfinite(variance)||variance<=0)return false;
     float ph[N]={},s=variance;
-    for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)ph[i]+=covariance[i][j]*h[j];
-    for(unsigned i=0;i<N;++i)s+=h[i]*ph[i];
+    for(unsigned j=0;j<N;++j){
+        const float hj=h[j];
+        if(hj==0.0f)continue;
+        for(unsigned i=0;i<N;++i)ph[i]+=covariance[i][j]*hj;
+    }
+    for(unsigned i=0;i<N;++i)if(h[i]!=0.0f)s+=h[i]*ph[i];
     if(!isfinite(s)||s<variance*.99f){++rejectedNumericUpdates;lastRejectedValidation=6;return false;}
     ratio=residual*residual/(25*s);
     if(!isfinite(ratio)||ratio>1)return false;
@@ -460,7 +468,11 @@ bool Filter::drag(const float force[2],const DragModel& model,float& ratio){
         if(!used[a])continue;
         float h[N];const float predicted=dragObservation(x,a,model,h);
         float s=variance;
-        for(unsigned i=0;i<N;++i)for(unsigned j=0;j<N;++j)s+=h[i]*covariance[i][j]*h[j];
+        for(unsigned i=0;i<N;++i){
+            const float hi=h[i];
+            if(hi==0.0f)continue;
+            for(unsigned j=0;j<N;++j)if(h[j]!=0.0f)s+=hi*covariance[i][j]*h[j];
+        }
         const float residual=force[a]-predicted;
         const float test=residual*residual/(model.gate*model.gate*s);
         windDiagnostics.innovation[a]=residual;windDiagnostics.innovationVariance[a]=s;

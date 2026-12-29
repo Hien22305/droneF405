@@ -102,8 +102,9 @@ void update(const ImuState& imu,const GpsData& gps,bool armed) {
     const bool precisionOk=(gf&GPS_HDOP) ?
         (gps.hdop100>0 && gps.hdop100<=ORIGIN_HDOP_LIMIT) :
         ((gf&GPS_ACCURACY) && gps.hAccMm>0 && gps.hAccMm<=3000);
+    // UBX NAV-PVT only: the estimator rejects NMEA, so NMEA must not report HOME READY.
     const bool quality=positionOk && precisionOk && (gf&GPS_USED) &&
-        gps.satellites>=MIN_ORIGIN_SATS;
+        gps.protocol==2 && gps.satellites>=MIN_ORIGIN_SATS;
     const bool still=imuOk && !armed &&
         isfinite(imu.gyroRollDps) && isfinite(imu.gyroPitchDps) && isfinite(imu.gyroYawDps) &&
         fabsf(imu.gyroRollDps)<ORIGIN_GYRO_LIMIT_DPS &&

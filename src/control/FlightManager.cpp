@@ -157,8 +157,11 @@ namespace
         }
         if (newSample)
         {
-            const float target = constrain(tiltCompensatedHover(zFallbackHoverUs,imu) +
-                (pilotCommand/MAX_PILOT_VELOCITY_CMS)*DEGRADED_THROTTLE_RANGE_US,
+            const float hoverUs = tiltCompensatedHover(zFallbackHoverUs,imu);
+            const float rawTarget = hoverUs +
+                (pilotCommand/MAX_PILOT_VELOCITY_CMS)*DEGRADED_THROTTLE_RANGE_US;
+            const float target = constrain(
+                fmaxf(rawTarget, hoverUs - 80.0f),
                 RAW_THROTTLE_MIN_US,RAW_THROTTLE_MAX_US);
             const float step = Z_THROTTLE_SLEW_US_PER_S*dt;
             state.degradedThrottleUs += constrain(target-state.degradedThrottleUs,-step,step);
@@ -407,7 +410,9 @@ void FlightManager::update(
 
     if (isFailsafe)
     {
-        verticalCommand = -50.0f; // Ép tốc độ chìm từ từ 50 cm/s
+        const uint32_t linkLostMs = static_cast<uint32_t>(nowMs - radio.lastPacketTimeMs);
+        // 300..500 ms: phanh và giữ yên độ cao tại chỗ; >= 500 ms mới hạ từ từ 50 cm/s.
+        verticalCommand = (linkLostMs >= FAILSAFE_DESCENT_DELAY_MS) ? -50.0f : 0.0f;
         
         // Nếu lúc mất sóng đang ở chế độ ga bằng tay (mới cất cánh), ép nó sang Giữ độ cao để hạ!
         if (state.phase == FlightPhase::ArmedRawThrottle)

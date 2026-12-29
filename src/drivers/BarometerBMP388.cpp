@@ -41,6 +41,7 @@ namespace
     float par_p1, par_p2, par_p3, par_p4, par_p5, par_p6, par_p7, par_p8, par_p9, par_p10, par_p11;
 
     bool conversionPending = false;
+    bool needDrainStale = true;
     uint32_t conversionStartUs = 0;
     uint32_t nextActionUs = 0;
     enum class MeasurementResult { Pending, Ready, Failed };
@@ -85,6 +86,7 @@ namespace
     MeasurementResult failConversion()
     {
         conversionPending = false;
+        needDrainStale = true;
         // A failed transfer may still have started a conversion. Let it finish
         // before draining its data and issuing another forced-mode command.
         nextActionUs = micros() + CONVERSION_TIMEOUT_US;
@@ -183,11 +185,15 @@ namespace
 
         if (!conversionPending)
         {
-            // Discard old DATA/ready bits, including an uncollected conversion
-            // after a bus error. Never attach a new timestamp to old registers.
-            uint8_t stale[6];
-            if (!readRegisters(REG_DATA_0, stale, sizeof(stale)) ||
-                !writeRegister(REG_PWR_CTRL, PWR_FORCED)) return failConversion();
+            // Discard old DATA/ready bits after boot/reset or a bus error.
+            // A completed healthy read already drained DATA_0..DATA_5 in sleep.
+            if (needDrainStale)
+            {
+                uint8_t stale[6];
+                if (!readRegisters(REG_DATA_0, stale, sizeof(stale))) return failConversion();
+                needDrainStale = false;
+            }
+            if (!writeRegister(REG_PWR_CTRL, PWR_FORCED)) return failConversion();
             conversionStartUs = micros(); // command has reached the sensor
             conversionPending = true;
             nextActionUs = conversionStartUs + CONVERSION_TYP_US;
@@ -253,6 +259,7 @@ bool BarometerBMP388::begin(BarometerState& state)
     state.sampleUs = 0;
     state.lastUpdateMs = 0;
     conversionPending = false;
+    needDrainStale = true;
     recalibrationActive = false;
     SensorI2c::begin();
     delay(50);
@@ -300,6 +307,7 @@ bool BarometerBMP388::begin(BarometerState& state)
         return false;
     }
 
+    needDrainStale = true;
     nextActionUs = micros();
     state.initialized = true;
     state.healthy = true;

@@ -13,12 +13,12 @@ enum Failure : uint16_t {
 // Receiver-admission limits only; EKF R/Q and innovation gates are separate.
 struct Parameters {
     uint8_t minSatellites=6;
-    float maxPdop=2.5f,strictHAccM=3.0f,strictVAccM=5.0f,strictSAccMps=.5f;
+    float maxPdop=5.0f,strictHAccM=3.0f,strictVAccM=5.0f,strictSAccMps=1.0f;
     // Keep this airframe's existing accuracy ceilings in relaxed operation.
     float relaxedHAccM=5.0f,relaxedVAccM=10.0f,relaxedSAccMps=1.5f;
     float maxKinematicMps=2.0f,kinematicTauS=1.0f;
     float maxHorizontalDriftMps=.1f,maxVerticalDriftMps=.2f,groundFilterTauS=10.0f;
-    uint32_t qualificationUs=10000000,recoveryUs=1000000;
+    uint32_t qualificationUs=5000000,recoveryUs=1000000;
     uint32_t sampleFreshUs=350000,maxGoodGapUs=350000,requalifyAfterUs=7000000;
 };
 struct Status {

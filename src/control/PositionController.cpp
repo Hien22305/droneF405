@@ -8,6 +8,7 @@
 namespace {
 float holdFrameYawDeg=0;
 bool takeoffHoldPending=true;
+bool previousGpsPosUsed=false;
 bool recoveryTracking=false;
 uint32_t recoverySinceMs=0,recoveryFirstAidUs=0;
 uint16_t recoverySession=0;
@@ -621,7 +622,7 @@ void PositionController::setTuning(const PositionTuningState& tuning)
 
 void PositionController::begin(PositionControlState& s){
     s=PositionControlState{};s.initialized=true;velocityTargetInitialized=false;takeoffHoldPending=true;
-    dAccelFilterInitialized=false;holdFrameYawDeg=0;resetRecovery();
+    previousGpsPosUsed=false;dAccelFilterInitialized=false;holdFrameYawDeg=0;resetRecovery();
 }
 void PositionController::reset(PositionControlState& s){begin(s);}
 void PositionController::update(const ControlState& control,const ImuState& imu,
@@ -710,8 +711,10 @@ void PositionController::update(const ControlState& control,const ImuState& imu,
         !state.motionRecoveryPending;
     const bool takeoffStart=takeoffHoldPending&&permitControl&&state.requested;
     if(permitControl)takeoffHoldPending=false;
+    const bool gpsPosUsed=(state.fusionFlags&FusionStatus::GPS_POS_USED)!=0;
     if(!permitControl||!state.requested){
         state.active=false;
+        previousGpsPosUsed=false;
         state.phase=state.requested?PositionPhase::SensorFallback:PositionPhase::Inactive;
         clearControllerOutput(state);
     }else{
@@ -723,6 +726,17 @@ void PositionController::update(const ControlState& control,const ImuState& imu,
                 state.active=true;state.phase=PositionPhase::Hold;state.yawPaused=false;
             }else enterPositionMode(state);
             if(takeoffStart){state.braking=false;state.phase=PositionPhase::Hold;}
+            previousGpsPosUsed=gpsPosUsed;
+        }else{
+            if(gpsPosUsed&&!previousGpsPosUsed&&state.holdTargetValid){
+                const float errorCm=hypotf(state.targetPositionXCm-state.positionXCm,
+                                           state.targetPositionYCm-state.positionYCm);
+                if(!isfinite(errorCm)||errorCm>=NavigationEstimatorConfig::POS_RESUME_MAX_ERROR_M*100.0f){
+                    state.targetPositionXCm=state.positionXCm;
+                    state.targetPositionYCm=state.positionYCm;
+                }
+            }
+            previousGpsPosUsed=gpsPosUsed;
         }
         if(newImu){updatePilotBrakeHold(control,imu,state,dt);updateVelocityController(imu,state,dt);}
     }
