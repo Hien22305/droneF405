@@ -88,6 +88,7 @@ constexpr float BARO_AIRSPEED_MAX_MPS=20;
 constexpr float BARO_PCOEF[5]={0,0,0,0,0};
 // Sensor RH body axes (X forward, Y left, Z up), metres from body origin.
 constexpr float IMU_POSITION_BODY_M[3]={0,0,0};
+constexpr float GPS_POSITION_BODY_M[3]={-0.10f,0.0f,0.03f};
 // Relative laser motion is checked against a short, measurement-free IMU
 // prediction. Absolute Z/range disagreement alone NEVER identifies terrain.
 constexpr float TERRAIN_STEP_M=.12f;

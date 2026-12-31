@@ -19,6 +19,7 @@ namespace AttitudeController
         const PositionControlState& position,
         const PidTuningState& pid,
         FlightControlState& state,
-        EscState& esc
+        EscState& esc,
+        float batteryVoltage = 0.0f
     );
 }

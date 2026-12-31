@@ -4,6 +4,7 @@
 #include "EscDshot.h"
 #include "AttitudeController.h"
 #include "MotorMixer.h"
+#include "NavigationRuntime.h"
 
 namespace
 {
@@ -33,6 +34,30 @@ namespace
     float lastCommandedRoll=0,lastCommandedPitch=0;
     // Applies ONLY across POS/manual mode transitions, not normal flight commands.
     constexpr float XY_HANDOVER_RATE_DPS=120.0f;
+
+    constexpr float YAW_STICK_DEADBAND_DPS = 3.0f;
+    constexpr float YAW_BRAKE_STOP_DPS = 12.0f;
+    constexpr float YAW_ANGLE_KP = 2.5f;
+    constexpr float MAX_YAW_HOLD_RATE_DPS = 90.0f;
+    bool yawHoldInitialized = false;
+    bool yawBraking = false;
+    float yawHoldTargetDeg = 0.0f;
+    uint16_t yawHoldSession = 0;
+
+    constexpr float CELL_NOMINAL_V = 3.80f;
+    constexpr float MIN_VALID_BATTERY_V = 8.5f;
+    constexpr float MAX_VALID_BATTERY_V = 18.0f;
+    constexpr float FOUR_CELL_THRESHOLD_V = 13.1f;
+    constexpr float MIN_BAT_SCALE = 0.88f;
+    constexpr float MAX_BAT_SCALE = 1.18f;
+    uint8_t detectedBatteryCells = 0;
+
+    float wrapAngleDeg(float angleDeg)
+    {
+        while (angleDeg > 180.0f) angleDeg -= 360.0f;
+        while (angleDeg < -180.0f) angleDeg += 360.0f;
+        return angleDeg;
+    }
 
     float previousGyroRollDps = 0.0f;
     float previousGyroPitchDps = 0.0f;
@@ -81,6 +106,10 @@ namespace
         state.active = false;
         previousPositionActive=xyCommandInitialized=xyHandover=false;
         lastCommandedRoll=lastCommandedPitch=0;
+        yawHoldInitialized = false;
+        yawBraking = false;
+        yawHoldTargetDeg = 0.0f;
+        yawHoldSession = 0;
 
         state.targetRollRateDps = 0.0f;
         state.targetPitchRateDps = 0.0f;
@@ -164,12 +193,21 @@ void AttitudeController::update(
     const PositionControlState& position,
     const PidTuningState& pid,
     FlightControlState& state,
-    EscState& esc
+    EscState& esc,
+    float batteryVoltage
 )
 {
     if (!state.initialized)
     {
         begin(state);
+    }
+
+    if ((!altitude.armed || detectedBatteryCells == 0U) &&
+        isfinite(batteryVoltage) &&
+        batteryVoltage >= MIN_VALID_BATTERY_V &&
+        batteryVoltage <= MAX_VALID_BATTERY_V)
+    {
+        detectedBatteryCells = (batteryVoltage >= FOUR_CELL_THRESHOLD_V) ? 4U : 3U;
     }
 
     if (
@@ -252,6 +290,8 @@ void AttitudeController::update(
         state.yawCorrectionUs = 0.0f;
 
         derivativeInitialized = false;
+        yawHoldInitialized = false;
+        yawBraking = false;
 
         EscDshot::setMotorMicroseconds(
             esc,
@@ -300,12 +340,15 @@ void AttitudeController::update(
             : 0.0f;
 
     // =========================================================
-    // 🔥 FAILSAFE: ÉP PHẲNG GÓC THĂNG BẰNG KHI MẤT SÓNG
+    // 🔥 FAILSAFE: GIỮ POSHOLD CHỐNG GIÓ, CHỈ ÉP PHẲNG KHI KHÔNG CÓ POS
     // =========================================================
     if (!radio.linkActive)
     {
-        commandedRollDeg = 0.0f;    // Ép máy bay nằm ngang tuyệt đối (Roll)
-        commandedPitchDeg = 0.0f;   // Ép máy bay nằm ngang tuyệt đối (Pitch)
+        if (!position.active)
+        {
+            commandedRollDeg = 0.0f;
+            commandedPitchDeg = 0.0f;
+        }
         commandedYawRateDps = 0.0f; // Khóa đuôi, cấm xoay (Yaw)
     }
     // =========================================================
@@ -366,12 +409,60 @@ void AttitudeController::update(
         );
 
     // Tay yaw + = CW, ICM yaw + = CCW nên đảo dấu.
-    state.targetYawRateDps =
-        constrain(
+    // Khi thả cần Yaw về giữa, khóa cứng hướng mũi (Yaw Angle Hold) kiểu PX4/DJI.
+    const uint16_t currentSession = NavigationRuntime::output().session;
+    const bool allowYawHold =
+        altitude.pilotControlEnabled &&
+        !(altitude.phase == FlightPhase::ArmedRawThrottle && altitude.rawThrottleUs <= INTEGRATOR_ENABLE_US) &&
+        isfinite(imu.yawDeg);
+    if (!allowYawHold)
+    {
+        yawHoldTargetDeg = isfinite(imu.yawDeg) ? imu.yawDeg : 0.0f;
+        yawHoldInitialized = isfinite(imu.yawDeg);
+        yawBraking = false;
+        yawHoldSession = currentSession;
+        state.targetYawRateDps = 0.0f;
+    }
+    else if (radio.linkActive && fabsf(commandedYawRateDps) > YAW_STICK_DEADBAND_DPS)
+    {
+        state.targetYawRateDps = constrain(
             -commandedYawRateDps,
             -MAX_TARGET_RATE_DPS,
             MAX_TARGET_RATE_DPS
         );
+        yawHoldTargetDeg = imu.yawDeg;
+        yawHoldInitialized = true;
+        yawBraking = true;
+        yawHoldSession = currentSession;
+    }
+    else
+    {
+        if (!yawHoldInitialized || yawHoldSession != currentSession)
+        {
+            yawHoldTargetDeg = imu.yawDeg;
+            yawHoldInitialized = true;
+            yawBraking = false;
+            yawHoldSession = currentSession;
+        }
+        if (yawBraking)
+        {
+            yawHoldTargetDeg = imu.yawDeg;
+            state.targetYawRateDps = 0.0f;
+            if (fabsf(imu.gyroYawDps) <= YAW_BRAKE_STOP_DPS)
+            {
+                yawBraking = false;
+            }
+        }
+        if (!yawBraking)
+        {
+            const float yawErrorDeg = wrapAngleDeg(yawHoldTargetDeg - imu.yawDeg);
+            state.targetYawRateDps = constrain(
+                YAW_ANGLE_KP * yawErrorDeg,
+                -MAX_YAW_HOLD_RATE_DPS,
+                MAX_YAW_HOLD_RATE_DPS
+            );
+        }
+    }
 
     // Vòng rate trong.
     state.rollRateError =
@@ -479,22 +570,24 @@ void AttitudeController::update(
         );
     }
 
+    float batScale = 1.0f;
+    if (detectedBatteryCells >= 3U &&
+        isfinite(batteryVoltage) &&
+        batteryVoltage >= MIN_VALID_BATTERY_V &&
+        batteryVoltage <= MAX_VALID_BATTERY_V)
+    {
+        const float nominalV = static_cast<float>(detectedBatteryCells) * CELL_NOMINAL_V;
+        batScale = constrain(nominalV / batteryVoltage, MIN_BAT_SCALE, MAX_BAT_SCALE);
+    }
+
     state.rollCorrectionUs =
-        pid.rollRateKp *
-        state.rollRateError +
-        state.rollIntegral +
-        filteredDRoll;
+        (pid.rollRateKp * state.rollRateError + state.rollIntegral + filteredDRoll) * batScale;
 
     state.pitchCorrectionUs =
-        pid.pitchRateKp *
-        state.pitchRateError +
-        state.pitchIntegral +
-        filteredDPitch;
+        (pid.pitchRateKp * state.pitchRateError + state.pitchIntegral + filteredDPitch) * batScale;
 
     state.yawCorrectionUs =
-        pid.yawRateKp *
-        state.yawRateError +
-        state.yawIntegral;
+        (pid.yawRateKp * state.yawRateError + state.yawIntegral) * batScale;
 
     state.rollCorrectionUs =
         constrain(

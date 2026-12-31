@@ -75,7 +75,8 @@ void AppTasks::runFlightCycle(){
     const uint32_t predictorDoneUs=micros();
     FlightManager::update(s.control,s.radio,s.imu,s.mtf,s.barometer,s.altitude);
     PositionController::update(s.control,s.imu,s.altitude,s.position);
-    AttitudeController::update(s.control,s.radio,s.imu,s.altitude,s.position,s.pidTuning,s.flight,s.esc);
+    AttitudeController::update(s.control,s.radio,s.imu,s.altitude,s.position,s.pidTuning,s.flight,s.esc,
+        s.power.healthy?s.power.batteryVoltage:0.0f);
     EscDshot::updateOutput(s.esc);
     AppTasks::publishFlight(s);
     const uint32_t cost=micros()-start;

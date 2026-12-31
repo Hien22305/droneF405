@@ -264,30 +264,38 @@ using namespace AltitudeControlConfig;
         // 🔥 TỰ ĐỘNG HỌC GA NỀN (ADAPTIVE HOVER)
         // ========================================================
         // Nếu phi công thả tay ga VÀ máy bay không bị rơi/vọt lố (Vz < 15cm/s)
+        const float maxLearnVzCms = state.laserAltitudeAidHealthy ? 8.0f : 12.0f;
+        const float maxLearnPosErrCm = state.laserAltitudeAidHealthy ? 5.0f : 15.0f;
         if (
             !state.altitudeBraking && !state.autoLandingActive &&
+            state.estimatorReady && !state.altitudeDegraded &&
             fabsf(pilotVelocity) < 0.5f &&
-            fabsf(state.verticalVelocityCms) < 8.0f &&
-            fabsf(state.targetAltitudeCm - state.altitudeEstimateCm) < 5.0f &&
+            fabsf(state.verticalVelocityCms) < maxLearnVzCms &&
+            fabsf(state.targetAltitudeCm - state.altitudeEstimateCm) < maxLearnPosErrCm &&
             fabsf(imu.rollDeg) < 5.0f && fabsf(imu.pitchDeg) < 5.0f &&
             fabsf(imu.gyroRollDps) < 10.0f && fabsf(imu.gyroPitchDps) < 10.0f &&
             state.baseThrottleUs > RAW_THROTTLE_MIN_US + 20.0f &&
-            state.baseThrottleUs < RAW_THROTTLE_MAX_US - 20.0f &&
-            state.laserAltitudeAidHealthy
+            state.baseThrottleUs < RAW_THROTTLE_MAX_US - 20.0f
         )
         {
-            // Tự động kéo Hover Base dần dần bám sát vào mức ga thực tế (Base Throttle).
-            // Dùng 0.999 và 0.001 để học từ từ, triệt tiêu việc phụ thuộc vào khâu I.
-            // Learn level-equivalent hover power, excluding tilt boost.
-            // A 2 s time constant is independent of the IMU update rate.
+            // Learn level-equivalent hover power, excluding tilt boost, and
+            // drain the corresponding steady-state trim from I bumplessly.
             const float levelHoverCandidateUs =
                 1000.0f + (state.baseThrottleUs - 1000.0f) / tiltFactor;
-            const float hoverAlpha = dt / (2.0f + dt);
-            state.hoverThrottleUs += hoverAlpha *
-                (levelHoverCandidateUs - state.hoverThrottleUs);
-            
-            // Giới hạn an toàn, tránh việc học nhầm ga quá cao hoặc quá thấp
-            state.hoverThrottleUs = constrain(state.hoverThrottleUs, 1200.0f, 1800.0f);
+            const float learnTauS = state.laserAltitudeAidHealthy ? 2.0f : 6.0f;
+            const float hoverAlpha = dt / (learnTauS + dt);
+            const float prevHoverUs = state.hoverThrottleUs;
+            state.hoverThrottleUs = constrain(
+                prevHoverUs + hoverAlpha * (levelHoverCandidateUs - prevHoverUs),
+                1200.0f,
+                1800.0f
+            );
+            const float appliedHoverDeltaUs = state.hoverThrottleUs - prevHoverUs;
+            state.velocityIntegralUs = constrain(
+                state.velocityIntegralUs - appliedHoverDeltaUs * tiltFactor,
+                -Z_I_LIMIT_US,
+                Z_I_LIMIT_US
+            );
         }
     }
 }
