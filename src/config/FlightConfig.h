@@ -141,7 +141,7 @@ namespace CalibrationConfig {
     static_assert(FLOW_INTEGRATION_WINDOW_US>0,"Flow measurement window must be positive");
     constexpr uint32_t GYRO_HISTORY_SIZE = 64U; // 128ms at500Hz; covers receipt-45ms through receipt-24ms
 constexpr float ROLL_MOUNT_OFFSET_DEG=-1.0f,PITCH_MOUNT_OFFSET_DEG=.3f;
-constexpr float GYRO_LPF_HZ=90,ACC_LPF_HZ=20;
+constexpr float GYRO_LPF_HZ=85,ACC_LPF_HZ=25;
 constexpr float GYRO_CAL_STD_FLOOR_RAD_S=.001f;
 }
 

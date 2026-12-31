@@ -5,6 +5,7 @@
 #include "AttitudeController.h"
 #include "MotorMixer.h"
 #include "NavigationRuntime.h"
+#include "BiquadFilter.h"
 
 namespace
 {
@@ -64,40 +65,10 @@ namespace
 
     float filteredDRoll = 0.0f;
     float filteredDPitch = 0.0f;
+    BiquadLpf dRollBiquad;
+    BiquadLpf dPitchBiquad;
 
     bool derivativeInitialized = false;
-
-    float applyPt1(
-        float input,
-        float& output,
-        float cutoffHz,
-        float dt
-    )
-    {
-        const float rc =
-            1.0f /
-            (
-                2.0f *
-                PI *
-                cutoffHz
-            );
-
-        const float alpha =
-            dt /
-            (
-                rc +
-                dt
-            );
-
-        output +=
-            alpha *
-            (
-                input -
-                output
-            );
-
-        return output;
-    }
 
     void clearPidState(
         FlightControlState& state
@@ -132,6 +103,10 @@ namespace
 
         filteredDRoll = 0.0f;
         filteredDPitch = 0.0f;
+        dRollBiquad.configure(DTERM_LPF_HZ, 1.0f / NOMINAL_DT_S);
+        dPitchBiquad.configure(DTERM_LPF_HZ, 1.0f / NOMINAL_DT_S);
+        dRollBiquad.clear();
+        dPitchBiquad.clear();
 
         derivativeInitialized = false;
     }
@@ -531,6 +506,10 @@ void AttitudeController::update(
 
         filteredDRoll = 0.0f;
         filteredDPitch = 0.0f;
+        dRollBiquad.configure(DTERM_LPF_HZ, 1.0f / NOMINAL_DT_S);
+        dPitchBiquad.configure(DTERM_LPF_HZ, 1.0f / NOMINAL_DT_S);
+        dRollBiquad.reset(0.0f);
+        dPitchBiquad.reset(0.0f);
 
         derivativeInitialized = true;
     }
@@ -555,19 +534,8 @@ void AttitudeController::update(
         previousGyroRollDps = imu.gyroRollDps;
         previousGyroPitchDps = imu.gyroPitchDps;
 
-        applyPt1(
-            dRollRaw,
-            filteredDRoll,
-            DTERM_LPF_HZ,
-            dt
-        );
-
-        applyPt1(
-            dPitchRaw,
-            filteredDPitch,
-            DTERM_LPF_HZ,
-            dt
-        );
+        filteredDRoll = dRollBiquad.apply(dRollRaw);
+        filteredDPitch = dPitchBiquad.apply(dPitchRaw);
     }
 
     float batScale = 1.0f;

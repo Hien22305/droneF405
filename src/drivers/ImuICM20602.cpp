@@ -5,6 +5,7 @@
 #include "FlightConfig.h"
 #include "ImuICM20602.h"
 #include "NavigationEstimator.h"
+#include "BiquadFilter.h"
 
 namespace
 {
@@ -46,9 +47,10 @@ namespace
     float rollMountOffsetDeg=CalibrationConfig::ROLL_MOUNT_OFFSET_DEG;
     float pitchMountOffsetDeg=CalibrationConfig::PITCH_MOUNT_OFFSET_DEG;
 
-    // Lọc PT1 tần số thấp* 
+    // Lọc Biquad Butterworth bậc 2 (500 Hz)
     constexpr float GYRO_LPF_HZ=CalibrationConfig::GYRO_LPF_HZ;
     constexpr float ACC_LPF_HZ=CalibrationConfig::ACC_LPF_HZ;
+    constexpr float IMU_SAMPLE_RATE_HZ = 500.0f;
 
     constexpr float NOMINAL_DT_S    = 0.002f;
     constexpr float MAX_VALID_DT_S = 0.010f;
@@ -61,7 +63,9 @@ namespace
 
     float accelMagnitudeOffsetG = 0.0f;
 
-    // Biến lưu kết quả lọc PT1
+    // Bộ lọc Biquad bậc 2 cho Accel & Gyro
+    BiquadLpf accelFilterX, accelFilterY, accelFilterZ;
+    BiquadLpf gyroFilterX, gyroFilterY, gyroFilterZ;
     float filteredAx = 0.0f;
     float filteredAy = 0.0f;
     float filteredAz = 1.0f;
@@ -74,18 +78,14 @@ namespace
 
     uint32_t lastLoopUs = 0;
 
-
-    float applyPt1(
-        float input,
-        float& output,
-        float cutoffHz,
-        float dt
-    )
+    void configureSoftwareFilters()
     {
-        const float rc = 1.0f / (2.0f * PI * cutoffHz);
-        const float alpha = dt / (rc + dt);
-        output += alpha * (input - output);
-        return output;
+        accelFilterX.configure(ACC_LPF_HZ, IMU_SAMPLE_RATE_HZ);
+        accelFilterY.configure(ACC_LPF_HZ, IMU_SAMPLE_RATE_HZ);
+        accelFilterZ.configure(ACC_LPF_HZ, IMU_SAMPLE_RATE_HZ);
+        gyroFilterX.configure(GYRO_LPF_HZ, IMU_SAMPLE_RATE_HZ);
+        gyroFilterY.configure(GYRO_LPF_HZ, IMU_SAMPLE_RATE_HZ);
+        gyroFilterZ.configure(GYRO_LPF_HZ, IMU_SAMPLE_RATE_HZ);
     }
 
     bool ioHealthy=true;
@@ -168,8 +168,8 @@ namespace
         writeReg(REG_PWR_MGMT_2, 0x00);
         writeReg(REG_I2C_IF, 0x40);
 
-        // Gyro DLPF ~41 Hz
-        writeReg(REG_CONFIG, 0x03);
+        // Gyro hardware DLPF 176 Hz (1 kHz base rate, ~1.0 ms delay vs 5.9 ms at 41 Hz)
+        writeReg(REG_CONFIG, 0x01);
 
         // 1 kHz / (1 + 1) = 500 Hz
         writeReg(REG_SMPLRT_DIV, 0x01);
@@ -180,8 +180,10 @@ namespace
         // Accel ±8 g
         writeReg(REG_ACCEL_CONFIG, 0x10);
 
-        // Accel DLPF ~44.8 Hz
-        writeReg(REG_ACCEL_CONFIG2, 0x03);
+        // Accel hardware DLPF 99 Hz (1 kHz base rate, anti-alias before 25 Hz Biquad)
+        writeReg(REG_ACCEL_CONFIG2, 0x02);
+
+        configureSoftwareFilters();
 
         delay(100);
         return true;
@@ -197,6 +199,9 @@ namespace
         filteredGy = 0.0f;
         filteredGz = 0.0f;
 
+        configureSoftwareFilters();
+        accelFilterX.clear(); accelFilterY.clear(); accelFilterZ.clear();
+        gyroFilterX.clear(); gyroFilterY.clear(); gyroFilterZ.clear();
         filtersInitialized=false;sampleHealthy=false;latest=ImuICM20602::RawSample{};
     }
 
@@ -231,9 +236,8 @@ namespace
         const int64_t squares[3]={squareGX,squareGY,squareGZ};
         for(unsigned axis=0;axis<3;++axis){
             const float variance=fmaxf(0,float(squares[axis])/SAMPLE_COUNT-mean[axis]*mean[axis]);
-            // Raw calibration is sampled at500Hz with the configured41Hz DLPF.
-            // Account conservatively for correlated samples; not an Allan model.
-            const float effectiveSamples=SAMPLE_COUNT*(2.0f*41.0f/500.0f);
+            // Raw calibration is sampled at 500 Hz with the configured 176 Hz DLPF.
+            const float effectiveSamples=SAMPLE_COUNT*fminf(1.0f,2.0f*176.0f/500.0f);
             calibrationStdRadS[axis]=fmaxf(CalibrationConfig::GYRO_CAL_STD_FLOOR_RAD_S,
                 sqrtf(variance/effectiveSamples)/GYRO_SCALE*PI/180);
         }
@@ -383,19 +387,22 @@ void ImuICM20602::update(ImuState& state, bool scheduled)
 
     if (!filtersInitialized)
     {
+        configureSoftwareFilters();
+        accelFilterX.reset(ax); accelFilterY.reset(ay); accelFilterZ.reset(az);
+        gyroFilterX.reset(gx); gyroFilterY.reset(gy); gyroFilterZ.reset(gz);
         filteredAx = ax; filteredAy = ay; filteredAz = az;
         filteredGx = gx; filteredGy = gy; filteredGz = gz;
         filtersInitialized = true;
     }
     else
     {
-        applyPt1(ax, filteredAx, ACC_LPF_HZ, dt);
-        applyPt1(ay, filteredAy, ACC_LPF_HZ, dt);
-        applyPt1(az, filteredAz, ACC_LPF_HZ, dt);
+        filteredAx = accelFilterX.apply(ax);
+        filteredAy = accelFilterY.apply(ay);
+        filteredAz = accelFilterZ.apply(az);
 
-        applyPt1(gx, filteredGx, GYRO_LPF_HZ, dt);
-        applyPt1(gy, filteredGy, GYRO_LPF_HZ, dt);
-        applyPt1(gz, filteredGz, GYRO_LPF_HZ, dt);
+        filteredGx = gyroFilterX.apply(gx);
+        filteredGy = gyroFilterY.apply(gy);
+        filteredGz = gyroFilterZ.apply(gz);
     }
 
     // Acquisition only. NavigationEstimator is the sole attitude estimator.

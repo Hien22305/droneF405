@@ -43,13 +43,25 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
     constexpr float MAX_PILOT_VELOCITY_CMS = ControlConfig::CONTROL_SPEED_LIMIT_CMS;
     constexpr float PILOT_STICK_DEADBAND_CMS = 3.0f;
 
-    // Vector slew limits, independent of IMU/control frequency. At rest,
-    // full stick reaches a 50 cm/s setpoint in 0.5 s. Braking uses its own
-    // faster limit. These limit SETPOINT acceleration, not physical thrust.
+    // 2D jerk-limited S-curve trajectory + physical acceleration feed-forward (PX4/Ardu style).
     constexpr float PILOT_TARGET_ACCELERATION_CMS2 = 150.0f;
-    constexpr float BRAKE_TARGET_ACCELERATION_CMS2 = 300.0f;
-    constexpr float HOLD_TARGET_ACCELERATION_CMS2 = 100.0f;
+    constexpr float PILOT_TARGET_JERK_CMS3 = 1800.0f;
+    constexpr float BRAKE_BASE_ACCELERATION_CMS2 = 600.0f; // * K_BRAKE_XY (0.50 -> 300 cm/s^2)
+    constexpr float BRAKE_TARGET_JERK_CMS3 = 2500.0f;
+    constexpr float HOLD_TARGET_ACCELERATION_CMS2 = 150.0f;
+    constexpr float ACCEL_FF_GAIN = 0.90f;
+    constexpr float GRAVITY_CMS2 = 980.665f;
+    constexpr float MAX_FF_ANGLE_DEG = 25.0f;
+    constexpr float BRAKE_ANCHOR_CAPTURE_SP_CMS = 20.0f;
+    constexpr float BRAKE_ANCHOR_LEAD_S = 0.06f;
+    constexpr float BRAKE_MAX_SETTLE_TIME_S = 1.0f;
+
     static bool velocityTargetInitialized = false;
+    static bool brakeAnchorLocked = false;
+    static float trajVelXCms = 0.0f;
+    static float trajVelYCms = 0.0f;
+    static float trajAccXCms2 = 0.0f;
+    static float trajAccYCms2 = 0.0f;
 
     // Runtime-tuneable Position Hold controller gains.
     // Giá trị mặc định trùng với bộ gain đang dùng trước khi thêm web tuning.
@@ -79,7 +91,6 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
     constexpr float VELOCITY_I_LIMIT_DEG = ControlConfig::CONTROL_I_LIMIT_DEG;
 
     constexpr float BRAKE_COMPLETE_SPEED_CMS = 5.0f;
-    constexpr float BRAKE_COMPLETE_TIME_S = 0.15f;
 
     constexpr float NOMINAL_CONTROL_DT_S = 0.002f;
     constexpr float MIN_CONTROL_DT_S = 0.001f;
@@ -88,6 +99,11 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
     void clearControllerOutput(PositionControlState& state)
     {
         velocityTargetInitialized = false;
+        brakeAnchorLocked = false;
+        trajVelXCms = 0.0f;
+        trajVelYCms = 0.0f;
+        trajAccXCms2 = 0.0f;
+        trajAccYCms2 = 0.0f;
         state.targetVelocityXCms = 0.0f;
         state.targetVelocityYCms = 0.0f;
         state.targetVelocityXSmoothedCms = 0.0f;
@@ -101,8 +117,8 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
         state.lowSpeedTimeS = 0.0f;
 
         dAccelFilterInitialized = false;
-    dAccelFilterXCms2 = 0.0f;
-    dAccelFilterYCms2 = 0.0f;
+        dAccelFilterXCms2 = 0.0f;
+        dAccelFilterYCms2 = 0.0f;
     }
     float wrapAngleDeg(float angleDeg)
     {
@@ -165,7 +181,27 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
             state.velocityXCms * state.velocityXCms +
             state.velocityYCms * state.velocityYCms
         ) > BRAKE_COMPLETE_SPEED_CMS;
-        velocityTargetInitialized = false;
+        brakeAnchorLocked = false;
+        trajVelXCms = state.velocityXCms;
+        trajVelYCms = state.velocityYCms;
+        if (state.braking)
+        {
+            const float spd = sqrtf(trajVelXCms * trajVelXCms + trajVelYCms * trajVelYCms);
+            if (spd > MAX_BRAKE_VELOCITY_CMS)
+            {
+                const float sc = MAX_BRAKE_VELOCITY_CMS / spd;
+                trajVelXCms *= sc;
+                trajVelYCms *= sc;
+            }
+        }
+        else
+        {
+            trajVelXCms = 0.0f;
+            trajVelYCms = 0.0f;
+        }
+        trajAccXCms2 = 0.0f;
+        trajAccYCms2 = 0.0f;
+        velocityTargetInitialized = true;
         state.stickWasActive = false;
         state.velocityIntegralXDeg = 0.0f;
         state.velocityIntegralYDeg = 0.0f;
@@ -205,62 +241,74 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
             yCms *= scale;
         }
     }
-    void smoothVelocityTarget(PositionControlState& state, float dt)
+    void stepJerkLimitedVelocity2D(
+        float& vx,
+        float& vy,
+        float& ax,
+        float& ay,
+        float targetVx,
+        float targetVy,
+        float maxAccCms2,
+        float maxJerkCms3,
+        float maxSpeedCms,
+        float dt
+    )
     {
-        const float maximumCms =
-            (state.phase == PositionPhase::Pilot) ? MAX_PILOT_VELOCITY_CMS :
-            (state.phase == PositionPhase::Brake) ? MAX_BRAKE_VELOCITY_CMS :
-                                                   MAX_HOLD_VELOCITY_CMS;
+        const float dvX = targetVx - vx;
+        const float dvY = targetVy - vy;
+        const float dvMag = velocityVectorMagnitude(dvX, dvY);
 
-        // Both telemetry targets and the actual PID setpoint use a vector
-        // speed limit. Diagonal commands do not exceed the configured speed.
-        limitVelocityVector(
-            state.targetVelocityXCms, state.targetVelocityYCms, maximumCms
-        );
-
-        if (!velocityTargetInitialized)
+        float desAx = 0.0f;
+        float desAy = 0.0f;
+        if (dvMag > 0.2f)
         {
-            // Start from measured motion on mode entry/recovery. Never
-            // assume a moving vehicle is stationary when enabling POS.
-            state.targetVelocityXSmoothedCms = state.velocityXCms;
-            state.targetVelocityYSmoothedCms = state.velocityYCms;
-            limitVelocityVector(
-                state.targetVelocityXSmoothedCms,
-                state.targetVelocityYSmoothedCms,
-                maximumCms
-            );
-            velocityTargetInitialized = true;
+            const float accMag = fminf(maxAccCms2, sqrtf(2.0f * maxJerkCms3 * dvMag));
+            desAx = (dvX / dvMag) * accMag;
+            desAy = (dvY / dvMag) * accMag;
         }
 
-        const float accelerationLimitCms2 =
-            (state.phase == PositionPhase::Pilot) ? PILOT_TARGET_ACCELERATION_CMS2 :
-            (state.phase == PositionPhase::Brake) ? BRAKE_TARGET_ACCELERATION_CMS2 :
-                                                   HOLD_TARGET_ACCELERATION_CMS2;
-        const float deltaX =
-            state.targetVelocityXCms - state.targetVelocityXSmoothedCms;
-        const float deltaY =
-            state.targetVelocityYCms - state.targetVelocityYSmoothedCms;
-        const float deltaSpeedCms = velocityVectorMagnitude(deltaX, deltaY);
-        const float maximumStepCms = accelerationLimitCms2 * dt;
+        float daX = desAx - ax;
+        float daY = desAy - ay;
+        limitVelocityVector(daX, daY, maxJerkCms3 * dt);
+        ax += daX;
+        ay += daY;
+        limitVelocityVector(ax, ay, maxAccCms2);
 
-        if (deltaSpeedCms > maximumStepCms && deltaSpeedCms > 0.0f)
+        const float nextVx = vx + ax * dt;
+        const float nextVy = vy + ay * dt;
+        const bool stoppingToZero = (targetVx == 0.0f && targetVy == 0.0f);
+        if (stoppingToZero && (dvMag <= 0.5f || (nextVx * vx + nextVy * vy) <= 0.0f))
         {
-            const float scale = maximumStepCms / deltaSpeedCms;
-            state.targetVelocityXSmoothedCms += deltaX * scale;
-            state.targetVelocityYSmoothedCms += deltaY * scale;
+            vx = 0.0f;
+            vy = 0.0f;
+            ax = 0.0f;
+            ay = 0.0f;
+        }
+        else if (!stoppingToZero && dvMag <= 0.5f && velocityVectorMagnitude(ax, ay) <= maxJerkCms3 * dt)
+        {
+            vx = targetVx;
+            vy = targetVy;
+            ax = 0.0f;
+            ay = 0.0f;
         }
         else
         {
-            state.targetVelocityXSmoothedCms = state.targetVelocityXCms;
-            state.targetVelocityYSmoothedCms = state.targetVelocityYCms;
+            vx = nextVx;
+            vy = nextVy;
+            limitVelocityVector(vx, vy, maxSpeedCms);
         }
-
-        // Also handles floating-point roundoff at the speed boundary.
-        limitVelocityVector(
-            state.targetVelocityXSmoothedCms,
-            state.targetVelocityYSmoothedCms,
-            maximumCms
-        );
+    }
+    void initializeTrajectoryFromMotion(const PositionControlState& state, float maximumCms)
+    {
+        if (!velocityTargetInitialized)
+        {
+            trajVelXCms = state.velocityXCms;
+            trajVelYCms = state.velocityYCms;
+            limitVelocityVector(trajVelXCms, trajVelYCms, maximumCms);
+            trajAccXCms2 = 0.0f;
+            trajAccYCms2 = 0.0f;
+            velocityTargetInitialized = true;
+        }
     }
     float pilotInputToVelocity(float inputDeg)
     {
@@ -325,105 +373,150 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
         if (anyStickActive)
         {
             // =========================================================
-            // PHASE 1: PILOT VELOCITY CONTROL
+            // PHASE 1: PILOT VELOCITY CONTROL (JERK-LIMITED + FF)
             // =========================================================
-            // The stick requests body-frame velocity. Both body axes use
-            // velocity feedback, including the axis with a centered stick.
-            //
-            // The position target must NEVER be integrated from pilot
-            // velocity. Pilot velocity is a command, not the vehicle's
-            // measured motion. Current position is estimated independently
-            // from IMU + MTF and is used only for the hold reference.
-            //
-            // While the pilot is moving the vehicle, keep the hold target
-            // coincident with the ESTIMATED current position. This prevents
-            // a virtual target from running ahead of the real vehicle.
-            // The final hold point is captured once braking has completed.
             state.phase = PositionPhase::Pilot;
             state.braking = false;
             state.stickWasActive = true;
             state.lowSpeedTimeS = 0.0f;
+            brakeAnchorLocked = false;
 
-            // Target position follows the actual estimated position during
-            // pilot control. It is NOT integrated from pilotVelocity.
+            initializeTrajectoryFromMotion(state, MAX_PILOT_VELOCITY_CMS);
+
             state.targetPositionXCm = state.positionXCm;
             state.targetPositionYCm = state.positionYCm;
 
-            // This request now drives the velocity PID through the vector
-            // acceleration limiter below; it is no longer telemetry-only.
             state.targetVelocityXCms = pilotVelocityX;
             state.targetVelocityYCms = pilotVelocityY;
+            limitVelocityVector(
+                state.targetVelocityXCms, state.targetVelocityYCms, MAX_PILOT_VELOCITY_CMS
+            );
+
+            stepJerkLimitedVelocity2D(
+                trajVelXCms,
+                trajVelYCms,
+                trajAccXCms2,
+                trajAccYCms2,
+                state.targetVelocityXCms,
+                state.targetVelocityYCms,
+                PILOT_TARGET_ACCELERATION_CMS2,
+                PILOT_TARGET_JERK_CMS3,
+                MAX_PILOT_VELOCITY_CMS,
+                dt
+            );
+            state.targetVelocityXSmoothedCms = trajVelXCms;
+            state.targetVelocityYSmoothedCms = trajVelYCms;
         }
         else
         {
             // =========================================================
-            // PHASE 2: RELEASE / BRAKE
+            // PHASE 2: RELEASE / S-CURVE BRAKE + VIRTUAL ANCHOR CAPTURE
             // =========================================================
-            // Release starts braking. Position feedback is not applied in
-            // this phase; the final hold point is captured at the stop.
             if (state.stickWasActive)
             {
                 state.braking = true;
                 state.stickWasActive = false;
                 state.lowSpeedTimeS = 0.0f; // retain learned wind trim through release
+                brakeAnchorLocked = false;
+                trajVelXCms = state.velocityXCms;
+                trajVelYCms = state.velocityYCms;
+                limitVelocityVector(trajVelXCms, trajVelYCms, MAX_BRAKE_VELOCITY_CMS);
+                trajAccXCms2 = 0.0f;
+                trajAccYCms2 = 0.0f;
+                velocityTargetInitialized = true;
             }
 
             if (state.braking)
             {
                 state.phase = PositionPhase::Brake;
+                initializeTrajectoryFromMotion(state, MAX_BRAKE_VELOCITY_CMS);
 
-                state.targetVelocityXCms = constrain(
-                    -positionTuningRuntime.K_BRAKE_XY * state.velocityXCms,
-                    -MAX_BRAKE_VELOCITY_CMS,
-                    MAX_BRAKE_VELOCITY_CMS
+                const float brakeAccelCms2 = constrain(
+                    BRAKE_BASE_ACCELERATION_CMS2 * positionTuningRuntime.K_BRAKE_XY,
+                    150.0f,
+                    450.0f
                 );
 
-                state.targetVelocityYCms = constrain(
-                    -positionTuningRuntime.K_BRAKE_XY * state.velocityYCms,
-                    -MAX_BRAKE_VELOCITY_CMS,
-                    MAX_BRAKE_VELOCITY_CMS
+                stepJerkLimitedVelocity2D(
+                    trajVelXCms,
+                    trajVelYCms,
+                    trajAccXCms2,
+                    trajAccYCms2,
+                    0.0f,
+                    0.0f,
+                    brakeAccelCms2,
+                    BRAKE_TARGET_JERK_CMS3,
+                    MAX_BRAKE_VELOCITY_CMS,
+                    dt
                 );
 
-                const float speedCms = sqrtf(
-                    state.velocityXCms * state.velocityXCms +
-                    state.velocityYCms * state.velocityYCms
+                const float trajSpeedCms = velocityVectorMagnitude(trajVelXCms, trajVelYCms);
+                const float measuredSpeedCms = velocityVectorMagnitude(
+                    state.velocityXCms, state.velocityYCms
+                );
+                const float captureSpeedCms = fmaxf(
+                    25.0f,
+                    fminf(35.0f, 1.5f * NavigationRuntime::output().velocitySigma * 100.0f)
                 );
 
-                // Do not enter Hold while the smoothed request still calls
-                // for substantial movement, even if measured speed is low.
-                const float targetSpeedCms = velocityVectorMagnitude(
-                    state.targetVelocityXSmoothedCms,
-                    state.targetVelocityYSmoothedCms
-                );
+                if (!brakeAnchorLocked)
+                {
+                    if (trajSpeedCms <= BRAKE_ANCHOR_CAPTURE_SP_CMS &&
+                        measuredSpeedCms <= captureSpeedCms)
+                    {
+                        state.targetPositionXCm =
+                            state.positionXCm + BRAKE_ANCHOR_LEAD_S * state.velocityXCms;
+                        state.targetPositionYCm =
+                            state.positionYCm + BRAKE_ANCHOR_LEAD_S * state.velocityYCms;
+                        brakeAnchorLocked = true;
+                    }
+                    else
+                    {
+                        state.targetPositionXCm = state.positionXCm;
+                        state.targetPositionYCm = state.positionYCm;
+                    }
+                }
 
-                if (
-                    speedCms < fmaxf(BRAKE_COMPLETE_SPEED_CMS,
-                        fminf(15.0f,NavigationRuntime::output().velocitySigma*100.0f)) &&
-                    targetSpeedCms < BRAKE_COMPLETE_SPEED_CMS
-                )
+                float posVelX = 0.0f;
+                float posVelY = 0.0f;
+                if (brakeAnchorLocked)
+                {
+                    posVelX = positionErrorToVelocity(state.targetPositionXCm - state.positionXCm);
+                    posVelY = positionErrorToVelocity(state.targetPositionYCm - state.positionYCm);
+                    limitVelocityVector(posVelX, posVelY, MAX_HOLD_VELOCITY_CMS);
+                }
+
+                state.targetVelocityXCms = trajVelXCms + posVelX;
+                state.targetVelocityYCms = trajVelYCms + posVelY;
+                limitVelocityVector(
+                    state.targetVelocityXCms, state.targetVelocityYCms, MAX_BRAKE_VELOCITY_CMS
+                );
+                state.targetVelocityXSmoothedCms = state.targetVelocityXCms;
+                state.targetVelocityYSmoothedCms = state.targetVelocityYCms;
+
+                if (trajSpeedCms == 0.0f)
                 {
                     state.lowSpeedTimeS += dt;
+                    if (brakeAnchorLocked || state.lowSpeedTimeS >= BRAKE_MAX_SETTLE_TIME_S)
+                    {
+                        if (!brakeAnchorLocked)
+                        {
+                            state.targetPositionXCm = state.positionXCm;
+                            state.targetPositionYCm = state.positionYCm;
+                            brakeAnchorLocked = true;
+                        }
+                        state.braking = false;
+                        state.phase = PositionPhase::Hold;
+                        state.lowSpeedTimeS = 0.0f;
+                        trajVelXCms = state.targetVelocityXSmoothedCms;
+                        trajVelYCms = state.targetVelocityYSmoothedCms;
+                        trajAccXCms2 = 0.0f;
+                        trajAccYCms2 = 0.0f;
+                    }
                 }
                 else
                 {
                     state.lowSpeedTimeS = 0.0f;
-                }
-
-                if (state.lowSpeedTimeS >= BRAKE_COMPLETE_TIME_S)
-                {
-                    // Capture ONCE at the end of braking. Keeping the old
-                    // release point would command a return after stopping.
-                    state.targetPositionXCm = state.positionXCm;
-                    state.targetPositionYCm = state.positionYCm;
-                    state.braking = false;
-                    state.phase = PositionPhase::Hold;
-                    state.lowSpeedTimeS = 0.0f;
-                    state.targetVelocityXCms = positionErrorToVelocity(
-                        state.targetPositionXCm - state.positionXCm
-                    );
-                    state.targetVelocityYCms = positionErrorToVelocity(
-                        state.targetPositionYCm - state.positionYCm
-                    );
                 }
             }
             else
@@ -431,20 +524,41 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
                 // =========================================================
                 // PHASE 3: HOLD
                 // =========================================================
-                // The captured target stays fixed until the next maneuver.
                 state.phase = PositionPhase::Hold;
+                initializeTrajectoryFromMotion(state, MAX_HOLD_VELOCITY_CMS);
+                trajAccXCms2 = 0.0f;
+                trajAccYCms2 = 0.0f;
 
                 state.targetVelocityXCms = positionErrorToVelocity(
                     state.targetPositionXCm - state.positionXCm
                 );
-
                 state.targetVelocityYCms = positionErrorToVelocity(
                     state.targetPositionYCm - state.positionYCm
                 );
+                limitVelocityVector(
+                    state.targetVelocityXCms, state.targetVelocityYCms, MAX_HOLD_VELOCITY_CMS
+                );
+
+                const float deltaX = state.targetVelocityXCms - trajVelXCms;
+                const float deltaY = state.targetVelocityYCms - trajVelYCms;
+                const float deltaSpeed = velocityVectorMagnitude(deltaX, deltaY);
+                const float maxStep = HOLD_TARGET_ACCELERATION_CMS2 * dt;
+                if (deltaSpeed > maxStep && deltaSpeed > 0.0f)
+                {
+                    const float scale = maxStep / deltaSpeed;
+                    trajVelXCms += deltaX * scale;
+                    trajVelYCms += deltaY * scale;
+                }
+                else
+                {
+                    trajVelXCms = state.targetVelocityXCms;
+                    trajVelYCms = state.targetVelocityYCms;
+                }
+                limitVelocityVector(trajVelXCms, trajVelYCms, MAX_HOLD_VELOCITY_CMS);
+                state.targetVelocityXSmoothedCms = trajVelXCms;
+                state.targetVelocityYSmoothedCms = trajVelYCms;
             }
         }
-
-        smoothVelocityTarget(state, dt);
     }
     void updateVelocityController(
         const ImuState& imu,
@@ -515,6 +629,15 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
                 D_ACCEL_LPF_ALPHA * dAccelYCms2;
         }
 
+        const float ffAngleXDeg = isfinite(trajAccXCms2)
+            ? constrain(atanf((ACCEL_FF_GAIN * trajAccXCms2) / GRAVITY_CMS2) * (180.0f / PI),
+                        -MAX_FF_ANGLE_DEG, MAX_FF_ANGLE_DEG)
+            : 0.0f;
+        const float ffAngleYDeg = isfinite(trajAccYCms2)
+            ? constrain(atanf((ACCEL_FF_GAIN * trajAccYCms2) / GRAVITY_CMS2) * (180.0f / PI),
+                        -MAX_FF_ANGLE_DEG, MAX_FF_ANGLE_DEG)
+            : 0.0f;
+
         const float integralLimit=VELOCITY_I_LIMIT_DEG;
         const bool allowIntegral =
             state.phase == PositionPhase::Hold || state.phase == PositionPhase::Brake ||
@@ -529,9 +652,9 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
             // maxAngle/sqrt(2) stays inside either body-axis angle limit.
             const float kp=state.phase==PositionPhase::Pilot?
                 positionTuningRuntime.Kp_Pilot_Vel_XY:positionTuningRuntime.Kp_Vel_XY;
-            const float ux=kp*state.velocityErrorXCms+state.velocityIntegralXDeg+
+            const float ux=ffAngleXDeg+kp*state.velocityErrorXCms+state.velocityIntegralXDeg+
                 positionTuningRuntime.Kd_Vel_XY*dAccelFilterXCms2;
-            const float uy=kp*state.velocityErrorYCms+state.velocityIntegralYDeg+
+            const float uy=ffAngleYDeg+kp*state.velocityErrorYCms+state.velocityIntegralYDeg+
                 positionTuningRuntime.Kd_Vel_XY*dAccelFilterYCms2;
             if(fabsf(ux)<MAX_POSITION_ANGLE_DEG*.70710678f||ux*state.velocityErrorXCms<0)
                 state.velocityIntegralXDeg += positionTuningRuntime.Ki_Vel_XY*state.velocityErrorXCms*dt;
@@ -562,11 +685,13 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
                 : positionTuningRuntime.Kp_Vel_XY;
 
         const float holdCommandX =
+            ffAngleXDeg +
             velocityKp * state.velocityErrorXCms +
             state.velocityIntegralXDeg +
             positionTuningRuntime.Kd_Vel_XY * dAccelFilterXCms2;
 
         const float holdCommandY =
+            ffAngleYDeg +
             velocityKp * state.velocityErrorYCms +
             state.velocityIntegralYDeg +
             positionTuningRuntime.Kd_Vel_XY * dAccelFilterYCms2;
