@@ -56,12 +56,12 @@ using namespace AltitudeControlConfig;
         state.targetAltitudeCm = state.altitudeEstimateCm;
 
         state.targetVelocityRawCms = constrain(overrideVelocityCms,
-            -MAX_PILOT_VELOCITY_CMS, MAX_PILOT_VELOCITY_CMS);
+            -MAX_PILOT_VEL_DOWN_CMS, MAX_PILOT_VEL_UP_CMS);
         // Start the velocity ramp at measured motion, not at full stick.
         state.targetVelocitySmoothedCms = constrain(
             state.verticalVelocityCms,
-            -MAX_PILOT_VELOCITY_CMS,
-            MAX_PILOT_VELOCITY_CMS
+            -MAX_PILOT_VEL_DOWN_CMS,
+            MAX_PILOT_VEL_UP_CMS
         );
 
         // Bumpless transfer
@@ -104,8 +104,8 @@ using namespace AltitudeControlConfig;
 
         const float pilotVelocity = constrain(
             verticalCommand,
-            -MAX_PILOT_VELOCITY_CMS,
-            MAX_PILOT_VELOCITY_CMS
+            -MAX_PILOT_VEL_DOWN_CMS,
+            MAX_PILOT_VEL_UP_CMS
         );
 
         if (state.autoLandingActive || fabsf(pilotVelocity) > VERTICAL_STICK_DEADBAND_CMS)

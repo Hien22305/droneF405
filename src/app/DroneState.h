@@ -152,7 +152,7 @@ struct EscState
 struct PositionTuningState
 {
     float Kp_Pos_XY = 0.5f;
-    float Kp_Vel_XY = 0.38f;
+    float Kp_Vel_XY = 0.35f;
     float Kp_Pilot_Vel_XY = 0.35f;
     float Ki_Vel_XY = 0.05f;
     float Kd_Vel_XY = 0.0003f;

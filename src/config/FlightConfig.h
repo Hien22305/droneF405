@@ -107,7 +107,8 @@ namespace AltitudeControlConfig {
     constexpr float LAND_TOUCHDOWN_SPEED_CMS = 40.0f;
     constexpr uint32_t LAND_DISARM_MS = 500;
     constexpr uint32_t FAILSAFE_DESCENT_DELAY_MS = 500;
-    constexpr float MAX_PILOT_VELOCITY_CMS = 200.0f;
+    constexpr float MAX_PILOT_VEL_UP_CMS = 200.0f;
+    constexpr float MAX_PILOT_VEL_DOWN_CMS = 100.0f;
     constexpr float MAX_AUTO_VELOCITY_CMS = 100.0f;
     constexpr float TARGET_ACCEL_CMS2 = 200.0f;
     constexpr float KP_POS_Z = 0.3f;
@@ -139,7 +140,7 @@ namespace CalibrationConfig {
     constexpr uint32_t FLOW_INTEGRATION_WINDOW_US = 21000U;
     static_assert(FLOW_INTEGRATION_WINDOW_US>0,"Flow measurement window must be positive");
     constexpr uint32_t GYRO_HISTORY_SIZE = 64U; // 128ms at500Hz; covers receipt-45ms through receipt-24ms
-constexpr float ROLL_MOUNT_OFFSET_DEG=-1.9f,PITCH_MOUNT_OFFSET_DEG=.95f;
+constexpr float ROLL_MOUNT_OFFSET_DEG=-1.0f,PITCH_MOUNT_OFFSET_DEG=.3f;
 constexpr float GYRO_LPF_HZ=90,ACC_LPF_HZ=20;
 constexpr float GYRO_CAL_STD_FLOOR_RAD_S=.001f;
 }

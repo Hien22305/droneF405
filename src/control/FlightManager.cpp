@@ -135,7 +135,7 @@ namespace
             // Neutral stick must BRAKE a fall, not inherit it as the target.
             // The existing throttle handover limits the resulting thrust step.
             state.targetVelocitySmoothedCms=pilotActive?constrain(pilotCommand,
-                -MAX_PILOT_VELOCITY_CMS,MAX_PILOT_VELOCITY_CMS):0.0f;
+                -MAX_PILOT_VEL_DOWN_CMS,MAX_PILOT_VEL_UP_CMS):0.0f;
             state.targetVelocityRawCms=state.targetVelocitySmoothedCms;
             state.stickWasActive=pilotActive;
             state.altitudeBraking=!pilotActive;
@@ -158,8 +158,9 @@ namespace
         if (newSample)
         {
             const float hoverUs = tiltCompensatedHover(zFallbackHoverUs,imu);
+            const float stickScale = (pilotCommand >= 0.0f) ? MAX_PILOT_VEL_UP_CMS : MAX_PILOT_VEL_DOWN_CMS;
             const float rawTarget = hoverUs +
-                (pilotCommand/MAX_PILOT_VELOCITY_CMS)*DEGRADED_THROTTLE_RANGE_US;
+                (pilotCommand/stickScale)*DEGRADED_THROTTLE_RANGE_US;
             const float target = constrain(
                 fmaxf(rawTarget, hoverUs - 80.0f),
                 RAW_THROTTLE_MIN_US,RAW_THROTTLE_MAX_US);
@@ -402,10 +403,13 @@ void FlightManager::update(
     return;
 }
     // ==========================================================
+    const float rawVerticalCms = control.verticalVelocityTargetCms >= 0.0f
+        ? control.verticalVelocityTargetCms
+        : control.verticalVelocityTargetCms * (MAX_PILOT_VEL_DOWN_CMS / MAX_PILOT_VEL_UP_CMS);
     float verticalCommand = constrain(
-        control.verticalVelocityTargetCms,
-        -MAX_PILOT_VELOCITY_CMS,
-        MAX_PILOT_VELOCITY_CMS
+        rawVerticalCms,
+        -MAX_PILOT_VEL_DOWN_CMS,
+        MAX_PILOT_VEL_UP_CMS
     );
 
     if (isFailsafe)
@@ -517,7 +521,7 @@ void FlightManager::update(
                 state.laserHealthy)
             {
                 const float amount = constrain((verticalCommand-VERTICAL_STICK_DEADBAND_CMS) /
-                    (MAX_PILOT_VELOCITY_CMS-VERTICAL_STICK_DEADBAND_CMS), 0.0f, 1.0f);
+                    (MAX_PILOT_VEL_UP_CMS-VERTICAL_STICK_DEADBAND_CMS), 0.0f, 1.0f);
                 state.rawThrottleUs += TAKEOFF_THROTTLE_RISE_US_PER_S*amount*dt;
             }
             else

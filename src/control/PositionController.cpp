@@ -47,7 +47,7 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
     // full stick reaches a 50 cm/s setpoint in 0.5 s. Braking uses its own
     // faster limit. These limit SETPOINT acceleration, not physical thrust.
     constexpr float PILOT_TARGET_ACCELERATION_CMS2 = 150.0f;
-    constexpr float BRAKE_TARGET_ACCELERATION_CMS2 = 200.0f;
+    constexpr float BRAKE_TARGET_ACCELERATION_CMS2 = 300.0f;
     constexpr float HOLD_TARGET_ACCELERATION_CMS2 = 100.0f;
     static bool velocityTargetInitialized = false;
 
