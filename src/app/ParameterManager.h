@@ -1,5 +1,6 @@
 #pragma once
 #include "DroneState.h"
+#include "RadioProtocol.h"
 namespace ParameterManager {
 bool validAltitudePacket(const RadioProtocol::AltitudeConfigPacket&);
 bool validPositionPacket(const RadioProtocol::PositionConfigPacket&);

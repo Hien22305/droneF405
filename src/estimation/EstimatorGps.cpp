@@ -1,0 +1,528 @@
+#include "EstimatorShared.h"
+
+namespace NavigationEstimator {
+namespace Detail {
+
+bool gpsDatum = false;
+float gpsZOffset = 0;
+uint32_t gpsPositionUs = 0, gpsVelocityUs = 0, gpsVzUs = 0;
+uint32_t gpsPartialSinceUs = 0;
+bool gpsPartialActive = false;
+
+namespace {
+constexpr bool GPS_VZ_FUSION_ENABLED = true;
+constexpr float GPS_VZ_STD_FLOOR_MPS = 0.3f;
+constexpr float GPS_VZ_STD_SCALE = 2.0f;
+
+GpsQuality::Checker gpsQuality;
+uint32_t lastGps = 0;
+GpsVzDiagnostics gpsVzDiag{};
+
+struct GpsRestDetector {
+    bool candidate = false, haveSample = false;
+    uint32_t sinceUs = 0, lastUs = 0;
+    float anchor[3] = {};
+    bool update(const Imu& imu, bool armed, uint32_t nowUs) {
+        const uint32_t gap = uint32_t(imu.end - lastUs);
+        const bool adjacent = haveSample && gap > 0 && gap <= 10000;
+        haveSample = true;
+        lastUs = imu.end;
+        float force2 = 0, rate2 = 0, change2 = 0;
+        for (unsigned a = 0; a < 3; ++a) {
+            force2 += imu.f[a] * imu.f[a];
+            rate2 += imu.g[a] * imu.g[a];
+            change2 += (imu.f[a] - anchor[a]) * (imu.f[a] - anchor[a]);
+        }
+        // Independent of GNSS, FLOW, HOME and estimated velocity. DISARM is
+        // our ground proxy; one second of quiet IMU is required after motion.
+        const bool quiet = !armed && !imu.accelClippingMask && uint32_t(nowUs - imu.end) <= 10000 &&
+            isfinite(force2) && isfinite(rate2) && fabsf(sqrtf(force2) - 9.80665f) < .3f && rate2 < .08f * .08f;
+        if (!quiet) {
+            candidate = false;
+            return false;
+        }
+        if (!candidate || !adjacent || !isfinite(change2) || change2 > .3f * .3f) {
+            candidate = true;
+            sinceUs = imu.end;
+            for (unsigned a = 0; a < 3; ++a) anchor[a] = imu.f[a];
+        }
+        return uint32_t(imu.end - sinceUs) >= 1000000;
+    }
+} gpsRest;
+
+// Schedule GPS Vz independently. GPS XY gates never use this state, and
+// an incoming GPS innovation cannot open its own acceptance threshold.
+struct GpsVzMotion {
+    // Evaluate motion at 50Hz; the 500Hz path only smooths the cached target.
+    // Quiet dwell uses actual elapsed microseconds, never a count of calls.
+    static constexpr uint32_t MOTION_PERIOD_US = 20000, MOTION_RESET_GAP_US = 100000;
+    float gate = GPS_VZ_GATE_MAX_SIGMA, quietTime = 0, targetGate = GPS_VZ_GATE_MAX_SIGMA;
+    uint32_t lastMotionUs = 0;
+    bool quiet = false, motionPrimed = false;
+
+    void reset() {
+        gate = targetGate = GPS_VZ_GATE_MAX_SIGMA;
+        quietTime = 0;
+        lastMotionUs = 0;
+        quiet = motionPrimed = false;
+    }
+
+    void smooth(float dt) {
+        if (gate == targetGate) return;
+        const float tau = targetGate > gate ? GPS_VZ_GATE_RISE_S : GPS_VZ_GATE_FALL_S;
+        gate += dt / (tau + dt) * (targetGate - gate);
+        gate = fmaxf(GPS_VZ_GATE_MIN_SIGMA, fminf(GPS_VZ_GATE_MAX_SIGMA, gate));
+    }
+
+    static float activity(float value, float low, float high) {
+        return isfinite(value) ? fmaxf(0, fminf(1, (value - low) / (high - low))) : 1.0f;
+    }
+
+    static bool fresh(uint32_t now, uint32_t accepted) {
+        return accepted && int32_t(now - accepted) >= 0 &&
+            uint32_t(now - accepted) < GPS_VZ_SUPPORT_MAX_AGE_US;
+    }
+
+    void update(const DroneState& s, const Imu& imu,
+                float rollOffsetDeg, float pitchOffsetDeg) {
+        if (!isfinite(imu.dt) || imu.dt <= 0 || imu.dt > .010f) {
+            reset();
+            return;
+        }
+
+        const bool supported = GPS_VZ_FUSION_ENABLED && s.altitude.armed &&
+            s.altitude.altitudeHoldActive && out.healthy && out.heightValid &&
+            fresh(imu.end, gpsVzUs);
+
+        // Only vertical braking widens Vz here. Horizontal PILOT/BRAKE/HOLD,
+        // XY source loss and heading availability do not select this gate.
+        if (!supported || s.altitude.altitudeBraking) {
+            quiet = false;
+            quietTime = 0;
+            motionPrimed = false;
+            targetGate = GPS_VZ_GATE_MAX_SIGMA;
+            smooth(imu.dt);
+            return;
+        }
+
+        float motionDt = 0;
+
+        if (motionPrimed) {
+            const uint32_t elapsed = uint32_t(imu.end - lastMotionUs);
+
+            if (elapsed < MOTION_PERIOD_US) {
+                smooth(imu.dt);
+                return;
+            }
+
+            if (elapsed <= MOTION_RESET_GAP_US) {
+                motionDt = elapsed * 1e-6f;
+            } else {
+                quiet = false;
+                quietTime = 0;
+                targetGate = GPS_VZ_GATE_MAX_SIGMA;
+            }
+        }
+
+        lastMotionUs = imu.end;
+        motionPrimed = true;
+
+        float acceleration[3];
+        Filter::acceleration(predictor, imu.f, acceleration);
+
+        const float a = fabsf(acceleration[2]);
+        const float rate = hypotf(hypotf(imu.g[0], imu.g[1]), imu.g[2]);
+        const float vz = fabsf(predictor.v[2]);
+
+        // RC request, not Vz generated by the altitude PID.
+        const float pilotZ = fabsf(s.control.verticalVelocityTargetCms);
+
+        float roll, pitch, yaw;
+        Filter::euler(predictor, roll, pitch, yaw);
+
+        constexpr float rad = .01745329252f;
+        roll -= rollOffsetDeg * rad;
+        pitch -= pitchOffsetDeg * rad;
+
+        const float tilt = acosf(
+            fmaxf(-1, fminf(1, cosf(roll) * cosf(pitch)))
+        ) / rad;
+
+        const bool finite = isfinite(a) && isfinite(rate) && isfinite(vz) &&
+            isfinite(pilotZ) && isfinite(roll) && isfinite(pitch) && isfinite(tilt);
+
+        const float zLimit = quiet ?
+            GPS_VZ_QUIET_EXIT_MPS : GPS_VZ_QUIET_ENTER_MPS;
+        const float margin = quiet ? 1.5f : 1.0f;
+        const float angleLimit = quiet ?
+            GPS_VZ_EXIT_ANGLE_DEG : GPS_VZ_QUIET_ANGLE_DEG;
+
+        const bool calm = vz <= zLimit &&
+            a <= margin * GPS_VZ_QUIET_ACCEL_MPS2 &&
+            rate <= margin * GPS_VZ_QUIET_RATE_RADS &&
+            tilt <= angleLimit;
+
+        if (finite && pilotZ <= 5.0f && calm) {
+            quietTime = fminf(GPS_VZ_QUIET_CONFIRM_S, quietTime + motionDt);
+            if (quietTime >= GPS_VZ_QUIET_CONFIRM_S) quiet = true;
+        } else {
+            quiet = false;
+            quietTime = 0;
+        }
+
+        float score = activity(vz, GPS_VZ_QUIET_EXIT_MPS, GPS_VZ_MOTION_MPS);
+        score = fmaxf(score, activity(a, GPS_VZ_QUIET_ACCEL_MPS2, GPS_VZ_MOTION_ACCEL_MPS2));
+        score = fmaxf(score, activity(rate, GPS_VZ_QUIET_RATE_RADS, GPS_VZ_MOTION_RATE_RADS));
+        score = fmaxf(score, activity(pilotZ, 5.0f, 80.0f));
+        score = fmaxf(score, activity(tilt, GPS_VZ_QUIET_ANGLE_DEG, GPS_VZ_FULL_ANGLE_DEG));
+
+        if (!finite) {
+            score = 1;
+        } else if (quiet) {
+            score = 0;
+        } else {
+            score = fmaxf(score, .5f);
+        }
+
+        targetGate = GPS_VZ_GATE_MIN_SIGMA +
+            (GPS_VZ_GATE_MAX_SIGMA - GPS_VZ_GATE_MIN_SIGMA) * score;
+
+        if (!finite) {
+            reset();
+            return;
+        }
+
+        smooth(imu.dt);
+    }
+} gpsVzMotion;
+
+float gpsVzGateAt(uint32_t stamp) {
+    uint32_t closest = UINT32_MAX;
+    float gate = GPS_VZ_GATE_MAX_SIGMA;
+
+    for (unsigned k = 0; k < count; ++k) {
+        const auto& h = history[(head + k) % IMUS];
+        const int32_t age = int32_t(stamp - h.end);
+
+        if (age >= 0 && uint32_t(age) < closest) {
+            closest = uint32_t(age);
+            gate = h.gpsVzGate;
+        }
+    }
+
+    return closest <= 10000 ? gate : GPS_VZ_GATE_MAX_SIGMA;
+}
+
+float gpsVzGateForEvent(const Event& e) {
+    // Vz loss/reacquisition uses its wide gate immediately.
+    // XY acceptance does not select the Vz gate.
+    if (!GpsVzMotion::fresh(e.t, gpsVzUs) ||
+        !isfinite(e.gpsVzGate) ||
+        e.gpsVzGate < GPS_VZ_GATE_MIN_SIGMA ||
+        e.gpsVzGate > GPS_VZ_GATE_MAX_SIGMA) {
+        return GPS_VZ_GATE_MAX_SIGMA;
+    }
+
+    return e.gpsVzGate;
+}
+
+// PX4-style GPS gate: test both marginal innovations against the same prior.
+// Any failing axis rejects the group. Keep the existing single diagnostic slot
+// as the maximum axis ratio: <=1 still means the complete XY group passed.
+bool gpsGate(const Event& e, bool position, float variance, float& ratio, float gateSigma = 5.0f) {
+    ratio = INFINITY;
+    if (!isfinite(variance) || variance <= 0 || !isfinite(gateSigma) || gateSigma <= 0) return false;
+    float worst = 0;
+    for (unsigned a = 0; a < 2; ++a) {
+        const unsigned state = (position ? P : V) + a;
+        const float residual = e.z[(position ? 0 : 3) + a] - (position ? ekf.x.p[a] : ekf.x.v[a]);
+        const float s = ekf.covariance[state][state] + variance;
+        if (!isfinite(residual) || !isfinite(s) || s < variance * .99f) return false;
+        const float axisRatio = squareValue(residual) / (squareValue(gateSigma) * s);
+        if (!isfinite(axisRatio)) return false;
+        worst = fmaxf(worst, axisRatio);
+    }
+    ratio = worst;
+    return ratio <= 1;
+}
+}  // namespace
+
+void resetGps() {
+    gpsQuality.reset();
+    gpsRest = GpsRestDetector{};
+    gpsPositionUs = gpsVelocityUs = gpsVzUs = 0;
+    gpsVzDiag = {};
+    gpsPartialSinceUs = 0;
+    gpsPartialActive = false;
+    lastGps = 0;
+    gpsDatum = false;
+    gpsVzMotion.reset();
+}
+
+float updateGpsVzMotion(const DroneState& s, const Imu& sample, float rollOffsetDeg, float pitchOffsetDeg) {
+    gpsVzMotion.update(s, sample, rollOffsetDeg, pitchOffsetDeg);
+    return gpsVzMotion.gate;
+}
+
+void submitGps(const DroneState& s, const Imu& sample, uint32_t beginUs, uint32_t now) {
+    const auto& gps = s.gps;
+    const auto& nav = HomeReference::state();
+    // Qualification is independent of HOME and runs on distinct receiver
+    // epochs even before a local origin exists. Queued events retain the
+    // quality decision for their own sample, never a later sample's decision.
+    const bool gpsAtRest = gpsRest.update(sample, s.altitude.armed, beginUs);
+    const auto gpsQualityState = gpsQuality.update(gps, s.altitude.armed, beginUs, gpsAtRest);
+    if (gps.sequence != lastGps) {
+        // Receipt is captured when the parser completes a valid new NAV-PVT.
+        // Zero is a valid micros() wrap value; protocol/epoch checks establish
+        // validity. Do not reconstruct this clock from rounded milliseconds.
+        const int32_t gpsReceiveAgeUs = int32_t(beginUs - gps.receivedUs);
+        const bool gpsRecent = gpsReceiveAgeUs >= 0 && gpsReceiveAgeUs < 350000;
+        const uint16_t flags = GpsReader::flags(gps, now);
+        constexpr uint16_t required = SensorFlags::GPS_FIX | SensorFlags::GPS_POSITION |
+            SensorFlags::GPS_ACCURACY | SensorFlags::GPS_NED_VELOCITY;
+        // The background GPS reader and HomeReference run in different slots.
+        // If a new complete epoch arrives just before the 500Hz task, refresh
+        // its local coordinates now rather than consuming a mismatched pair.
+        // The origin remains the existing fixed origin; HomeReference credits
+        // each epoch only once, even when its background slot runs later.
+        if (gps.protocol == 2 && gps.epochComplete && gpsRecent &&
+            (flags & required) == required && (nav.flags & SensorFlags::NAV_ORIGIN_READY) &&
+            nav.positionMs != gps.positionMs)
+            HomeReference::update(s.imu, gps, s.altitude.armed);
+        if (gpsQualityState.usable && (flags & required) == required && gps.protocol == 2 && gps.epochComplete &&
+            gps.positionMs == gps.velocityMs && gpsRecent &&
+            (nav.flags & SensorFlags::NAV_ORIGIN_READY) && (nav.flags & SensorFlags::NAV_POSITION_VALID) &&
+            nav.positionMs == gps.positionMs) {
+            bool vertical = (flags & SensorFlags::GPS_ALTITUDE) && (nav.flags & SensorFlags::NAV_UP_VALID) &&
+                gps.altitudeMs == gps.positionMs && gps.vAccMm > 0 && gps.vAccMm <= 10000;
+            if (vertical && !gpsDatum && !s.altitude.armed) {
+                gpsZOffset = out.nominal.p[2] - nav.upM;
+                gpsDatum = true;
+            }
+            const float h = frameHeadingDeg * .01745329252f, c = cosf(h), sn = sinf(h);
+            Event e;
+            e.kind = GPS;
+            e.sequence = gps.sequence;
+            e.t = gps.receivedUs - GPS_DELAY_US;
+            e.gpsVzGate = gpsVzGateAt(e.t);
+            e.sourceMs = asMs(e.t, beginUs, now);
+            e.z[0] = c * nav.northM + sn * nav.eastM;
+            e.z[1] = sn * nav.northM - c * nav.eastM;
+            e.z[2] = vertical && gpsDatum ? nav.upM + gpsZOffset : NAN;
+            e.z[3] = (c * gps.velN + sn * gps.velE) * .001f;
+            e.z[4] = (sn * gps.velN - c * gps.velE) * .001f;
+            e.z[5] = -gps.velD * .001f;
+            e.z[6] = squareValue(fmaxf(GPS_Z_FLOOR_M, gps.vAccMm * .001f * GPS_Z_SCALE));
+            e.z[7] = squareValue(fmaxf(GPS_VEL_FLOOR_MPS, gps.sAccMmS * .001f));
+            e.hSigma = fmaxf(GPS_POS_FLOOR_M, gps.hAccMm * .001f * GPS_POS_SCALE);
+            e.hAccCm = gps.hAccMm * .1f;
+            e.sAccCms = gps.sAccMmS * .1f;
+            e.fix = gps.fixType;
+            e.sats = gps.satellites;
+            e.lat = gps.latE7;
+            e.lon = gps.lonE7;
+            e.north = nav.northM;
+            e.east = nav.eastM;
+            // One coherent new epoch: use both XY position and velocity.
+            // BZ251 navigation is configured for 10 Hz; never duplicate a fix.
+            e.positionUpdate = true;
+            e.headingAtQueue = headingUsable(beginUs);
+            // Still consume/export raw coordinates when heading is unavailable;
+            // only fusion is gated. Never fuse a pre-alignment frame later.
+            if (queue(e)) {
+                // Only a successfully queued, coherent epoch is consumed.
+                // Otherwise a pending HomeReference/queue may retry next tick.
+                lastGps = gps.sequence;
+            } else if (int32_t(e.t - coreUs) < 0) {
+                // An epoch older than the delayed core cannot be recovered.
+                // Count its drop once; never make its timestamp artificially new.
+                lastGps = gps.sequence;
+            }
+        }
+        // Terminal stale inputs need no repeated checks; no accepted GPS age
+        // is renewed here. Control authority uses accepted per-channel ages.
+        if (!gpsQualityState.usable || gpsReceiveAgeUs >= 350000) lastGps = gps.sequence;
+    }
+}
+
+void fuseGps(const Event& e) {
+    float ratio = 0;
+    const float xyVelocityGate = GPS_XY_VEL_GATE_SIGMA;
+    const float vzGate = gpsVzGateForEvent(e);
+    uint8_t accepted = 0;
+    const bool aligned = e.headingAtQueue && headingUsable(coreUs);
+    const bool unaided = horizontalAidInactiveAt(e.t);
+    const bool gpsVelWasFresh = headingUsable(coreUs) && gpsVelocityUs &&
+        int32_t(e.t - gpsVelocityUs) >= 0 && uint32_t(e.t - gpsVelocityUs) < GPS_VEL_VALID_US;
+    const bool gpsPosWasFresh = headingUsable(coreUs) && gpsPositionUs &&
+        int32_t(e.t - gpsPositionUs) >= 0 && uint32_t(e.t - gpsPositionUs) < GPS_POS_VALID_US;
+    float r[3][3];
+    Filter::rotation(ekf.x, r);
+    Event g = e;
+    {
+        const float* gyroSrc = coreGyroValid ? coreGyroRadS : (count ? history[head % IMUS].g : coreGyroRadS);
+        float omega[3] = {};
+        bool omegaOk = true;
+        for (unsigned a = 0; a < 3; ++a) {
+            const float w = gyroSrc[a] - ekf.x.bg[a];
+            if (!isfinite(w)) omegaOk = false;
+            else omega[a] = constrain(w, -10.0f, 10.0f);
+        }
+        float armWorld[3] = {}, armVelBody[3] = {}, armVelWorld[3] = {};
+        for (unsigned i = 0; i < 3; ++i)
+            for (unsigned j = 0; j < 3; ++j)
+                armWorld[i] += r[i][j] * GPS_POSITION_BODY_M[j];
+        if (omegaOk) {
+            armVelBody[0] = omega[1] * GPS_POSITION_BODY_M[2] - omega[2] * GPS_POSITION_BODY_M[1];
+            armVelBody[1] = omega[2] * GPS_POSITION_BODY_M[0] - omega[0] * GPS_POSITION_BODY_M[2];
+            armVelBody[2] = omega[0] * GPS_POSITION_BODY_M[1] - omega[1] * GPS_POSITION_BODY_M[0];
+            for (unsigned i = 0; i < 3; ++i)
+                for (unsigned j = 0; j < 3; ++j)
+                    armVelWorld[i] += r[i][j] * armVelBody[j];
+        }
+        if (aligned && isfinite(armWorld[0]) && isfinite(armWorld[1])) {
+            if (isfinite(g.z[0])) g.z[0] -= armWorld[0];
+            if (isfinite(g.z[1])) g.z[1] -= armWorld[1];
+            if (omegaOk && isfinite(armVelWorld[0]) && isfinite(armVelWorld[1])) {
+                if (isfinite(g.z[3])) g.z[3] -= armVelWorld[0];
+                if (isfinite(g.z[4])) g.z[4] -= armVelWorld[1];
+            }
+        }
+        if (isfinite(g.z[2]) && isfinite(armWorld[2])) g.z[2] -= armWorld[2];
+        if (omegaOk && isfinite(g.z[5]) && isfinite(armVelWorld[2])) g.z[5] -= armVelWorld[2];
+    }
+    const int32_t flowAge = out.flowUs ? int32_t(g.t - out.flowUs) : INT32_MAX;
+    const bool flowActive = flowAcquired && out.flowUs && flowAge >= -50000 &&
+        (flowAge <= 0 || uint32_t(flowAge) < FLOW_CONTROL_MAX_AGE_US);
+    const float flowHeightM = acceptedFlowSlantM * (isfinite(r[2][2]) ? r[2][2] : 0.0f);
+    // Pure Optical Flow below FLOW_GPS_HANDOFF_HEIGHT_M while FLOW is active;
+    // enable horizontal GPS from 1.35 m upward (or whenever FLOW is inactive).
+    const bool allowHorizontalGps = !wasArmed || !flowActive ||
+        flowHeightM >= FLOW_GPS_HANDOFF_HEIGHT_M;
+    bool vel = false, pos = false;
+    if (allowHorizontalGps && aligned && beginSource(Source::GpsVelocity, g.t)) {
+        const uint32_t numericBefore = ekf.rejectedNumericUpdates;
+        const float vBefore[2] = {ekf.x.v[0], ekf.x.v[1]};
+        bool didVelReset = false;
+        vel = gpsGate(g, false, g.z[7], ratio, xyVelocityGate);
+        out.gpsVelRatio = ratio;
+        if (!vel && unaided && isfinite(g.z[3]) && isfinite(g.z[4]) &&
+            isfinite(g.z[7]) && g.z[7] > 0 && fabsf(g.z[3]) < 35.0f && fabsf(g.z[4]) < 35.0f) {
+            const float resetVar = fmaxf(.09f, g.z[7]);
+            for (unsigned a = 0; a < 2; ++a) {
+                for (unsigned j = 0; j < N; ++j) ekf.covariance[V + a][j] = ekf.covariance[j][V + a] = 0;
+                ekf.covariance[V + a][V + a] = resetVar;
+                ekf.x.v[a] = g.z[3 + a];
+            }
+            vel = true;
+            out.gpsVelRatio = 0.0f;
+            didVelReset = true;
+        } else if (vel) {
+            // Both axes already passed against the prior. Do not gate again
+            // after the first scalar has changed the other axis via covariance.
+            for (unsigned a = 0; a < 2; ++a) {
+                const bool ok = ekf.velocity(a, g.z[3 + a], g.z[7], ratio, xyVelocityGate, GateCheck::AlreadyPassed);
+                vel = ok && vel;
+            }
+        }
+        vel = finishSource(Source::GpsVelocity, g.t, vel, numericBefore);
+        if (vel) {
+            if (didVelReset) applyHorizontalVelocityStep(vBefore);
+            accepted |= 2;
+            gpsVelocityUs = g.t;
+        }
+    } else {
+        out.gpsVelRatio = NAN;
+    }
+    if (windLoggingEnabled) {
+        windGpsInput.t = g.t;
+        windGpsInput.valid = vel && isfinite(g.z[3]) && isfinite(g.z[4]) && isfinite(g.z[5]);
+        for (unsigned a = 0; a < 3; ++a) windGpsInput.velocity[a] = g.z[3 + a];
+        windGpsInput.sAcc = g.sAccCms * .01f;
+    }
+    if (allowHorizontalGps && aligned && g.positionUpdate && beginSource(Source::GpsPosition, g.t)) {
+        const uint32_t numericBefore = ekf.rejectedNumericUpdates;
+        const float pBefore[2] = {ekf.x.p[0], ekf.x.p[1]};
+        bool didPosReset = false;
+        const bool validPosInput = isfinite(g.z[0]) && isfinite(g.z[1]) &&
+            isfinite(g.hSigma) && g.hSigma > 0 && fabsf(g.z[0]) < 100000.0f && fabsf(g.z[1]) < 100000.0f;
+        const float rawPosStepM = validPosInput ? hypotf(g.z[0] - ekf.x.p[0], g.z[1] - ekf.x.p[1]) : INFINITY;
+        pos = gpsGate(g, true, squareValue(g.hSigma), ratio);
+        out.gpsPosRatio = ratio;
+        const bool needFrameReanchor = !gpsPosWasFresh && validPosInput &&
+            (unaided || vel || gpsVelWasFresh) &&
+            (!pos || rawPosStepM >= POS_RESUME_MAX_ERROR_M);
+        if (needFrameReanchor) {
+            const float resetVar = fmaxf(1.0f, squareValue(g.hSigma));
+            for (unsigned a = 0; a < 2; ++a) {
+                for (unsigned j = 0; j < N; ++j) ekf.covariance[P + a][j] = ekf.covariance[j][P + a] = 0;
+                ekf.covariance[P + a][P + a] = resetVar;
+                ekf.x.p[a] = g.z[a];
+            }
+            pos = true;
+            out.gpsPosRatio = 0.0f;
+            didPosReset = true;
+        } else if (pos) {
+            for (unsigned a = 0; a < 2; ++a) {
+                const bool ok = ekf.position(a, g.z[a], squareValue(g.hSigma), ratio, GateCheck::AlreadyPassed);
+                pos = ok && pos;
+            }
+        }
+        pos = finishSource(Source::GpsPosition, g.t, pos, numericBefore);
+        if (pos) {
+            if (didPosReset) applyHorizontalPositionStep(pBefore);
+            accepted |= 1;
+            gpsPositionUs = g.t;
+        }
+    } else if (g.positionUpdate) {
+        out.gpsPosRatio = NAN;
+    }
+    out.gpsVerticalAccepted = 0;
+    gpsVzDiag = {};
+    gpsVzDiag.sampleUs = g.t;
+    gpsVzDiag.sequence = g.sequence;
+
+    if (GPS_VZ_FUSION_ENABLED &&
+        isfinite(g.z[5]) &&
+        isfinite(g.sAccCms) &&
+        g.sAccCms > 0.0f &&
+        !(groundDatumHeld && !wasArmed)) {
+
+        const float sigmaVz = fmaxf(
+            GPS_VZ_STD_FLOOR_MPS,
+            g.sAccCms * 0.01f * GPS_VZ_STD_SCALE
+        );
+
+        // Same prior and up-positive convention as Filter::velocity, before correction.
+        gpsVzDiag.innovationMps = g.z[5] - ekf.x.v[2];
+        float vzRatio = 0.0f;
+
+        if (ekf.velocity(2, g.z[5], squareValue(sigmaVz), vzRatio, vzGate)) {
+            out.gpsVerticalAccepted |= 2U;
+            gpsVzUs = g.t;
+        }
+        gpsVzDiag.testRatio = vzRatio;
+        gpsVzDiag.result = out.gpsVerticalAccepted ? 1 : 2;
+    }
+    out.gpsAccepted = accepted;
+    out.gpsSequence = g.sequence;
+    out.consumedGpsSampleUs = g.t;
+    out.gpsFix = g.fix;
+    out.gpsSats = g.sats;
+    // Record actual accepted aid independently; rejecting one channel must
+    // not hide a successful update from the other channel.
+    if (pos || vel) out.gpsUs = g.t;
+}
+
+}  // namespace Detail
+
+GpsQuality::Status gpsQualityStatus(uint32_t nowUs) {
+    return Detail::gpsQuality.status(nowUs);
+}
+
+const GpsVzDiagnostics& gpsVzDiagnostics() {
+    return Detail::gpsVzDiag;
+}
+
+}  // namespace NavigationEstimator

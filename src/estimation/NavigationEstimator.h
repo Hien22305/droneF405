@@ -3,7 +3,7 @@
 #include "NavigationEskf.h"
 #include "GpsQuality.h"
 #include "PosWaitDebug.h"
-#include "RadioProtocol.h"
+#include "SensorFlags.h"
 #include "ImuICM20602.h"
 namespace NavigationEstimator {
 // Per-source counters/timestamps only. No quarantine, rejection-count veto,

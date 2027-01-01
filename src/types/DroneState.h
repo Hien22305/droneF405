@@ -1,41 +1,90 @@
 #pragma once
 
 #include <Arduino.h>
-#include "PowerMonitor.h"
-#include "RadioProtocol.h"
-#include "GpsParser.h"
-#include "Magnetometer.h"
+#include <stdint.h>
+#include <stddef.h>
+
+struct PowerState
+{
+    // [Writer: PowerMonitor (AppTasks sensor job)] Battery ADC measurements
+    uint16_t voltageRaw = 0;
+    uint16_t currentRaw = 0;
+    float batteryVoltage = 0.0f;
+    float currentAmp = 0.0f;
+    float currentZeroVoltage = 0.0f;
+    uint32_t lastUpdateMs = 0;
+    bool healthy = false;
+};
+
+// Portable parser: checksummed NMEA GGA/RMC/GSA/GSV, UBX NAV-PVT/NAV-DOP.
+// No GPS configuration writes. Position is kept as int32 degrees * 1e7.
+struct GpsData
+{
+    // [Writer: GpsReader / GpsParser (AppTasks UART job)]
+    int32_t latE7 = 0, lonE7 = 0, altitudeMm = 0;
+    int32_t velN = 0, velE = 0, velD = 0, speed = 0, courseE5 = 0;
+    uint32_t hAccMm = 0, vAccMm = 0, sAccMmS = 0;
+    uint32_t epochMs = 0, sequence = 0, intervalMs = 0;
+    uint32_t positionMs = 0, velocityMs = 0, altitudeMs = 0;
+    uint32_t fixMs = 0, dopMs = 0, lastFrameMs = 0, lastPvtMs = 0;
+    // FC micros() at the final checksum byte of the last accepted NAV-PVT.
+    // Software receipt time, not PPS-synchronized measurement time.
+    uint32_t receivedUs = 0;
+    uint32_t pvtDuplicateTotal = 0, pvtTimeRejectTotal = 0, pvtTimeResyncTotal = 0;
+    uint32_t frames = 0, checksumErrors = 0, bytes = 0;
+    uint16_t hdop100 = 0, pdop100 = 0;
+    uint32_t usedMs = 0, viewMs = 0;
+    uint8_t satellitesView = 0;
+    bool usedValid = false, viewValid = false;
+    uint8_t satellites = 0, fixType = 0, quality = 0, protocol = 0;
+    bool positionValid = false, velocityValid = false, altitudeValid = false;
+    bool fixValid = false, hdopValid = false, pdopValid = false;
+    bool epochComplete = false; // matching GGA + RMC, or a complete NAV-PVT
+    bool accuracyValid = false, velocity3d = false, courseValid = false, epochValid = false;
+    uint32_t utcTimeMs = 0;
+    uint16_t utcYear = 0;
+    uint8_t utcMonth = 0, utcDay = 0, utcHour = 0, utcMinute = 0, utcSecond = 0;
+    bool utcDateTimeValid = false;
+};
+
+struct MagData
+{
+    // [Writer: Magnetometer (AppTasks sensor job)] Sensor axes, raw counts, NOT calibrated heading.
+    int16_t x = 0, y = 0, z = 0;
+    uint32_t sequence = 0, sampleMs = 0;
+    uint16_t errors = 0;
+    uint8_t status = 0;
+    bool configured = false, healthy = false, overflow = false;
+};
 
 struct ImuState
 {
-    // Quy ước: pitch + = chúi đầu/tiến; roll + = nghiêng phải.
+    // [Writer: NavigationRuntime / NavigationEstimator] Euler angles (pitch+ nose down, roll+ right, yaw+ CCW)
     float rollDeg = 0.0f;
     float pitchDeg = 0.0f;
     float yawDeg = 0.0f;
 
-    // Gyro đã lọc, đơn vị độ/giây.
-    // Yaw + = quay ngược chiều kim đồng hồ.
+    // [Writer: NavigationRuntime / NavigationEstimator] Bias-corrected gyro (deg/s) & conditioned world AccZ (m/s^2, +up)
     float gyroRollDps = 0.0f;
     float gyroPitchDps = 0.0f;
     float gyroYawDps = 0.0f;
+    float accZMps2 = 0.0f;
 
+    // [Writer: ImuICM20602 driver] Filtered body accelerometer angles & g-units
     float accRollDeg = 0.0f;
     float accPitchDeg = 0.0f;
-
     float accXg = 0.0f;
     float accYg = 0.0f;
     float accZg = 0.0f;
 
-    // Gia tốc thẳng đứng đã chiếu theo roll/pitch, đã bỏ 1 g,
-    // lọc và deadband. Dương = bay lên.
-    float accZMps2 = 0.0f;
-
+    // [Writer: ImuICM20602 driver] Hardware & raw sample health
     bool initialized = false;
-    // Driver quality is independent of aiding/estimator validity.
     bool rawHealthy = false;
-    bool attitudeHealthy = false;
-    bool healthy = false; // compatibility: usable ESKF attitude, not raw IMU
     uint32_t lastUpdateUs = 0;
+
+    // [Writer: NavigationRuntime / NavigationEstimator] Usable ESKF attitude health
+    bool attitudeHealthy = false;
+    bool healthy = false;
 };
 
 struct BarometerState
@@ -58,16 +107,13 @@ struct BarometerState
 
 struct MtfState
 {
-    // MTF đang xuất MSP V2:
-    // - RANGEFINDER 0x1F01
-    // - OPTIC_FLOW  0x1F02
+    // MSP V2: RANGEFINDER 0x1F01, OPTIC_FLOW 0x1F02
     uint32_t distanceMm = 0;
     float heightCm = 0.0f;
     uint8_t rangeQuality = 0;
     uint8_t flowQuality = 0;
 
-    // MSP motion_x/y dùng cùng đại lượng với flow_vel_x/y:
-    // vận tốc optical flow chuẩn hóa tại 1 m, đơn vị cm/s@1m.
+    // Normalized optical flow velocity at 1 m (cm/s@1m).
     int32_t flowVelXAt1m = 0;
     int32_t flowVelYAt1m = 0;
 
@@ -77,27 +123,19 @@ struct MtfState
     uint32_t lastRangeUpdateMs = 0;
     uint32_t rangeReceivedUs = 0; // FC clock at receipt for SD alignment
     uint32_t lastFlowUpdateMs = 0;
-
-    // Mốc micro giây và sequence giúp NavigationMeasurements chỉ xử lý
-    // đúng một lần cho mỗi mẫu flow MSP mới.
     uint32_t lastFlowUpdateUs = 0;
     uint32_t flowSequence = 0;
 };
 
 struct ControlState
 {
-    // Giữ tên throttleCommand để tương thích packet/UI hiện tại,
-    // nhưng từ bản này giá trị là vận tốc Z mục tiêu -100...+100 cm/s.
+    // Pilot command inputs from RC packet (throttleCommand = target Vz -100..+100 cm/s).
     int16_t throttleCommand = 0;
     int16_t yawRateDps10 = 0;
     int16_t pitchAngleCd = 0;
     int16_t rollAngleCd = 0;
 
-    // Công tắc ARM GPIO39 bên tay điều khiển.
-    // true chỉ là cho phép ARM; vẫn phải thực hiện gesture gimbal.
     bool armSwitchEnabled = false;
-
-    // GPIO40 bên tay điều khiển: true = Position Hold, false = Altitude Hold.
     bool positionHoldEnabled = false;
 
     float verticalVelocityTargetCms = 0.0f;
@@ -115,8 +153,8 @@ struct RadioState
     bool haveSequence = false;
     uint32_t lastSequence = 0;
     uint32_t lostPacketsTotal = 0;
-    uint16_t rcReceived=0, rcMissing=0, rcMaxGapMs=0, rcSpanMs=0;
-    uint8_t rcTargetLevel=0;
+    uint16_t rcReceived = 0, rcMissing = 0, rcMaxGapMs = 0, rcSpanMs = 0;
+    uint8_t rcTargetLevel = 0;
     uint32_t packetsThisSecond = 0;
     uint32_t packetsPerSecond = 0;
 };
@@ -139,6 +177,16 @@ struct EscState
     float motorValues[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool initialized = false;
 };
+
+constexpr uint32_t ALT_CONFIG_MAGIC = 0x414C5443UL; // ALTC
+
+struct AltitudeTuningState
+{
+    uint32_t magic;
+    uint32_t revision;
+    float kpPos, kpVel, kiVel, kdVel, piScale, dScale;
+};
+static_assert(sizeof(AltitudeTuningState) == 32, "ALT config must be 32 bytes");
 
 struct PositionTuningState
 {
@@ -201,30 +249,22 @@ enum class FlightPhase : uint8_t
 
 struct AltitudeControlState
 {
-    bool altitudeDegraded = false;
-    float degradedThrottleUs = 1100.0f;
+    // [Writer: FlightManager] Arming, mode lifecycle, and Z sensor health
     bool initialized = false;
     bool armed = false;
     bool pilotControlEnabled = false;
     bool armGestureActive = false;
-
-    // Khi đang ARMED mà roll/pitch vượt 75 độ, fault được chốt.
-    // Muốn ARM lại phải đưa công tắc về OFF rồi bật ON lại.
     bool flipFaultLatched = false;
     bool flipArmSwitchReleased = false;
-
-    bool laserHealthy = false; // accepted clearance geometry (landing/FLOW)
+    bool altitudeDegraded = false;
+    bool laserHealthy = false;            // accepted clearance geometry (landing/FLOW)
     bool laserAltitudeAidHealthy = false; // range also supplies absolute-Z support
     bool estimatorReady = false;
     bool altitudeHoldActive = false;
-    bool stickWasActive = false;
-    // Centered Z stick: brake velocity first, then capture one altitude target.
-    bool altitudeBraking = false;
-    float altitudeBrakeQuietTimeS = 0.0f;
-    bool autoLandingActive = false; // Latched until DISARM; Z stick ignored.
-
+    bool autoLandingActive = false;       // Latched until DISARM; Z stick ignored.
     FlightPhase phase = FlightPhase::Disarmed;
 
+    float degradedThrottleUs = 1100.0f;
     float laserVerticalRawCm = 0.0f;
     float laserFilteredCm = 0.0f;
     float altitudeEstimateCm = 0.0f;
@@ -233,22 +273,25 @@ struct AltitudeControlState
     float verticalVelocityCms = 0.0f;
     float verticalAccelerationCms2 = 0.0f;
 
+    // [Writer: AltitudeController] Vertical setpoint, braking, and PID outputs
+    bool stickWasActive = false;
+    bool altitudeBraking = false;
+    float altitudeBrakeQuietTimeS = 0.0f;
     float targetAltitudeCm = 0.0f;
     float targetVelocityRawCms = 0.0f;
     float targetVelocitySmoothedCms = 0.0f;
-
     float hoverThrottleUs = 1100.0f;
     float rawThrottleUs = 1100.0f;
     float baseThrottleUs = 1000.0f;
     float altitudeCorrectionUs = 0.0f;
     float velocityIntegralUs = 0.0f;
-    float tiltBoostUs = 0.0f, altitudeGainBlend = 0.0f;
+    float tiltBoostUs = 0.0f;
+    float altitudeGainBlend = 0.0f;
 
     uint32_t armGestureStartMs = 0;
     uint32_t landingStartMs = 0;
     uint32_t lastUpdateUs = 0;
 };
-
 
 enum class PositionPhase : uint8_t
 {
@@ -262,75 +305,58 @@ enum class PositionPhase : uint8_t
 
 struct PositionControlState
 {
-    bool initialized = false;
-    bool requested = false;
-    bool active = false;
+    // [Writer: NavigationMeasurements] Gyro-compensated optical flow measurements
     bool flowFresh = false;
-    bool estimatorReady = false;
-    // Measured motion is independent of the POS enable switch.
-    bool observationValid = false;
-    uint32_t lastObservationUs = 0;
-    bool yawPaused = false;
-    bool braking = false;
-    bool stickWasActive = false;
-
-    PositionPhase phase = PositionPhase::Inactive;
-
-    // Shared GPS/MTF/IMU posterior status.
-    uint16_t fusionFlags=0,fusionSession=0,fusionReasons=0;
-    bool holdTargetValid=false,holdNeedsReengage=false,holdSuspended=false;
-    // PILOT/BRAKE lost XY: resume from current motion after aid recovers,
-    // without returning to an unfinished target or requiring POS off/on.
-    bool motionRecoveryPending=false;
-    uint16_t holdTargetSession=0;
-    uint32_t holdSuspendedMs=0;
-
-    // MSP motion_x/y, đơn vị cm/s@1m.
     float rawFlowX = 0.0f;
     float rawFlowY = 0.0f;
-
-    // Bù optical flow do quay Pitch/Roll, cũng ở cm/s@1m.
     float gyroCompensationX = 0.0f;
     float gyroCompensationY = 0.0f;
     float correctedFlowX = 0.0f;
     float correctedFlowY = 0.0f;
     float flowDtS = 0.0f;
-
-    // Vận tốc ngang đo từ MTF sau bù gyro, đơn vị cm/s.
     float velocityXRawCms = 0.0f;
     float velocityYRawCms = 0.0f;
+    uint32_t lastFlowSequence = 0;
+    uint32_t lastFlowProcessedUs = 0;
 
-    // Gia tốc ngang IMU sau chiếu về mặt phẳng và bỏ bias, cm/s^2.
+    // [Writer: NavigationRuntime / NavigationEstimator] Fused XY state & status
+    bool estimatorReady = false;
+    bool observationValid = false;
+    uint32_t lastObservationUs = 0;
+    uint16_t fusionFlags = 0, fusionSession = 0, fusionReasons = 0;
     float imuAccelXCms2 = 0.0f;
     float imuAccelYCms2 = 0.0f;
-
-    // Vận tốc hợp nhất: IMU dự đoán 500 Hz, MTF kéo về mốc 50 Hz.
     float velocityXCms = 0.0f;
     float velocityYCms = 0.0f;
-
     float positionXCm = 0.0f;
     float positionYCm = 0.0f;
+
+    // [Writer: PositionController] XY mode state, trajectory setpoints, and tilt commands
+    bool initialized = false;
+    bool requested = false;
+    bool active = false;
+    bool yawPaused = false;
+    bool braking = false;
+    bool stickWasActive = false;
+    PositionPhase phase = PositionPhase::Inactive;
+    bool holdTargetValid = false, holdNeedsReengage = false, holdSuspended = false;
+    bool motionRecoveryPending = false;
+    uint16_t holdTargetSession = 0;
+    uint32_t holdSuspendedMs = 0;
+
     float targetPositionXCm = 0.0f;
     float targetPositionYCm = 0.0f;
-
     float targetVelocityXCms = 0.0f;
     float targetVelocityYCms = 0.0f;
     float targetVelocityXSmoothedCms = 0.0f;
     float targetVelocityYSmoothedCms = 0.0f;
-
     float velocityErrorXCms = 0.0f;
     float velocityErrorYCms = 0.0f;
     float velocityIntegralXDeg = 0.0f;
     float velocityIntegralYDeg = 0.0f;
-
-    // Góc mục tiêu đưa vào PID attitude hiện tại.
     float commandedPitchDeg = 0.0f;
     float commandedRollDeg = 0.0f;
-
     float lowSpeedTimeS = 0.0f;
-
-    uint32_t lastFlowSequence = 0;
-    uint32_t lastFlowProcessedUs = 0;
     uint32_t lastControlUpdateUs = 0;
 };
 

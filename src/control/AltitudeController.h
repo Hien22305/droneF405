@@ -2,8 +2,8 @@
 #include "DroneState.h"
 namespace AltitudeController {
 // Applied configuration lives here; the radio/debug profile never owns it.
-const RadioProtocol::AltitudeConfigPacket& tuning();
-void setTuning(const RadioProtocol::AltitudeConfigPacket&);
+const AltitudeTuningState& tuning();
+void setTuning(const AltitudeTuningState&);
 struct Gains { float kpPos, kpVel, kiVel, kdVel; };
 Gains gains(const ControlState&, const AltitudeControlState&);
 void reset(AltitudeControlState&);

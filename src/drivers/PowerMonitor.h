@@ -1,20 +1,6 @@
 #pragma once
 
-#include <Arduino.h>
-
-struct PowerState
-{
-    uint16_t voltageRaw = 0;
-    uint16_t currentRaw = 0;
-
-    float batteryVoltage = 0.0f;
-    float currentAmp = 0.0f;
-
-    float currentZeroVoltage = 0.0f;
-
-    uint32_t lastUpdateMs = 0;
-    bool healthy = false;
-};
+#include "DroneState.h"
 
 namespace PowerMonitor
 {

@@ -6,7 +6,7 @@
 #include "FlightManager.h"
 #include "FlightConfig.h"
 #include "NavigationRuntime.h"
-#include "AppTasks.h"
+#include "BarometerCalibService.h"
 
 namespace
 {

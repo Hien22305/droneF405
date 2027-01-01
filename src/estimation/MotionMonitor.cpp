@@ -4,6 +4,7 @@
 #include "DroneState.h"
 #include "FlightConfig.h"
 #include "FusionStatus.h"
+#include "SensorFlags.h"
 #include "GpsReader.h"
 #include "NavigationEstimator.h"
 #include "HomeReference.h"
@@ -18,7 +19,7 @@ double launchNorthScale=0.0,launchEastScale=0.0;
 float launchHomeNorthM=0.0f,launchHomeEastM=0.0f;
 float launchLocalP0=0.0f,launchLocalP1=0.0f;
 uint16_t launchLocalSession=0;
-uint16_t previousSource=RadioProtocol::MOTION_SOURCE_FLOW;
+uint16_t previousSource=SensorFlags::MOTION_SOURCE_FLOW;
 uint32_t lastPublish=0;
 
 constexpr double RAD=0.017453292519943295;
@@ -40,14 +41,14 @@ double wrapLonDiffDeg(double lonDeg,double refLonDeg){
 }
 
 bool validGpsCoordinates(const GpsData& gps,uint16_t gpsFlags){
-    using namespace RadioProtocol;
+    using namespace SensorFlags;
     return (gpsFlags&(GPS_FIX|GPS_POSITION))==(GPS_FIX|GPS_POSITION)&&
            gps.latE7>=-850000000L&&gps.latE7<=850000000L&&
            gps.lonE7>=-1800000000L&&gps.lonE7<=1800000000L;
 }
 
 bool validHomeCoordinates(const HomeReference::State& home,uint32_t nowMs){
-    using namespace RadioProtocol;
+    using namespace SensorFlags;
     constexpr uint16_t required=NAV_ORIGIN_READY|NAV_POSITION_VALID;
     return (home.flags&required)==required&&
            uint32_t(nowMs-home.positionMs)<AppConfig::GPS_FRESH_MS&&
@@ -71,7 +72,7 @@ void begin(){
     launchHomeNorthM=launchHomeEastM=0.0f;
     launchLocalP0=launchLocalP1=0.0f;
     launchLocalSession=0;
-    previousSource=RadioProtocol::MOTION_SOURCE_FLOW;
+    previousSource=SensorFlags::MOTION_SOURCE_FLOW;
     lastPublish=0;
 }
 
@@ -79,7 +80,7 @@ const State& state(){return out;}
 
 void update(const ImuState& imu,const MtfState&,const GpsData& gps,const BarometerState& baro,
     const AltitudeControlState& altitude,const PositionControlState& position){
-    using namespace RadioProtocol;
+    using namespace SensorFlags;
     const auto& e=NavigationEstimator::output();
     const auto& home=HomeReference::state();
     const uint32_t now=millis();

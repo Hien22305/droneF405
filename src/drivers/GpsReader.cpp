@@ -2,7 +2,7 @@
 #include "GpsReader.h"
 #include "GpsAutoConfig.h"
 #include "FlightConfig.h"
-#include "RadioProtocol.h"
+#include "SensorFlags.h"
 #include <string.h>
 namespace {
 #if defined(STM32_CORE_VERSION_MAJOR) && STM32_CORE_VERSION_MAJOR >= 3
@@ -112,7 +112,7 @@ void GpsReader::update(GpsData& state,bool allow,uint32_t budgetUs){
     }
 }
 uint16_t GpsReader::flags(const GpsData& g, uint32_t now) {
-    using namespace RadioProtocol;
+    using namespace SensorFlags;
     const auto fresh = [now](uint32_t t) { return uint32_t(now - t) < AppConfig::GPS_FRESH_MS; };
     uint16_t f = 0;
     if (g.frames && fresh(g.lastFrameMs)) f |= GPS_LINK;

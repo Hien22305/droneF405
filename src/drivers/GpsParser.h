@@ -1,35 +1,8 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "DroneState.h"
 
-// Portable parser: checksummed NMEA GGA/RMC/GSA/GSV, UBX NAV-PVT/NAV-DOP.
-// No GPS configuration writes. Position is kept as int32 degrees * 1e7.
-struct GpsData {
-    int32_t latE7 = 0, lonE7 = 0, altitudeMm = 0;
-    int32_t velN = 0, velE = 0, velD = 0, speed = 0, courseE5 = 0;
-    uint32_t hAccMm = 0, vAccMm = 0, sAccMmS = 0;
-    uint32_t epochMs = 0, sequence = 0, intervalMs = 0;
-    uint32_t positionMs = 0, velocityMs = 0, altitudeMs = 0;
-    uint32_t fixMs = 0, dopMs = 0, lastFrameMs = 0, lastPvtMs = 0;
-    // FC micros() at the final checksum byte of the last accepted NAV-PVT.
-    // Software receipt time, not PPS-synchronized measurement time.
-    uint32_t receivedUs = 0;
-    uint32_t pvtDuplicateTotal = 0, pvtTimeRejectTotal = 0, pvtTimeResyncTotal = 0;
-    uint32_t frames = 0, checksumErrors = 0, bytes = 0;
-    uint16_t hdop100 = 0, pdop100 = 0;
-    uint32_t usedMs = 0, viewMs = 0;
-    uint8_t satellitesView = 0;
-    bool usedValid = false, viewValid = false;
-    uint8_t satellites = 0, fixType = 0, quality = 0, protocol = 0;
-    bool positionValid = false, velocityValid = false, altitudeValid = false;
-    bool fixValid = false, hdopValid = false, pdopValid = false;
-    bool epochComplete = false; // matching GGA + RMC, or a complete NAV-PVT
-    bool accuracyValid = false, velocity3d = false, courseValid = false, epochValid = false;
-    uint32_t utcTimeMs = 0;
-    uint16_t utcYear = 0;
-    uint8_t utcMonth = 0, utcDay = 0, utcHour = 0, utcMinute = 0, utcSecond = 0;
-    bool utcDateTimeValid = false;
-};
 class GpsParser {
 public:
     GpsData data;

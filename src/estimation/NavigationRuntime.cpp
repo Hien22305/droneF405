@@ -1,5 +1,5 @@
 #include "NavigationRuntime.h"
-#include "AppExchange.h"
+#include "EstimatorIpc.h"
 #include <math.h>
 namespace {
 NavigationEstimator::Output out;

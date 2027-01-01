@@ -4,9 +4,12 @@
 #include <stddef.h>
 #include <math.h>
 #include <string.h>
+#include "DroneState.h"
+#include "SensorFlags.h"
 
 namespace RadioProtocol
 {
+    using namespace SensorFlags;
     // Separate pipe addresses isolate scheduled traffic from old ACK firmware.
     constexpr uint8_t UPLINK[6]={'R','C','2','U','P',0};
     constexpr uint8_t DOWNLINK[6]={'T','M','2','D','N',0};
@@ -88,12 +91,9 @@ namespace RadioProtocol
     };
 
     // ALT configuration is independent of SD logging.
-    constexpr uint32_t ALT_CONFIG_MAGIC = 0x414C5443UL; // ALTC
+    using ::ALT_CONFIG_MAGIC;
     constexpr uint32_t ALT_CONFIG_ACK_MAGIC = 0x414C5441UL; // ALTA
-    struct AltitudeConfigPacket {
-        uint32_t magic, revision;
-        float kpPos, kpVel, kiVel, kdVel, piScale, dScale;
-    };
+    using AltitudeConfigPacket = ::AltitudeTuningState;
     using AltitudeConfigAckPacket = AltitudeConfigPacket;
     static_assert(sizeof(AltitudeConfigPacket)==32, "ALT config must be 32 bytes");
     static_assert(sizeof(AltitudeConfigAckPacket)==32, "ALT ACK must be 32 bytes");
@@ -198,21 +198,6 @@ namespace RadioProtocol
         uint8_t statusFlags, sequence;
     };
 
-    // GPS flags 0..8 retain their old meanings. Extra flags describe time.
-    constexpr uint16_t GPS_LINK = 1U << 0;
-    constexpr uint16_t GPS_FIX = 1U << 1;
-    constexpr uint16_t GPS_POSITION = 1U << 2;
-    constexpr uint16_t GPS_ALTITUDE = 1U << 3;
-    constexpr uint16_t GPS_SPEED = 1U << 4;
-    constexpr uint16_t GPS_COURSE = 1U << 5;
-    constexpr uint16_t GPS_HDOP = 1U << 6;
-    constexpr uint16_t GPS_VIEW = 1U << 7;
-    constexpr uint16_t GPS_USED = 1U << 8;
-    constexpr uint16_t GPS_EPOCH = 1U << 9;
-    constexpr uint16_t GPS_UBX = 1U << 10; // otherwise NMEA UTC day for epochMs
-    constexpr uint16_t GPS_INTERVAL = 1U << 11;
-    constexpr uint16_t GPS_NED_VELOCITY = 1U << 12;
-    constexpr uint16_t GPS_ACCURACY = 1U << 13;
     constexpr uint32_t FAST_TELEMETRY_FRESH_MS = 300;
     constexpr uint32_t IMU_FRESH_MS = 800; // IMU1 now shares BASIC slots with SDL1.
     static_assert(sizeof(RcPacket) == 24, "RC size");
@@ -220,13 +205,6 @@ namespace RadioProtocol
     static_assert(sizeof(UiTelemetryPacket) == 32, "UI size");
     static_assert(sizeof(TuneTelemetryPacket) == 32, "IMU size");
     constexpr uint32_t MOTION_TELEMETRY_MAGIC=0x4D4F5431UL;
-    constexpr uint16_t MOTION_DISTANCE_VALID=1U, MOTION_SPEED_VALID=2U;
-    constexpr uint16_t MOTION_SOURCE_GPS=4U, MOTION_SOURCE_FLOW=8U;
-    constexpr uint16_t MOTION_LOCAL_REFERENCE=16U, MOTION_REFERENCE=32U;
-    constexpr uint16_t MOTION_MTF_CONTINUOUS=64U, MOTION_ALT_VALID=128U;
-    constexpr uint16_t MOTION_GPS_REFERENCE=256U, MOTION_BARO_VALID=512U;
-    constexpr uint16_t MOTION_HEADING_VALID=1024U, MOTION_ARMED=2048U;
-    constexpr uint16_t MOTION_PREDICTED=4096U;
     constexpr uint32_t MOTION_FRESH_MS=600U;
     struct MotionTelemetryPacket {
         uint32_t magic,fcMs,distanceCm;
@@ -253,50 +231,8 @@ namespace RadioProtocol
         uint8_t sequence;
     };
     static_assert(sizeof(GpsTelemetryPacket) == 32, "GPS1 size");
-    // HomeReference status flags shared across navigation and UI telemetry.
-    constexpr uint16_t NAV_ORIGIN_READY=1U<<0;
-    constexpr uint16_t NAV_POSITION_VALID=1U<<2;
-    constexpr uint16_t NAV_UP_VALID=1U<<3;
-    constexpr uint16_t NAV_COLLECTING=1U<<4;
-    constexpr uint16_t NAV_GPS_QUALITY=1U<<5;
-    constexpr uint16_t NAV_STATIONARY=1U<<6;
 
     constexpr uint32_t PID_CONFIG_ACK_MAGIC=0x50494441UL; // PIDA
     using PidConfigAckPacket=PidConfigPacket;
     static_assert(sizeof(PidConfigAckPacket)==32,"PID ACK size");
-}
-
-// Local estimator diagnostics. No RF transport.
-namespace WindTune {
-// WT01: body axes X forward, Y LEFT, Z UP; world is the ESKF local RH frame.
-// Microsecond timestamps wrap naturally; ages are in 0.1ms, 65535 unavailable.
-constexpr uint32_t DIAG_MAGIC=0x57544431UL;
-enum Flag : uint16_t {
-    ARMED=1U<<0,ESTIMATOR_OK=1U<<1,ATTITUDE_OK=1U<<2,VELOCITY_OK=1U<<3,
-    BARO_OK=1U<<4,RANGE_OK=1U<<5,IMU_OK=1U<<6,WIND_VALID=1U<<7,
-    VELOCITY_GPS=1U<<8,VELOCITY_FLOW_EKF=1U<<9,DRAG_ENABLED=1U<<10,
-    TERRAIN_UNCERTAIN=1U<<11,BIAS_OK=1U<<12,CLIPPED=1U<<13,
-    ROTATION_FAST=1U<<14,SATURATED=1U<<15
-};
-struct Fast {
-    uint32_t sampleUs;
-    float baroHeightM; // raw pre-dynamic-pressure height, not ESKF Z
-    uint16_t sequence,flags;
-    int16_t groundVelocityBodyMmS[3],specificForceMmSS[2];
-    uint16_t rangeVerticalMm,baroAge100Us,rangeAge100Us,velocityAge100Us;
-    int16_t accelBiasMmSS[2],windWorldMmS[2],eulerCd[3];
-    uint16_t gyroNormMilliRadS,airDensityMilliKgM3;
-};
-struct Diag {
-    uint32_t magic,sampleUs;
-    float windVariance[2];
-    int16_t innovationMmSS[2];
-    uint16_t testRatioMilli[2],sAccMmS,maxUpdateUs,imuWindowUs,session;
-};
-static_assert(sizeof(Fast)==48,"Wind fast: two 24-byte fragments");
-static_assert(sizeof(Diag)==32,"Wind diagnostics: one ACK");
-static_assert(offsetof(Fast,groundVelocityBodyMmS)==12,"Wind wire layout");
-// Fast JSON fields 1..22 follow the struct order, arrays expanded.
-// Slow fields 23..33: time, windVarXY, innovXY, ratioXY, sAcc, maxUpdate,
-// actual IMU averaging window, estimator session. Signed minima are invalid.
 }

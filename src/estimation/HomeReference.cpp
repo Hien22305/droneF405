@@ -2,13 +2,13 @@
 #include <math.h>
 #include "DroneState.h"
 #include "GpsReader.h"
-#include "RadioProtocol.h"
+#include "SensorFlags.h"
 #include "HomeReference.h"
 #include "FlightConfig.h"
 namespace HomeReference {
 namespace {
 using namespace HomeReferenceConfig;
-using namespace RadioProtocol;
+using namespace SensorFlags;
 State s;
 bool homeReady=false, homeAltitudeReady=false, collecting=false;
 bool seenPosition=false;
