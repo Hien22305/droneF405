@@ -749,7 +749,6 @@ void PositionController::begin(PositionControlState& s){
     s=PositionControlState{};s.initialized=true;velocityTargetInitialized=false;takeoffHoldPending=true;
     previousGpsPosUsed=false;dAccelFilterInitialized=false;holdFrameYawDeg=0;resetRecovery();
 }
-void PositionController::reset(PositionControlState& s){begin(s);}
 void PositionController::update(const ControlState& control,const ImuState& imu,
     const AltitudeControlState& altitude,PositionControlState& state){
     if(!state.initialized)begin(state);

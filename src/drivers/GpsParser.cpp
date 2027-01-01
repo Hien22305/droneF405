@@ -173,9 +173,6 @@ void GpsParser::markEpoch(uint32_t epoch, uint8_t protocol) {
     }
     data.epochMs = epoch; data.epochValid = true;
 }
-void GpsParser::feed(uint8_t c, uint32_t now) {
-    feed(c, now, now * 1000U);
-}
 void GpsParser::feed(uint8_t c, uint32_t now, uint32_t receivedUs) {
     ++data.bytes;
     if (uint32_t(now - lastByteMs) > 1000) resetStream();

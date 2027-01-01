@@ -720,7 +720,6 @@ void serviceRadio(DroneState& s){
     }
 
 }
-void captureBarometer(const DroneState&){ /* Captured by radio owner from its snapshot. */ }
 void beginGps(GpsData& s){
     uartRequest.job=AppMessages::UartJob::BeginGps;
     AppExchange::call(uartRequest,uartResponse,true);s=uartResponse.gps;

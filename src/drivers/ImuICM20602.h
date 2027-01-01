@@ -18,13 +18,6 @@ namespace ImuICM20602
         uint8_t accelClippingMask=0;
     };
     bool rawSample(RawSample&);
-    // Read-only navigation projection from the SAME internal quaternion and
-    // accelerometer. Pre-mount-offset tilt prevents subtracting gravity twice.
-    struct NavigationSample {
-        float forwardMps2=0, rightMps2=0, upMps2=0, yawDeg=0;
-        uint32_t sampleUs=0;
-    };
-    bool navigationSample(const ImuState& state, NavigationSample& result);
     bool begin(ImuState& state);
     // scheduled=true: main's 2ms scheduler owns the cadence (avoid double gating).
     void update(ImuState& state, bool scheduled=false);

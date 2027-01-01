@@ -12,10 +12,6 @@ public:
     // M2 = PB7 (TIM4_CH2 -> CCR2)
     // M3 = PB8 (TIM4_CH3 -> CCR3)
     // M4 = PB6 (TIM4_CH1 -> CCR1)
-    static constexpr uint8_t M1_PIN = PB9;
-    static constexpr uint8_t M2_PIN = PB7;
-    static constexpr uint8_t M3_PIN = PB8;
-    static constexpr uint8_t M4_PIN = PB6;
 
     static constexpr IRQn_Type DMA_IRQN = DMA1_Stream6_IRQn;
 

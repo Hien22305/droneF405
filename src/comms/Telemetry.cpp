@@ -4,12 +4,10 @@
 #include <STM32FreeRTOS.h>
 #include "Telemetry.h"
 #include "FlightLogger.h"
-#include "AltitudeController.h"
 #include "HomeReference.h"
 #include "MotionMonitor.h"
 #include "GpsReader.h"
 #include "NavigationEstimator.h"
-#include "FlightConfig.h"
 
 namespace
 {

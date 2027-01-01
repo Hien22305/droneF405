@@ -1,6 +1,5 @@
 #include "NavigationRuntime.h"
 #include "AppExchange.h"
-#include "FlightConfig.h"
 #include <math.h>
 namespace {
 NavigationEstimator::Output out;

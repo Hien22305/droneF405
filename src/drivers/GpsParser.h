@@ -37,9 +37,6 @@ public:
     uint32_t ackSequence = 0;
     uint8_t ackClass = 0, ackId = 0;
     bool ackAccepted = false;
-    void feed(uint8_t c, uint32_t nowMs);
-    // Runtime reader supplies both clocks; the two-argument API retains ms
-    // precision for portable callers/tests that do not have a micros clock.
     void feed(uint8_t c, uint32_t nowMs, uint32_t receivedUs);
     void resetStream();
     void expire(uint32_t nowMs);

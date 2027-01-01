@@ -20,11 +20,6 @@ enum PositionWaitReason : uint16_t {
     WAIT_XY_OTHER=1024, WAIT_ALT=2048, WAIT_IMU=4096, WAIT_PILOT=8192,
     WAIT_VEL_REJECTED=16384, WAIT_POS_REJECTED=32768
 };
-struct PositionDiagnostics {
-    uint32_t velocityAcceptedMs=0,positionAcceptedMs=0,waitEventWord=0;
-    uint16_t epochIntervalMs=0;
-};
-PositionDiagnostics positionDiagnostics();
 // Receiver qualification/failure reasons, independent of HOME and EKF gates.
 // Pass the current FC micros(); kinematicMps is the filtered NE mismatch.
 GpsQuality::Status gpsQualityStatus(uint32_t nowUs);
@@ -68,25 +63,6 @@ struct Output {
     bool attitudeValid=false;
     bool ready=false,healthy=false,heightValid=false,xyValid=false,headingValid=false;
 };
-// ALT diagnostics only. Units are SI; radio converts to cm-based units.
-// status low nibble: input 0=none,1=priming,2=gap/reprime,3=queued,
-// 4=nonfinite,5=stale,6=queue rejected. High nibble: latest fusion
-// 0=none,1=height accepted,2=bias-only accepted,3=dead-zone,4=rejected.
-// measurement/innovation/sampleUs/intervalMs always refer to that same fusion.
-struct AltitudeDiagnostics {
-    float baroMeasurementM=0,baroInnovationM=0;
-    float positionCorrectionMps=0,velocityCorrectionMps2=0;
-    uint32_t baroSampleUs=0,correctionWindowUs=0;
-    // Only fusion result 1 (height update) or 3 (accepted dead-zone).
-    // Bias-only result 2 must NOT refresh this height-aiding timestamp.
-    uint32_t baroHeightAcceptedUs=0;
-    uint16_t baroIntervalMs=0;
-    uint8_t status=0;
-    bool correctionsValid=false;
-};
-AltitudeDiagnostics altitudeDiagnostics(uint32_t nowUs);
-// Call only after the diagnostic payload was successfully queued. Single task.
-void altitudeDiagnosticsQueued(uint32_t nowUs);
 // One immutable barometer fusion event, SI units. delayedOutput is sampled
 // BEFORE correctOutput, at coreUs (not at the current predictor timestamp).
 // Gains are actually applied gains: zero on rejection/dead-zone. S is NaN
@@ -123,27 +99,15 @@ struct HeadingDiagnostics {
     uint8_t reject=0; // 0=OK,1=driver/stale,2=att,3=tilt,4=norm,5=horiz,6=gate30,7=ekf5sig,8=expired/yawSig
 };
 HeadingDiagnostics headingDiagnostics();
-struct GpsCoordinates {
-    float gpsZM=NAN,gpsVzMps=NAN;
-    uint32_t sequence=0,sampleMs=0;
-    uint16_t session=0,frameHeadingCd=0;
-    int32_t latE7=0,lonE7=0;
-    float northM=0,eastM=0,offsetXCm=0,offsetYCm=0;
-};
 void begin();
 // Observation-only: profile selection never enables/disables drag fusion.
 void setWindLogging(bool enabled);
 const WindTune::Fast& windTuneSnapshot();
 const WindTune::Diag& windTuneDiagnostics();
-void update(DroneState&);
 // Estimator task consumes immutable IMU records, never the live driver cache.
 void update(DroneState&,const ImuICM20602::RawSample&,bool healthy);
 void correctionState(float angleRate[3],double velocitySum[3],double positionSum[3]);
-void recordControlTiming(uint32_t elapsedUs,uint32_t sampleIntervalUs);
-void recordBackgroundTiming(uint32_t elapsedUs,unsigned task);
 const Output& output();
-const NavigationEskf::Filter& filter();
-bool motorReady();
 // Mask value 1 reserved; startup=2, numeric/IMU=4, height=8, timing=16, tilt=32.
 uint16_t motorBlockReasons();
 // Calibrated normalized FLOW, forward/right m/s at 1m; source timestamp.
@@ -152,6 +116,4 @@ uint16_t motorBlockReasons();
 bool submitFlow(uint32_t sampleUs,float forward,float right,float slantM,float rangeNoiseVariance,
                 const PosWaitDebug::Input* debug=nullptr);
 void barometerDatumChanged(uint32_t previousSampleMs);
-bool gpsCoordinates(int32_t& lat,int32_t& lon,float& north,float& east);
-bool gpsCoordinates(GpsCoordinates&);
 }

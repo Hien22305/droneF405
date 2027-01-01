@@ -4,7 +4,6 @@
 
 #include "FlightConfig.h"
 #include "ImuICM20602.h"
-#include "NavigationEstimator.h"
 #include "BiquadFilter.h"
 
 namespace
@@ -427,12 +426,3 @@ void ImuICM20602::update(ImuState& state, bool scheduled)
 }
 bool ImuICM20602::rawSample(RawSample& out){out=latest;return sampleHealthy;}
 const ImuICM20602::Diagnostics& ImuICM20602::diagnostics(){return ioDiagnostics;}
-// Compatibility observation from the active ESKF only.
-bool ImuICM20602::navigationSample(const ImuState& state,NavigationSample& out){
-    const auto& e=NavigationEstimator::output();
-    if(!e.healthy)return false;
-    float r,p,y;NavigationEskf::Filter::euler(e.nominal,r,p,y);
-    out.forwardMps2=cosf(y)*e.acceleration[0]+sinf(y)*e.acceleration[1];
-    out.rightMps2=sinf(y)*e.acceleration[0]-cosf(y)*e.acceleration[1];
-    out.upMps2=e.acceleration[2];out.yawDeg=state.yawDeg;out.sampleUs=e.sampleUs;return true;
-}

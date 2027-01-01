@@ -132,16 +132,6 @@ void Filter::updateImuProtection(const Nominal& before,const float gyro[3],const
                           gyroMagnitudeEnvelope_>imuProtection.gyroLimitRadS;
     accelBiasInhibitMask=highMotion?7U:accelClippingMask;
 }
-bool Filter::predict(const float gyro[3],const float force[3],float dt,uint8_t clippingMask){
-    if(!healthy)return false;
-    Nominal before=x;
-    predictionAccelBiasZ=x.ba[2];
-    if(!propagate(x,gyro,force,dt,&predictionAccelerationZ)){healthy=false;return false;}
-    updateImuProtection(before,gyro,force,dt,clippingMask);
-    predictionDiagnosticsValid=true;
-    predictCovariance(before,gyro,force,dt);
-    healthy=validatePrediction();return healthy;
-}
 bool Filter::predictBatch(const ImuSample* samples,unsigned count){
     if(!healthy||!samples||count==0||count>12)return false;
     Nominal midpoint=x;
@@ -389,10 +379,6 @@ bool Filter::range(float z,float variance,float& ratio){
     const float originalRatio=ratio;float adjustedRatio;
     const bool accepted=scalar(residual,h,adjustedVariance,5,adjustedRatio);
     ratio=originalRatio;return accepted;}
-bool Filter::flow(unsigned a,float z,float variance,float& ratio,float gateSigma){
-    if(a>1||x.p[2]-x.terrain<.05f||x.p[2]-x.terrain>2.3f)return false;
-    float r[3][3];rotation(x,r);if(r[2][2]<.82f)return false;
-    float h[N];float predicted=observation(x,1,a,h);return scalar(z-predicted,h,variance,gateSigma,ratio);}
 bool Filter::gravity(unsigned a,float z,float variance,float& ratio){
     if(a>2)return false;
     float h[N];float predicted=observation(x,2,a,h);return scalar(z-predicted,h,variance,5,ratio);}

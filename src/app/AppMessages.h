@@ -24,9 +24,9 @@ struct RadioInput {
     TuningRequest tuning[RADIO_PACKET_BUDGET];
     uint8_t tuningCount=0,exchanges=0;
 };
-enum class RadioJob : uint8_t { Begin, Poll, Telemetry, CaptureBarometer };
+enum class RadioJob : uint8_t { Begin };
 struct RadioRequest {
-    RadioJob job=RadioJob::Poll;
+    RadioJob job=RadioJob::Begin;
 };
 struct RadioResponse {
     RadioInput input;

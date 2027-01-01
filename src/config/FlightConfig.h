@@ -37,17 +37,10 @@ namespace Pins
     constexpr uint32_t MTF_RX = PC11;
     constexpr uint32_t MTF_TX = PC10;
 
-    // MicroSD (SDIO 1-bit: chỉ dùng D0/CK/CMD để không chạm MTF-02P trên PC10/PC11)
-    constexpr uint32_t SD_D0     = PC8;
-    constexpr uint32_t SD_CK     = PC12;
-    constexpr uint32_t SD_CMD    = PD2;
+    // MicroSD (SDIO 1-bit: D0=PC8, CK=PC12, CMD=PD2 cấu hình trực tiếp ở FlightLogger; không chạm MTF-02P trên PC10/PC11)
     constexpr uint32_t SD_DETECT = PA8;
 
-    // DShot300
-    constexpr uint32_t MOTOR_1 = PB9;
-    constexpr uint32_t MOTOR_2 = PB7;
-    constexpr uint32_t MOTOR_3 = PB8;
-    constexpr uint32_t MOTOR_4 = PB6;
+    // DShot300 (cấu hình trực tiếp TIM4 ở Dshot4F405: M1=PB9, M2=PB7, M3=PB8, M4=PB6)
 
     // Đo pin và dòng từ ESC
     constexpr uint32_t BATTERY_VOLTAGE =
@@ -70,8 +63,6 @@ namespace AppConfig
 
     // Chu kỳ module
     constexpr uint32_t IMU_INTERVAL_US = 2000;   // 500 Hz
-    constexpr uint32_t BMP_INTERVAL_MS = 20;     // 50 Hz
-    constexpr uint32_t DEBUG_INTERVAL_MS = 100;  // 10 Hz
 
     constexpr uint32_t GPS_BAUD = 115200;
     constexpr uint32_t GPS_FRESH_MS = 2000;
@@ -88,7 +79,6 @@ namespace AppConfig
 // --- ControlConfig.h ---
 namespace ControlConfig {
 constexpr float CONTROL_SPEED_LIMIT_CMS=350,CONTROL_ANGLE_LIMIT_DEG=40,CONTROL_I_LIMIT_DEG=10;
-constexpr uint32_t AUTO_HOLD_RECOVERY_STABLE_MS=0;
 }
 
 // --- AltitudeControlConfig.h ---
@@ -101,10 +91,8 @@ namespace AltitudeControlConfig {
     constexpr float TAKEOFF_THROTTLE_RETURN_US_PER_S = 600.0f;
     constexpr float VERTICAL_STICK_DEADBAND_CMS = 5.0f;
     constexpr float LAND_SLOW_HEIGHT_CM = 100.0f;
-    constexpr float LAND_AUTO_HEIGHT_CM = 30.0f;
     constexpr float LAND_HEIGHT_CM = 5.0f;
     constexpr float LAND_APPROACH_SPEED_CMS = 40.0f;
-    constexpr float LAND_TOUCHDOWN_SPEED_CMS = 40.0f;
     constexpr uint32_t LAND_DISARM_MS = 500;
     constexpr uint32_t FAILSAFE_DESCENT_DELAY_MS = 500;
     constexpr float MAX_PILOT_VEL_UP_CMS = 200.0f;
@@ -178,14 +166,4 @@ constexpr float MAG_CURRENT_COMP[3] = {9.77f, -8.72f, -4.66f};
 constexpr int8_t BODY_AXIS[3] = {0, 1, 2};
 constexpr float BODY_SIGN[3] = {-1.0f, -1.0f, 1.0f};
 constexpr float MAX_HEADING_TILT_DEG = 70.0f;
-constexpr uint32_t HEADING_FRESH_MS=200, GPS_FRESH_MS=2000;
-constexpr uint32_t ORIGIN_WINDOW_MS=120000;
-constexpr uint16_t MIN_ORIGIN_SAMPLES=60;
-constexpr uint16_t MAX_ORIGIN_HDOP100=200;
-constexpr uint8_t MIN_ORIGIN_SATS=6;
-constexpr int32_t MAX_STATIONARY_SPEED_MMS=500;
-constexpr float MAX_STATIONARY_GYRO_DPS=3.0f;
-constexpr float MAX_ORIGIN_RADIUS_M=5.0f;
-// This mode does NOT detect all slow translation: the operator must keep
-// the drone on a stationary support until progress reaches 100 percent.
 }

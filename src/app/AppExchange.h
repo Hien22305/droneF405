@@ -17,9 +17,6 @@ void receive(AppMessages::SensorRequest&);
 void reply(const AppMessages::RadioResponse&);
 void reply(const AppMessages::UartResponse&);
 void reply(const AppMessages::SensorResponse&);
-// Control-owner diagnostics, visible in the debugger. Index: radio, UART, I2C.
-struct Diagnostics { uint32_t calls[3]{},maxRoundTripUs[3]{}; };
-const Diagnostics& diagnostics();
 // Runtime: reads and writes never wait for another task or hardware.
 void publish(const AppMessages::FlightState&);
 void publish(const AppMessages::FlightStatus&);

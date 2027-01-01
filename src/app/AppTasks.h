@@ -14,7 +14,6 @@ void recordTiming(uint32_t costUs,uint32_t intervalUs,const uint32_t (&stageUs)[
 void publishFlight(const DroneState&);
 void beginRadio(DroneState&);
 void serviceRadio(DroneState&);
-void captureBarometer(const DroneState&);
 void beginGps(GpsData&);
 void finishUartStartup(MtfState&,bool sdReady);
 void serviceGps(GpsData&,bool allowConfiguration,uint32_t budgetUs);

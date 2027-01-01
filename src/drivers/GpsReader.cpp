@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include "GpsReader.h"
+#include "GpsAutoConfig.h"
 #include "FlightConfig.h"
 #include "RadioProtocol.h"
 #include <string.h>
@@ -89,8 +90,6 @@ void GpsReader::begin(GpsData& state){
     baudMethod=1;upgradeFinished=false;portPhase=PortPhase::Searching;
     reserveRx(gpsSerial,0);gpsSerial.begin(currentBaud);
 }
-uint32_t GpsReader::baudRate(){return currentBaud;}
-const GpsAutoConfig::Status& GpsReader::configStatus(){return config.status();}
 void GpsReader::update(GpsData& state,bool allow,uint32_t budgetUs){
     const uint32_t beginUs=micros();unsigned bytes=0;
     while(bytes<192&&uint32_t(micros()-beginUs)<budgetUs&&gpsSerial.available()){

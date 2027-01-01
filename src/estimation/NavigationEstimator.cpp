@@ -16,7 +16,7 @@ using namespace NavigationEskf;
 CCM_ZERO CcmInitialized<Filter> ekfStorage;
 auto& ekf=ekfStorage.value;
 Output out;
-PositionDiagnostics posDiagnostics;
+uint32_t waitEventWord=0;
 GpsQuality::Checker gpsQuality;
 uint16_t currentWaitReasons=0,waitEventCounter=0;
 PosWaitDebug::Input flowDebugInput;
@@ -133,9 +133,7 @@ CCM_ZERO CcmInitialized<WindImuOutput[8]> windStorage;
 auto& windConsumed=windStorage.value;
 unsigned windConsumedHead=0,windConsumedCount=0;
 float acceptedFlowSlantM=0;
-int32_t consumedLat=0,consumedLon=0;
-float consumedNorth=0,consumedEast=0,verticalAcceleration=0;
-float consumedGpsZM=NAN,consumedGpsVzMps=NAN;
+float verticalAcceleration=0;
 // Height-only qualification. Horizontal estimation/controller gains are kept.
 struct RangeTracker {
     uint32_t sampleMs=0,sinceMs=0;
@@ -489,7 +487,8 @@ constexpr unsigned BARO_SAMPLE_MIN_US=20000, BARO_SAMPLE_MAX_US=70000;
 // Never substitute a first filtered sample after a gap/datum change as if it
 // were current. Re-prime and wait for a consecutive pair instead. Inverting
 // across a missing native sample would invent an impulse.
-AltitudeDiagnostics altitudeDiag;
+uint16_t baroIntervalMs=0;
+uint8_t baroStatus=0;
 AltitudeFusionDiagnostics altitudeFusionDiag;
 // Logging only. Keep independent Z/Vz between explicit seeds; never feed these
 // values into the ESKF, source health or controllers. Attitude and accel bias
@@ -527,10 +526,7 @@ struct ImuVerticalPrediction {
 } imuVertical;
 // Do not reuse event IDs across begin()/numeric recovery/datum changes.
 uint32_t altitudeFusionSequence=0;
-float correctionPositionSum=0,correctionVelocitySum=0;
-uint32_t correctionStartUs=0;
-bool correctionSamples=false;
-void inputStatus(uint8_t status){altitudeDiag.status=(altitudeDiag.status&0xf0)|status;}
+void inputStatus(uint8_t status){baroStatus=(baroStatus&0xf0)|status;}
 struct BaroInput {
     float previous=0;
     uint32_t sampleUs=0;
@@ -744,8 +740,6 @@ void correctOutput(uint32_t nowUs){
         delayedOutput.v[a]+=dv[a];delayedOutput.p[a]+=dp[a];
         predictor.bg[a]=ekf.x.bg[a];predictor.ba[a]=ekf.x.ba[a];
     }
-    if(!correctionStartUs)correctionStartUs=nowUs-uint32_t(dt*1e6f);
-    correctionPositionSum+=dp[2];correctionVelocitySum+=dv[2];correctionSamples=true;
     // Cheap additive history corrections; NO replay of quaternion/IMU history.
     for(unsigned k=0;k<count;++k){
         auto& h=history[(head+k)%IMUS].output;
@@ -1149,8 +1143,7 @@ void fuse(const Event& e){
         baroDiag.baseVarianceM2=e.z[1];baroDiag.appliedVarianceM2=measurementVariance;
         baroDiag.adaptiveScale=1.0f;baroDiag.gateSigma=gate;
         baroDiag.sampleUs=e.t;
-        altitudeDiag.baroMeasurementM=measurement;altitudeDiag.baroInnovationM=innovation;
-        altitudeDiag.baroSampleUs=e.t;altitudeDiag.baroIntervalMs=uint16_t(e.z[4]);
+        baroIntervalMs=uint16_t(e.z[4]);
         auto& debug=altitudeFusionDiag;
         debug.before[0]=ekf.x.p[2];debug.before[1]=ekf.x.v[2];debug.before[2]=ekf.x.baroBias;
         debug.delayedOutput[0]=delayedOutput.p[2];debug.delayedOutput[1]=delayedOutput.v[2];
@@ -1176,11 +1169,11 @@ void fuse(const Event& e){
         uint8_t result=ok?(biasOnly?2:1):4;
         if(ok){
             if(datum)baroDatumPending=false;
-            if(!biasOnly){out.heightUs=e.t;altitudeDiag.baroHeightAcceptedUs=e.t;}
+            if(!biasOnly)out.heightUs=e.t;
         }else baroDiag.gainZ=baroDiag.gainVz=baroDiag.gainBias=0;
         // No dead-zone that refreshes age while skipping the covariance update.
         baroDiag.fusionResult=result;
-        altitudeDiag.status=(altitudeDiag.status&0x0f)|(result<<4);
+        baroStatus=(baroStatus&0x0f)|(result<<4);
         out.baroRatio=ratio;
         debug.after[0]=ekf.x.p[2];debug.after[1]=ekf.x.v[2];debug.after[2]=ekf.x.baroBias;
         debug.gain[0]=baroDiag.gainZ;debug.gain[1]=baroDiag.gainVz;debug.gain[2]=baroDiag.gainBias;
@@ -1188,7 +1181,7 @@ void fuse(const Event& e){
         debug.variance[2]=baroDiag.innovationVarianceM2;
         debug.measurementM=measurement;debug.innovationM=innovation;debug.testRatio=ratio;
         debug.pressureCorrectionM=measurement-e.z[0];
-        debug.intervalMs=altitudeDiag.baroIntervalMs;debug.status=altitudeDiag.status;
+        debug.intervalMs=baroIntervalMs;debug.status=baroStatus;
         if(++altitudeFusionSequence==0)++altitudeFusionSequence;
         debug.sequence=altitudeFusionSequence;
     }else if(e.kind==RANGE){
@@ -1486,9 +1479,6 @@ void fuse(const Event& e){
         out.gpsVX=aligned?g.z[3]:NAN;out.gpsVY=aligned?-g.z[4]:NAN;
         out.gpsSequence=g.sequence;out.consumedGpsSampleUs=g.t;out.consumedGpsMs=g.sourceMs;
         out.gpsHAccCm=g.hAccCm;out.gpsSAccCms=g.sAccCms;out.gpsFix=g.fix;out.gpsSats=g.sats;
-        consumedLat=g.lat;consumedLon=g.lon;consumedNorth=g.north;consumedEast=g.east;
-        consumedGpsZM=g.z[2];
-        consumedGpsVzMps=g.z[5];
         // Record actual accepted aid independently; rejecting one channel must
         // not hide a successful update from the other channel.
         if(pos||vel)out.gpsUs=g.t;
@@ -1589,7 +1579,7 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
     const float flowHeight=flowSlant*flowRotation[2][2];
     out.altitudeSourceFlags=uint8_t((rangeOwnsHeightAt(coreUs)?1U:0U)|(terrainCandidate?2U:0U)|
         (terrainRangeMode?4U:0U)|(freshRange?8U:0U)|
-        ((altitudeDiag.status>>4)==2?16U:0U)|(altBaroTestActive?32U:0U)|
+        ((baroStatus>>4)==2?16U:0U)|(altBaroTestActive?32U:0U)|
         ((out.gpsVerticalAccepted&2U)?64U:0U));
     const bool flowEnvelope=flowSlant>0&&out.flowUs&&uint32_t(raw.sampleUs-out.flowUs)<FLOW_CONTROL_MAX_AGE_US&&
         flowHeight>=.05f&&flowHeight<=FLOW_MAX_HEIGHT_M&&flowRotation[2][2]>.82f;
@@ -1659,8 +1649,6 @@ void publish(DroneState& s,const ImuICM20602::RawSample& raw,uint32_t nowUs,uint
         (predictionCoast?PREDICTION_COAST:0)|(flowCoast&&!gpsFullAid?FLOW_ACQUIRING:0)|
         (out.velocitySigma>=.5f||(gpsAnyAid&&!gpsFullAid&&out.positionSigma>=GPS_PARTIAL_MAX_POS_SIGMA_M)?UNCERTAINTY_HIGH:0)|
         (!out.healthy?NUMERIC_INVALID:0);
-    posDiagnostics.velocityAcceptedMs=asMs(gpsVelocityUs,nowUs,now);
-    posDiagnostics.positionAcceptedMs=asMs(gpsPositionUs,nowUs,now);
     currentWaitReasons=(!gpsVelocityUs?WAIT_VEL_NEVER:
         uint32_t(raw.sampleUs-gpsVelocityUs)>=GPS_VEL_VALID_US?WAIT_VEL_STALE:0)|
         (!gpsPositionUs?WAIT_POS_NEVER:
@@ -1701,7 +1689,7 @@ void begin(){
     gpsQuality.reset();
     gpsRest=GpsRestDetector{};
     baroBiasReference.reset();ekf.setBaroBiasLearning(false);
-    posDiagnostics=PositionDiagnostics{};currentWaitReasons=waitEventCounter=0;
+    waitEventWord=0;currentWaitReasons=waitEventCounter=0;
     flowDebugInput=PosWaitDebug::Input{};flowDebugEvent={};flowDebugPending=false;
     flowDebugDrops=flowDebugDropsInFlight=0;
     flowDebugSequence=waitDebugMs=0;waitDebugAge=UINT16_MAX;
@@ -1713,8 +1701,7 @@ void begin(){
     gpsPositionUs=gpsVelocityUs=gpsVzUs=0;
     gpsVzDiag={};
     gpsPartialSinceUs=0;gpsPartialActive=false;
-    altitudeDiag=AltitudeDiagnostics{};altitudeFusionDiag=AltitudeFusionDiagnostics{};correctionPositionSum=correctionVelocitySum=0;
-    correctionStartUs=0;correctionSamples=false;
+    baroIntervalMs=0;baroStatus=0;altitudeFusionDiag=AltitudeFusionDiagnostics{};
     lastBaro=lastRange=lastGps=lastGround=lastFlowAttempt=groundQuietSince=0;
     initialized=fault=gpsDatum=wasArmed=baroDatumPending=false;
     altBaroTestActive=false;
@@ -1740,39 +1727,14 @@ GpsQuality::Status gpsQualityStatus(uint32_t nowUs){return gpsQuality.status(now
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics(){return altitudeFusionDiag;}
 const GpsVzDiagnostics& gpsVzDiagnostics(){return gpsVzDiag;}
 HeadingDiagnostics headingDiagnostics(){return headingDiag;}
-AltitudeDiagnostics altitudeDiagnostics(uint32_t nowUs){
-    AltitudeDiagnostics d=altitudeDiag;
-    d.correctionWindowUs=correctionStartUs?uint32_t(nowUs-correctionStartUs):0;
-    d.correctionsValid=correctionSamples&&d.correctionWindowUs>0;
-    if(d.correctionsValid){
-        const float scale=1e6f/d.correctionWindowUs;
-        d.positionCorrectionMps=correctionPositionSum*scale;
-        d.velocityCorrectionMps2=correctionVelocitySum*scale;
-    }
-    return d;
-}
-void altitudeDiagnosticsQueued(uint32_t nowUs){
-    correctionPositionSum=correctionVelocitySum=0;correctionStartUs=nowUs;correctionSamples=false;
-}
-const Filter& filter(){return ekf;}
 uint16_t motorBlockReasons(){
     return (!out.ready?2:0)|(!out.healthy?4:0)|
         (!out.heightValid?8:0)|
         (fmaxf(ekf.covariance[0][0],ekf.covariance[1][1])>.04f?32:0);
 }
-bool motorReady(){return motorBlockReasons()==0;}
-void recordControlTiming(uint32_t elapsedUs,uint32_t intervalUs){
-    if(elapsedUs>out.fastMaxUs)out.fastMaxUs=elapsedUs;
-    out.fastDtUs=intervalUs;
-    if(intervalUs>2500)++out.fastLateCount;
-}
-void recordBackgroundTiming(uint32_t elapsedUs,unsigned task){
-    if(elapsedUs>out.backgroundMaxUs){out.backgroundMaxUs=elapsedUs;out.backgroundTask=task;}
-}
-PositionDiagnostics positionDiagnostics(){return posDiagnostics;}
 void recordPositionWait(uint16_t extraReasons){
     ++waitEventCounter;
-    posDiagnostics.waitEventWord=(uint32_t(waitEventCounter)<<16)|uint16_t(currentWaitReasons|extraReasons);
+    waitEventWord=(uint32_t(waitEventCounter)<<16)|uint16_t(currentWaitReasons|extraReasons);
     waitDebugMs=millis();waitDebugPhase=controlDebugPhase;waitDebugFlags=controlDebugFlags|(flowAcquired?32U:0U);
     const uint32_t age=out.flowUs?uint32_t(micros()-out.flowUs)/1000U:UINT32_MAX;
     waitDebugAge=uint16_t(age>65534?65535:age);
@@ -1796,22 +1758,9 @@ PosWaitDebug::Snapshot positionWaitDebug(){
     d.controlFlags=controlDebugFlags|(flowAcquired?32U:0U);d.phase=controlDebugPhase;
     const auto& h=out.sources[unsigned(Source::Flow)];
     d.accepted=h.accepted;d.rejected=h.rejected;d.numericRejected=h.numericRejected;
-    d.waitMs=waitDebugMs;d.waitWord=posDiagnostics.waitEventWord;d.waitFlowAgeMs=waitDebugAge;
+    d.waitMs=waitDebugMs;d.waitWord=waitEventWord;d.waitFlowAgeMs=waitDebugAge;
     d.waitPhase=waitDebugPhase;d.waitControlFlags=waitDebugFlags;
     return d;
-}
-bool gpsCoordinates(int32_t& lat,int32_t& lon,float& north,float& east){
-    if(!out.consumedGpsSampleUs)return false;
-    lat=consumedLat;lon=consumedLon;north=consumedNorth;east=consumedEast;return true;
-}
-bool gpsCoordinates(GpsCoordinates& result){
-    if(!gpsCoordinates(result.latE7,result.lonE7,result.northM,result.eastM))return false;
-    result.sequence=out.gpsSequence;result.sampleMs=out.consumedGpsMs;result.session=out.session;
-    result.frameHeadingCd=uint16_t(lroundf(out.frameHeadingDeg*100))%36000;
-    result.offsetXCm=result.offsetYCm=0;
-    result.gpsZM=consumedGpsZM;
-    result.gpsVzMps=consumedGpsVzMps;
-    return true;
 }
 bool submitFlow(uint32_t t,float forward,float right,float slantM,float rangeNoiseVariance,const PosWaitDebug::Input* debug){
     if(!isfinite(forward)||!isfinite(right)||fabsf(forward)>FLOW_MAX_RATE_RAD_S||fabsf(right)>FLOW_MAX_RATE_RAD_S||
@@ -1843,17 +1792,11 @@ void barometerDatumChanged(uint32_t previousSampleMs){
     baroDatumPending=true;lastBaro=previousSampleMs;baroInput.reset();
     ekf.barometerDiagnostics=BarometerDiagnostics{};
     altitudeFusionDiag=AltitudeFusionDiagnostics{};
-    altitudeDiag.baroSampleUs=0;altitudeDiag.baroIntervalMs=0;altitudeDiag.status=0;
-    altitudeDiag.baroHeightAcceptedUs=0;
+    baroIntervalMs=0;baroStatus=0;
     for(unsigned i=0;i<eventCount;){
         if(events[i].kind==BAROMETER){for(unsigned j=i+1;j<eventCount;++j)events[j-1]=events[j];--eventCount;}
         else ++i;
     }
-}
-void update(DroneState& s){
-    ImuICM20602::RawSample raw;
-    const bool healthy=ImuICM20602::rawSample(raw);
-    update(s,raw,healthy);
 }
 void correctionState(float angleRate[3],double velocitySum[3],double positionSum[3]){
     for(unsigned a=0;a<3;++a){
@@ -2044,7 +1987,6 @@ void update(DroneState& s,const ImuICM20602::RawSample& input,bool healthy){
         }
     }else groundStableSince=0;
     if(!groundDatumEligible)groundDatumHeld=false;
-    if(s.gps.protocol==2&&s.gps.epochValid)posDiagnostics.epochIntervalMs=uint16_t(s.gps.intervalMs>65535?65535:s.gps.intervalMs);
     const auto& gps=s.gps;const auto& nav=HomeReference::state();
     // Qualification is independent of HOME and runs on distinct receiver
     // epochs even before a local origin exists. Queued events retain the

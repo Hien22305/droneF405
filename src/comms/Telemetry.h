@@ -1,6 +1,7 @@
 #pragma once
 #include "DroneState.h"
-#include "NavigationEstimator.h"
+#include "GpsQuality.h"
+#include "RadioProtocol.h"
 #include "HomeReference.h"
 #include "MotionMonitor.h"
 namespace Telemetry {

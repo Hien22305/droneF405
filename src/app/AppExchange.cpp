@@ -30,7 +30,6 @@ CCM_ZERO Channel<AppMessages::UartRequest,AppMessages::UartResponse> uart;
 CCM_ZERO Channel<AppMessages::SensorRequest,AppMessages::SensorResponse> sensor;
 TaskHandle_t controlOwner=nullptr;
 bool startupClosed=false;
-AppExchange::Diagnostics stats;
 AppExchange::RuntimeDiagnostics runtimeStats;
 template<class T,unsigned Depth=1> struct Topic {
     StaticQueue_t control{};uint8_t bytes[sizeof(T)*Depth];QueueHandle_t queue=nullptr;
@@ -56,19 +55,13 @@ CCM_ZERO Topic<AppMessages::EstimatorCommand,24> estimatorQueue;
 
 template<class Request,class Response>
 void call(Channel<Request,Response>& channel,const Request& request,Response& response,
-          bool startup,unsigned index) {
+          bool startup) {
     configASSERT(controlOwner&&controlOwner==xTaskGetCurrentTaskHandle());
     configASSERT(startup&&!startupClosed);
-    const uint32_t start=micros();
     configASSERT(xQueueSend(channel.requests,&request,0)==pdPASS);
     // Blocking sensor calibration is permitted before Rate starts, never in flight.
     configASSERT(xQueueReceive(channel.responses,&response,
                  pdMS_TO_TICKS(15000))==pdPASS);
-    const uint32_t cost=micros()-start;
-    if(!startup){
-        ++stats.calls[index];
-        if(cost>stats.maxRoundTripUs[index])stats.maxRoundTripUs[index]=cost;
-    }
 }
 }
 namespace AppExchange {
@@ -81,16 +74,15 @@ void begin(){
 }
 void bindControlOwner(){configASSERT(!controlOwner);controlOwner=xTaskGetCurrentTaskHandle();}
 void closeStartup(){configASSERT(controlOwner==xTaskGetCurrentTaskHandle());startupClosed=true;}
-void call(const AppMessages::RadioRequest& q,AppMessages::RadioResponse& r,bool startup){::call(radio,q,r,startup,0);}
-void call(const AppMessages::UartRequest& q,AppMessages::UartResponse& r,bool startup){::call(uart,q,r,startup,1);}
-void call(const AppMessages::SensorRequest& q,AppMessages::SensorResponse& r,bool startup){::call(sensor,q,r,startup,2);}
+void call(const AppMessages::RadioRequest& q,AppMessages::RadioResponse& r,bool startup){::call(radio,q,r,startup);}
+void call(const AppMessages::UartRequest& q,AppMessages::UartResponse& r,bool startup){::call(uart,q,r,startup);}
+void call(const AppMessages::SensorRequest& q,AppMessages::SensorResponse& r,bool startup){::call(sensor,q,r,startup);}
 void receive(AppMessages::RadioRequest& q){radio.receive(q);}
 void receive(AppMessages::UartRequest& q){uart.receive(q);}
 void receive(AppMessages::SensorRequest& q){sensor.receive(q);}
 void reply(const AppMessages::RadioResponse& r){radio.reply(r);}
 void reply(const AppMessages::UartResponse& r){uart.reply(r);}
 void reply(const AppMessages::SensorResponse& r){sensor.reply(r);}
-const Diagnostics& diagnostics(){return stats;}
 #define MAILBOX(Type,topic) \
 void publish(const AppMessages::Type& v){topic.publish(v);} \
 bool read(AppMessages::Type& v){return topic.read(v);}

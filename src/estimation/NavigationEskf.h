@@ -81,7 +81,6 @@ public:
     mutable uint8_t validationFailure=0;
     uint8_t lastRejectedValidation=0;
     void reset(const float specificForce[3], float height=0);
-    bool predict(const float gyro[3],const float force[3],float dt,uint8_t clippingMask=0);
     // Integrate EVERY input sample; predict covariance once per short batch.
     bool predictBatch(const ImuSample* samples,unsigned count);
     static bool propagate(Nominal&,const float gyro[3],const float force[3],float dt,
@@ -104,8 +103,6 @@ public:
     // Optional final argument preserves existing four-argument callers.
     bool barometer(float height,float variance,float& ratio,float gateSigma=5.0f);
     bool range(float slant,float variance,float& ratio);
-    // Optional gate keeps existing four-argument callers at the previous 3 sigma.
-    bool flow(unsigned axis,float normalizedVelocity,float variance,float& ratio,float gateSigma=3.0f);
     // Independent measured slant range for FLOW only; other sensor models stay unchanged.
     static float flowObservation(const Nominal&,unsigned axis,float slantM,float h[N]);
     bool flowWithRange(unsigned axis,float normalizedVelocity,float slantM,float variance,

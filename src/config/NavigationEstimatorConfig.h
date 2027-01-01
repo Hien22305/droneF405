@@ -15,7 +15,7 @@ constexpr unsigned HEADING_COAST_US=1500000,HEADING_ACQUIRE_US=200000;
 constexpr unsigned HEADING_FUSION_INTERVAL_US=50000; // 20 Hz max compass fusion
 constexpr unsigned HEADING_MAX_COAST_US=20000000;    // 20 s max airborne gyro-only heading coast
 constexpr float HEADING_ACQUIRE_SPREAD_DEG=5,HEADING_GATE_DEG=30,HEADING_STD_DEG=8;
-constexpr unsigned GPS_POS_INTERVAL_US=100000,GPS_POS_VALID_US=1200000,GPS_VEL_VALID_US=1000000;
+constexpr unsigned GPS_POS_VALID_US=1200000,GPS_VEL_VALID_US=1000000;
 // A single accepted GPS channel can support short prediction, not unlimited
 // position hold. A second fresh GPS channel or fresh FLOW restores full aid.
 constexpr unsigned GPS_PARTIAL_AID_MAX_US=2000000;
@@ -51,7 +51,6 @@ constexpr unsigned BARO_DELAY_US=0;
 // Negative shifts forward (wait for IMU); zero disables the shift; positive
 // shifts backward. -6ms is a timing trial, not a measured physical latency.
 constexpr int RANGE_DELAY_US=-6000;
-constexpr unsigned MAX_UPDATE_US=1200;
 constexpr unsigned MAX_SCALAR_UPDATES_PER_TICK=6;
 constexpr unsigned GROUND_INTERVAL_US=100000;
 // Laser Z is independent of ALT/POS and of the FLOW horizontal ceiling.
@@ -138,9 +137,6 @@ constexpr float MAX_YAW_STD_RAD=.35f;
 constexpr float GYRO_NOISE=.0012f,ACCEL_NOISE=.035f;
 constexpr float GYRO_BIAS_RW=.00005f,ACCEL_BIAS_RW=.0005f;
 constexpr float BARO_BIAS_RW=.005f,TERRAIN_RW=.01f;
-constexpr bool USB_DEBUG=true;
-constexpr bool USB_DEBUG_DISARM_ONLY=true;
-constexpr unsigned USB_DEBUG_INTERVAL_MS=100;
 static_assert(RANGE_MAX_DISTANCE_M>0&&RANGE_MAX_DISTANCE_M<=6.0f,"Range exceeds driver envelope");
 static_assert(HEADING_FUSION_INTERVAL_US>=10000&&HEADING_MAX_COAST_US>HEADING_COAST_US,"Invalid heading coast timing");
 static_assert(FLOW_MAX_HEIGHT_M>0&&FLOW_MAX_HEIGHT_M<=1.8f,"Flow exceeds horizontal envelope");
