@@ -228,8 +228,6 @@ namespace
 
         state.voltageRaw = voltageRaw;
         state.currentRaw = currentRaw;
-        state.voltageAdc = voltageAdc;
-        state.currentAdc = currentAdc;
 
         if (!filterInitialized)
         {
@@ -278,8 +276,6 @@ void PowerMonitor::begin(PowerState& state)
 
     state.voltageRaw = 0;
     state.currentRaw = 0;
-    state.voltageAdc = 0.0f;
-    state.currentAdc = 0.0f;
     state.batteryVoltage = 0.0f;
     state.currentAmp = 0.0f;
     state.lastUpdateMs = dmaInitialized ? millis() : 0;

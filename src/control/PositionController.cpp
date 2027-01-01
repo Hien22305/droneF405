@@ -92,10 +92,6 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
 
     constexpr float BRAKE_COMPLETE_SPEED_CMS = 5.0f;
 
-    constexpr float NOMINAL_CONTROL_DT_S = 0.002f;
-    constexpr float MIN_CONTROL_DT_S = 0.001f;
-    constexpr float MAX_CONTROL_DT_S = 0.010f;
-
     void clearControllerOutput(PositionControlState& state)
     {
         velocityTargetInitialized = false;
@@ -364,11 +360,6 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
             pilotVelocityX,
             pilotVelocityY
         );
-
-        // Pilot velocity is stored in the same fixed frame as the estimator
-        // for telemetry/debugging. It is a command, not a position estimate.
-        state.pilotVelocityXCms = pilotVelocityX;
-        state.pilotVelocityYCms = pilotVelocityY;
 
         if (anyStickActive)
         {

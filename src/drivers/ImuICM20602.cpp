@@ -254,7 +254,6 @@ namespace
         state.gyroRollDps = 0.0f;
         state.gyroPitchDps = 0.0f;
         state.gyroYawDps = 0.0f;
-        state.yawRateDps = 0.0f;
 
         state.accRollDeg = 0.0f;
         state.accPitchDeg = 0.0f;

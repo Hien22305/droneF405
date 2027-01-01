@@ -31,33 +31,26 @@ void recordPositionRecovery(uint8_t flags,uint8_t phase);
 struct Output {
     NavigationEskf::Nominal nominal;
     float acceleration[3]={}, positionSigma=0,velocitySigma=0,yawSigma=0;
-    float flowRatio=0,gpsPosRatio=0,gpsVelRatio=0,rangeRatio=0,baroRatio=0;
-    float gpsX=0,gpsY=0,gpsVX=0,gpsVY=0,mtfVX=0,mtfVY=0;
-    float frameHeadingDeg=0,gpsHAccCm=0,gpsSAccCms=0;
+    float flowRatio=0,gpsPosRatio=0,gpsVelRatio=0;
+    float frameHeadingDeg=0;
     uint32_t sampleUs=0,flowUs=0,gpsUs=0,heightUs=0,rangeUs=0,gpsSequence=0;
     uint32_t consumedGpsSampleUs=0;
-    uint32_t consumedGpsMs=0;
     uint16_t session=1,dropped=0,maxUpdateUs=0;
     // Local USB diagnostics only; radio protocol remains unchanged.
     // faultMask: raw IMU=1, input dt=2, history full=4, core numeric=8, output numeric=16.
     // lastFaultMask retains the OR of previous faults across disarmed recovery.
-    uint32_t faultMask=0,lastFaultMask=0,recoveries=0,predictCount=0;
-    uint32_t lastUpdateUs=0,lastImuDtUs=0,maxImuDtUs=0,lagUs=0;
-    uint32_t fastMaxUs=0,fastDtUs=0,fastLateCount=0;
-    uint32_t backgroundMaxUs=0,backgroundTask=0;
-    float trackAngleRad=0,trackVelocity=0,trackPosition=0;
+    uint32_t faultMask=0,lastFaultMask=0,predictCount=0;
+    uint32_t lastUpdateUs=0,lastImuDtUs=0,maxImuDtUs=0;
+    float trackVelocity=0,trackPosition=0;
     // Same current-horizon covariance estimates used by heightValid (SI).
     float heightSigma=0,verticalVelocitySigma=0;
     // 1=not ready,2=unhealthy,4=no accepted height,8=height age >=700ms,
     // 16=Z variance fails <4m2,32=Vz variance fails <1(m/s)2,
     // 64=nonfinite/negative covariance. Radio adds 128 for stale IMU output.
     uint8_t heightInvalidReasons=1|2|4;
-    uint8_t flowAcquire=0;
     uint8_t gpsAccepted=0,gpsVerticalAccepted=0,gpsFix=0,gpsSats=0;
     SourceHealth sources[unsigned(Source::Count)];
     uint32_t rangeHeightUs=0; // genuine Z support; terrain-only updates do not renew it
-    float baroGateSigma=5;
-    bool flowHeightValid=false; // fresh raw laser support for FLOW, independent of Z validity
     uint8_t altitudeSourceFlags=0; // bits 0..6: range Z, candidate, terrain, fresh, bias-only, ALT test, last GPS Vz accepted
     bool terrainFollowingRange=false; // range now measures terrain, NOT an absolute-Z reference
     bool attitudeValid=false;
@@ -66,25 +59,17 @@ struct Output {
 // One immutable barometer fusion event, SI units. delayedOutput is sampled
 // BEFORE correctOutput, at coreUs (not at the current predictor timestamp).
 // Gains are actually applied gains: zero on rejection/dead-zone. S is NaN
-// when no statistical update was attempted. Prediction values belong to the
-// last IMU sample ending at coreUs, before any measurements at that epoch.
+// when no statistical update was attempted.
 struct AltitudeFusionDiagnostics {
     float before[3]={},after[3]={}; // Z, Vz, baro bias
     float delayedOutput[2]={};     // Z, Vz
     float gain[3]={};              // Z, Vz, baro bias
     float variance[3]={};          // base R, applied R, innovation S (m2)
-    float accelerationZ=0,accelBiasZ=0; // world Z accel; body Z accel bias
-    uint32_t sampleUs=0,coreUs=0,sequence=0,captureMs=0;
+    uint32_t sampleUs=0,coreUs=0,sequence=0;
     float measurementM=0,innovationM=0,testRatio=0;
     float pressureCorrectionM=0;
     uint16_t intervalMs=0;
-    uint8_t status=0,predictionValid=0;
-    // Diagnostic integral at coreUs, BEFORE this measurement. Seeded from the
-    // ESKF at init/recovery/ARM/DISARM and confirmed stationary ground datum.
-    // No subsequent direct Z/Vz measurement corrections; ESKF attitude/bias
-    // are still shared. Invalid data: NaN, NaN, UINT32_MAX. Never used to fly.
-    float imuPredictionZM=NAN,imuPredictionVzMps=NAN;
-    uint32_t imuPredictionAgeUs=UINT32_MAX;
+    uint8_t status=0;
 };
 const AltitudeFusionDiagnostics& altitudeFusionDiagnostics();
 struct GpsVzDiagnostics {

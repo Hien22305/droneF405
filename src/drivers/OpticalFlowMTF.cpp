@@ -122,10 +122,6 @@ namespace
             targetState->flowVelXAt1m = readI32LE(&payload[1]);
             targetState->flowVelYAt1m = readI32LE(&payload[5]);
 
-            // Alias để Debug/code cũ vẫn compile.
-            targetState->flowX = targetState->flowVelXAt1m;
-            targetState->flowY = targetState->flowVelYAt1m;
-
             const uint32_t nowMs = millis();
             targetState->lastFlowUpdateMs = nowMs;
             targetState->lastFlowUpdateUs = micros();

@@ -393,12 +393,11 @@ void uartTask(void*)
 {
     AppMessages::UartRequest request;
     static AppMessages::UartResponse response;
-    bool gpsReady=false,sdChecked=false;
-    while(!gpsReady||!sdChecked){
+    bool gpsReady=false,mtfReady=false;
+    while(!gpsReady||!mtfReady){
         AppExchange::receive(request);
         if(request.job==AppMessages::UartJob::BeginGps){GpsReader::begin(response.gps);gpsReady=true;}
-        else if(request.job==AppMessages::UartJob::BeginMtf){OpticalFlowMTF::begin(response.mtf);sdChecked=true;}
-        else if(request.job==AppMessages::UartJob::DeferMtf)sdChecked=true;
+        else if(request.job==AppMessages::UartJob::BeginMtf){OpticalFlowMTF::begin(response.mtf);mtfReady=true;}
         else appRtosFailure();
         AppExchange::publish(response);AppExchange::reply(response);
     }
@@ -724,27 +723,22 @@ void beginGps(GpsData& s){
     uartRequest.job=AppMessages::UartJob::BeginGps;
     AppExchange::call(uartRequest,uartResponse,true);s=uartResponse.gps;
 }
-void finishUartStartup(MtfState& s,bool sdReady){
-    (void)sdReady;
+void beginMtf(MtfState& s){
     uartRequest.job=AppMessages::UartJob::BeginMtf;
     AppExchange::call(uartRequest,uartResponse,true);s=uartResponse.mtf;
 }
-void serviceGps(GpsData& s,bool allowConfiguration,uint32_t budgetUs){
-    (void)allowConfiguration;(void)budgetUs;
-    if(AppExchange::read(uartResponse))s=uartResponse.gps;
-}
-void serviceMtf(MtfState& s){
-    if(AppExchange::read(uartResponse))s=uartResponse.mtf;
+void serviceUart(GpsData& gps,MtfState& mtf){
+    if(AppExchange::read(uartResponse)){gps=uartResponse.gps;mtf=uartResponse.mtf;}
 }
 void beginPower(PowerState& s){sensorCall(AppMessages::SensorJob::BeginPower,true);s=sensorResponse.power;}
 void beginBarometer(BarometerState& s){sensorCall(AppMessages::SensorJob::BeginBarometer,true);s=sensorResponse.barometer;}
 void beginMagnetometer(MagData& s){sensorCall(AppMessages::SensorJob::BeginMagnetometer,true);s=sensorResponse.mag;}
-void servicePower(PowerState& s){if(AppExchange::read(sensorResponse))s=sensorResponse.power;}
-void serviceBarometer(BarometerState& s){if(AppExchange::read(sensorResponse))s=sensorResponse.barometer;}
-uint32_t calibrationRevision=0;
-void serviceMagnetometer(MagData& s,bool allowReconfigure){
-    (void)allowReconfigure;if(AppExchange::read(sensorResponse))s=sensorResponse.mag;
+void serviceSensors(BarometerState& barometer,MagData& mag,PowerState& power){
+    if(AppExchange::read(sensorResponse)){
+        barometer=sensorResponse.barometer;mag=sensorResponse.mag;power=sensorResponse.power;
+    }
 }
+uint32_t calibrationRevision=0;
 void startBarometerCalibration(){
     if(++calibrationRevision==0)++calibrationRevision;
     configASSERT(AppExchange::send(AppMessages::BarometerCommand{calibrationRevision}));

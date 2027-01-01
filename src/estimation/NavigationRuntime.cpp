@@ -131,9 +131,6 @@ bool motorReady(){return motorBlockReasons()==0;}
 void barometerDatumChanged(uint32_t v){command(AppMessages::EstimatorCommandKind::Datum,v);}
 void recordPositionWait(uint16_t v){command(AppMessages::EstimatorCommandKind::Wait,v);}
 void recordPositionRecovery(uint8_t flags,uint8_t phase){command(AppMessages::EstimatorCommandKind::Recovery,flags,phase);}
-void recordControlTiming(uint32_t cost,uint32_t dt){
-    out.fastDtUs=dt;if(cost>out.fastMaxUs)out.fastMaxUs=cost;if(dt>2500)++out.fastLateCount;
-}
 void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
     const uint32_t now=micros();
     replayDt=0;historyGap=0;alignmentFailure=RejectReason::None;
@@ -153,9 +150,7 @@ void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
         if(!finite){latch(LatchReason::ReportRejected);newReport=false;reject(RejectReason::CorrectionNonFinite,now,raw.sampleUs,s.altitude.armed);}
     }
     if(newReport){
-        const auto previous=out;
         out=report.estimate;blocks=report.motorBlocks;
-        out.fastMaxUs=previous.fastMaxUs;out.fastDtUs=previous.fastDtUs;out.fastLateCount=previous.fastLateCount;
         lastReportUs=out.sampleUs;
         const bool canRecover=!s.altitude.armed&&healthy&&out.ready&&out.healthy&&
             uint32_t(now-lastReportUs)<MAX_REPORT_AGE_US;
@@ -184,45 +179,14 @@ void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
         }
         s.position.correctedFlowX=report.position.correctedFlowX;
         s.position.correctedFlowY=report.position.correctedFlowY;
-        s.position.debugLastFusionUs=report.position.debugLastFusionUs;
         s.position.estimatorReady=report.position.estimatorReady;
         s.position.flowDtS=report.position.flowDtS;
         s.position.flowFresh=report.position.flowFresh;
-        s.position.fusionDropped=report.position.fusionDropped;
         s.position.fusionFlags=report.position.fusionFlags;
-        s.position.fusionFlowAcquire=report.position.fusionFlowAcquire;
-        s.position.fusionFlowBlend=report.position.fusionFlowBlend;
-        s.position.fusionFlowMs=report.position.fusionFlowMs;
-        s.position.fusionFlowRatio=report.position.fusionFlowRatio;
-        s.position.fusionGpsAccepted=report.position.fusionGpsAccepted;
-        s.position.fusionGpsFix=report.position.fusionGpsFix;
-        s.position.fusionGpsHAccCm=report.position.fusionGpsHAccCm;
-        s.position.fusionGpsMs=report.position.fusionGpsMs;
-        s.position.fusionGpsPosRatio=report.position.fusionGpsPosRatio;
-        s.position.fusionGpsSAccCms=report.position.fusionGpsSAccCms;
-        s.position.fusionGpsSampleMs=report.position.fusionGpsSampleMs;
-        s.position.fusionGpsSats=report.position.fusionGpsSats;
-        s.position.fusionGpsSequence=report.position.fusionGpsSequence;
-        s.position.fusionGpsVX=report.position.fusionGpsVX;
-        s.position.fusionGpsVY=report.position.fusionGpsVY;
-        s.position.fusionGpsVelRatio=report.position.fusionGpsVelRatio;
-        s.position.fusionGpsX=report.position.fusionGpsX;
-        s.position.fusionGpsY=report.position.fusionGpsY;
-        s.position.fusionHeadingMs=report.position.fusionHeadingMs;
-        s.position.fusionMaxUpdateUs=report.position.fusionMaxUpdateUs;
-        s.position.fusionMtfVX=report.position.fusionMtfVX;
-        s.position.fusionMtfVY=report.position.fusionMtfVY;
-        s.position.fusionPositionSigmaCm=report.position.fusionPositionSigmaCm;
         s.position.fusionReasons=report.position.fusionReasons;
-        s.position.fusionSampleMs=report.position.fusionSampleMs;
         s.position.fusionSession=report.position.fusionSession;
-        s.position.fusionTrackPCm=report.position.fusionTrackPCm;
-        s.position.fusionTrackVCms=report.position.fusionTrackVCms;
-        s.position.fusionVelocitySigmaCms=report.position.fusionVelocitySigmaCms;
         s.position.gyroCompensationX=report.position.gyroCompensationX;
         s.position.gyroCompensationY=report.position.gyroCompensationY;
-        s.position.imuAccelBiasXCms2=report.position.imuAccelBiasXCms2;
-        s.position.imuAccelBiasYCms2=report.position.imuAccelBiasYCms2;
         s.position.imuAccelXCms2=report.position.imuAccelXCms2;
         s.position.imuAccelYCms2=report.position.imuAccelYCms2;
         s.position.lastFlowProcessedUs=report.position.lastFlowProcessedUs;
@@ -233,7 +197,6 @@ void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
         s.position.positionYCm=report.position.positionYCm;
         s.position.rawFlowX=report.position.rawFlowX;
         s.position.rawFlowY=report.position.rawFlowY;
-        s.position.velocityEstimatorInitialized=report.position.velocityEstimatorInitialized;
         s.position.velocityXCms=report.position.velocityXCms;
         s.position.velocityXRawCms=report.position.velocityXRawCms;
         s.position.velocityYCms=report.position.velocityYCms;
@@ -252,7 +215,7 @@ void update(DroneState& s,const ImuICM20602::RawSample& raw,bool healthy){
         s.imu.yawDeg=y*57.2957795f;
         s.imu.gyroRollDps=(raw.gyroRadS[0]-predictor.bg[0])*57.2957795f;
         s.imu.gyroPitchDps=(raw.gyroRadS[1]-predictor.bg[1])*57.2957795f;
-        s.imu.gyroYawDps=s.imu.yawRateDps=(raw.gyroRadS[2]-predictor.bg[2])*57.2957795f;
+        s.imu.gyroYawDps=(raw.gyroRadS[2]-predictor.bg[2])*57.2957795f;
         s.imu.accZMps2=verticalAcceleration;
         s.position.positionXCm=predictor.p[0]*100;s.position.positionYCm=-predictor.p[1]*100;
         s.position.velocityXCms=predictor.v[0]*100;s.position.velocityYCms=-predictor.v[1]*100;

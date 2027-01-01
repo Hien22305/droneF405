@@ -31,26 +31,21 @@ struct RadioRequest {
 struct RadioResponse {
     RadioInput input;
 };
-enum class UartJob : uint8_t { BeginGps, BeginMtf, DeferMtf, Gps, Mtf };
+enum class UartJob : uint8_t { BeginGps, BeginMtf };
 struct UartRequest {
-    UartJob job=UartJob::Gps;
-    bool allowConfiguration=false;
-    uint32_t budgetUs=180;
+    UartJob job=UartJob::BeginGps;
 };
 struct UartResponse { GpsData gps; MtfState mtf; uint32_t serviceCycles=0; };
 enum class SensorJob : uint8_t {
-    BeginPower, BeginBarometer, BeginMagnetometer, Power, Barometer, Magnetometer,
-    StartBarometerCalibration, PollBarometerCalibration
+    BeginPower, BeginBarometer, BeginMagnetometer
 };
 struct SensorRequest {
-    SensorJob job=SensorJob::Barometer;
-    bool allowReconfigure=false;
+    SensorJob job=SensorJob::BeginBarometer;
 };
 struct SensorResponse {
     BarometerState barometer;
     MagData mag;
     PowerState power;
-    bool calibrationComplete=false;
     uint32_t serviceCycles=0;
 };
 // Runtime topics are independent from the startup request/reply channels.

@@ -40,8 +40,8 @@ void AppTasks::initializeFlight(){
     AttitudeController::begin(droneState.flight);
     AppTasks::beginBarometer(droneState.barometer);
     AppTasks::beginGps(droneState.gps);AppTasks::beginMagnetometer(droneState.mag);
-    const bool sdReady=FlightLogger::begin();
-    AppTasks::finishUartStartup(droneState.mtf,sdReady);
+    FlightLogger::begin();
+    AppTasks::beginMtf(droneState.mtf);
     AppTasks::beginRadio(droneState);
 }
 void AppTasks::runFlightCycle(){
@@ -57,8 +57,8 @@ void AppTasks::runFlightCycle(){
     const bool healthy=ImuICM20602::rawSample(raw);
     const uint32_t imuDoneUs=micros();
     AppTasks::serviceRadio(s);
-    AppTasks::serviceGps(s.gps,false,180);AppTasks::serviceMtf(s.mtf);
-    AppTasks::serviceBarometer(s.barometer);AppTasks::serviceMagnetometer(s.mag,false);AppTasks::servicePower(s.power);
+    AppTasks::serviceUart(s.gps,s.mtf);
+    AppTasks::serviceSensors(s.barometer,s.mag,s.power);
     const uint32_t exchangeDoneUs=micros();
     NavigationRuntime::update(s,raw,healthy);
     AppTasks::notifyEstimator();
@@ -70,7 +70,6 @@ void AppTasks::runFlightCycle(){
     EscDshot::updateOutput(s.esc);
     AppTasks::publishFlight(s);
     const uint32_t cost=micros()-start;
-    NavigationRuntime::recordControlTiming(cost,dt);
     const uint32_t stages[4]={uint32_t(imuDoneUs-start),uint32_t(exchangeDoneUs-imuDoneUs),
         uint32_t(predictorDoneUs-exchangeDoneUs),uint32_t(start+cost-predictorDoneUs)};
     AppTasks::recordTiming(cost,dt,stages);

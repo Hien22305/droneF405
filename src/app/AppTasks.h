@@ -15,15 +15,12 @@ void publishFlight(const DroneState&);
 void beginRadio(DroneState&);
 void serviceRadio(DroneState&);
 void beginGps(GpsData&);
-void finishUartStartup(MtfState&,bool sdReady);
-void serviceGps(GpsData&,bool allowConfiguration,uint32_t budgetUs);
-void serviceMtf(MtfState&);
+void beginMtf(MtfState&);
+void serviceUart(GpsData&,MtfState&);
 void beginPower(PowerState&);
 void beginBarometer(BarometerState&);
 void beginMagnetometer(MagData&);
-void servicePower(PowerState&);
-void serviceBarometer(BarometerState&);
-void serviceMagnetometer(MagData&,bool allowReconfigure);
+void serviceSensors(BarometerState&,MagData&,PowerState&);
 void startBarometerCalibration();
 bool updateBarometerCalibration(BarometerState&);
 }

@@ -18,7 +18,6 @@ struct ImuState
     float gyroRollDps = 0.0f;
     float gyroPitchDps = 0.0f;
     float gyroYawDps = 0.0f;
-    float yawRateDps = 0.0f;
 
     float accRollDeg = 0.0f;
     float accPitchDeg = 0.0f;
@@ -43,12 +42,10 @@ struct BarometerState
 {
     float pressureGroundHpa = 0.0f;
     float pressureRawHpa = 0.0f;
-    float pressureHampelHpa = 0.0f;
     float pressureFilteredHpa = 0.0f;
     float altitudeRawCm = 0.0f;
     float altitudeFilteredCm = 0.0f;
     float temperatureC = 0.0f;
-    uint8_t address = 0;
     bool initialized = false;
     bool healthy = false;
     // Midpoint of the BMP388 conversion, in the same micros() clock as the IMU.
@@ -57,8 +54,6 @@ struct BarometerState
     uint32_t lastUpdateMs = 0;
     uint32_t readFailTotal = 0;
     uint16_t readFailStreak = 0;
-    uint8_t sclLevel = 1;
-    uint8_t sdaLevel = 1;
 };
 
 struct MtfState
@@ -75,10 +70,6 @@ struct MtfState
     // vận tốc optical flow chuẩn hóa tại 1 m, đơn vị cm/s@1m.
     int32_t flowVelXAt1m = 0;
     int32_t flowVelYAt1m = 0;
-
-    // Alias tương thích với Debug/code cũ.
-    int32_t flowX = 0;
-    int32_t flowY = 0;
 
     bool initialized = false;
     bool rangeHealthy = false;
@@ -211,11 +202,6 @@ enum class FlightPhase : uint8_t
 struct AltitudeControlState
 {
     bool altitudeDegraded = false;
-    uint32_t laserLostStartMs = 0;
-
-    uint8_t laserRecoveryCount = 0;
-    float previousRecoveryLaserCm = 0.0f;
-
     float degradedThrottleUs = 1100.0f;
     bool initialized = false;
     bool armed = false;
@@ -246,7 +232,6 @@ struct AltitudeControlState
     float relativeAltitudeCm = 0.0f;
     float verticalVelocityCms = 0.0f;
     float verticalAccelerationCms2 = 0.0f;
-    float baroAltitudeCm = 0.0f;
 
     float targetAltitudeCm = 0.0f;
     float targetVelocityRawCms = 0.0f;
@@ -262,7 +247,6 @@ struct AltitudeControlState
     uint32_t armGestureStartMs = 0;
     uint32_t landingStartMs = 0;
     uint32_t lastUpdateUs = 0;
-    uint32_t lastLaserProcessedMs = 0;
 };
 
 
@@ -278,7 +262,6 @@ enum class PositionPhase : uint8_t
 
 struct PositionControlState
 {
-    uint32_t debugLastFusionUs = 0;
     bool initialized = false;
     bool requested = false;
     bool active = false;
@@ -293,18 +276,8 @@ struct PositionControlState
 
     PositionPhase phase = PositionPhase::Inactive;
 
-    // Shared GPS/MTF/IMU posterior. SI conversion is only at telemetry edges.
-    uint16_t fusionFlags=0,fusionSession=0,fusionMaxUpdateUs=0;
-    uint32_t fusionSampleMs=0,fusionFlowMs=0,fusionGpsMs=0,fusionGpsSequence=0,fusionDropped=0;
-    float fusionPositionSigmaCm=0,fusionVelocitySigmaCms=0;
-    float fusionMtfVX=0,fusionMtfVY=0,fusionGpsX=0,fusionGpsY=0,fusionGpsVX=0,fusionGpsVY=0;
-    float fusionFlowRatio=0,fusionGpsPosRatio=0,fusionGpsVelRatio=0;
-
-    uint16_t fusionReasons=0;
-    uint32_t fusionHeadingMs=0,fusionGpsSampleMs=0;
-    float fusionGpsHAccCm=0,fusionGpsSAccCms=0,fusionTrackVCms=0,fusionTrackPCm=0;
-    uint8_t fusionGpsFix=0,fusionGpsSats=0,fusionGpsAccepted=0;
-    uint8_t fusionFlowAcquire=0,fusionFlowBlend=0;
+    // Shared GPS/MTF/IMU posterior status.
+    uint16_t fusionFlags=0,fusionSession=0,fusionReasons=0;
     bool holdTargetValid=false,holdNeedsReengage=false,holdSuspended=false;
     // PILOT/BRAKE lost XY: resume from current motion after aid recovers,
     // without returning to an unfinished target or requiring POS off/on.
@@ -330,21 +303,16 @@ struct PositionControlState
     // Gia tốc ngang IMU sau chiếu về mặt phẳng và bỏ bias, cm/s^2.
     float imuAccelXCms2 = 0.0f;
     float imuAccelYCms2 = 0.0f;
-    float imuAccelBiasXCms2 = 0.0f;
-    float imuAccelBiasYCms2 = 0.0f;
 
     // Vận tốc hợp nhất: IMU dự đoán 500 Hz, MTF kéo về mốc 50 Hz.
     float velocityXCms = 0.0f;
     float velocityYCms = 0.0f;
-    bool velocityEstimatorInitialized = false;
 
     float positionXCm = 0.0f;
     float positionYCm = 0.0f;
     float targetPositionXCm = 0.0f;
     float targetPositionYCm = 0.0f;
 
-    float pilotVelocityXCms = 0.0f;
-    float pilotVelocityYCms = 0.0f;
     float targetVelocityXCms = 0.0f;
     float targetVelocityYCms = 0.0f;
     float targetVelocityXSmoothedCms = 0.0f;
@@ -364,7 +332,6 @@ struct PositionControlState
     uint32_t lastFlowSequence = 0;
     uint32_t lastFlowProcessedUs = 0;
     uint32_t lastControlUpdateUs = 0;
-    uint32_t yawStableStartMs = 0;
 };
 
 struct DroneState

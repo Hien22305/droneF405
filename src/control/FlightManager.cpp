@@ -195,9 +195,6 @@ namespace
         state.landingStartMs = 0;
 
         state.altitudeDegraded = false;
-        state.laserLostStartMs = 0;
-        state.laserRecoveryCount = 0;
-        state.previousRecoveryLaserCm = 0.0f;
         state.degradedThrottleUs = RAW_THROTTLE_MIN_US;
 
         AltitudeController::reset(state);
@@ -240,9 +237,6 @@ void FlightManager::forceDisarm(AltitudeControlState& state)
     state.relativeAltitudeCm=0;
 
     state.altitudeDegraded = false;
-    state.laserLostStartMs = 0;
-    state.laserRecoveryCount = 0;
-    state.previousRecoveryLaserCm = 0.0f;
     state.degradedThrottleUs = RAW_THROTTLE_MIN_US;
 
     AltitudeController::reset(state);
@@ -262,7 +256,6 @@ void FlightManager::update(
     {
         begin(state);
     }
-    state.baroAltitudeCm = barometer.altitudeFilteredCm;
 
     const auto& estimate=NavigationRuntime::output();
     const bool newImuSample=imu.lastUpdateUs&&imu.lastUpdateUs!=state.lastUpdateUs;
@@ -376,7 +369,6 @@ void FlightManager::update(
         if (AppTasks::updateBarometerCalibration(barometer))
         {
             NavigationRuntime::barometerDatumChanged(barometer.lastUpdateMs);
-            state.baroAltitudeCm=barometer.altitudeFilteredCm;
             state.armReferenceAltitudeCm=state.altitudeEstimateCm;
             if(state.laserHealthy){armLaserReferenceCm=state.laserFilteredCm;armLaserReferenceValid=true;}
             state.relativeAltitudeCm=0;

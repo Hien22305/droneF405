@@ -7,9 +7,6 @@ struct PowerState
     uint16_t voltageRaw = 0;
     uint16_t currentRaw = 0;
 
-    float voltageAdc = 0.0f;
-    float currentAdc = 0.0f;
-
     float batteryVoltage = 0.0f;
     float currentAmp = 0.0f;
 

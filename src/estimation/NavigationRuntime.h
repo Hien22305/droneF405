@@ -26,5 +26,4 @@ uint16_t motorBlockReasons();
 void barometerDatumChanged(uint32_t);
 void recordPositionWait(uint16_t);
 void recordPositionRecovery(uint8_t,uint8_t);
-void recordControlTiming(uint32_t,uint32_t);
 }

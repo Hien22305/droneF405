@@ -98,8 +98,6 @@ namespace
         state.healthy = false;
         ++state.readFailTotal;
         if (state.readFailStreak != UINT16_MAX) ++state.readFailStreak;
-        state.sclLevel = digitalRead(Pins::BMP_SCL);
-        state.sdaLevel = digitalRead(Pins::BMP_SDA);
     }
 
     // Đọc và chuyển đổi hệ số hiệu chuẩn theo chuẩn Bosch BMP388 API
@@ -278,7 +276,6 @@ bool BarometerBMP388::begin(BarometerState& state)
         }
     }
 
-    state.address = i2cAddress;
     uint8_t status = 0;
     if (!readRegisters(REG_STATUS, &status, 1) || !(status & STATUS_CMD_READY) ||
         !writeRegister(REG_CMD, CMD_SOFT_RESET)) return false;
@@ -420,7 +417,6 @@ void BarometerBMP388::update(BarometerState& state)
     state.temperatureC = temperatureC;
 
     // Truyền thẳng dữ liệu thô (Raw) vào hệ thống
-    state.pressureHampelHpa = state.pressureRawHpa; 
     state.pressureFilteredHpa = state.pressureRawHpa; 
 
     state.altitudeRawCm = altitudeCm;
