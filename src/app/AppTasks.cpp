@@ -543,8 +543,10 @@ void serviceRadio(DroneState& s){
     if(uint32_t(millis()-s.radio.lastPacketTimeMs)>AppConfig::LINK_TIMEOUT_MS){
         const bool keepPosHold=s.altitude.armed&&
             (s.control.positionHoldEnabled||NavigationRuntime::output().xyValid);
+        const uint16_t keepRthAltM=s.control.rthAltitudeM;
         s.radio.linkActive=false;s.control=ControlState{};
         s.control.positionHoldEnabled=keepPosHold;
+        s.control.rthAltitudeM=keepRthAltM;
     }
     AppMessages::TuningRequest t;
     for(unsigned n=0;n<12&&AppExchange::take(t);++n){

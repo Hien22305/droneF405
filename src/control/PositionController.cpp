@@ -331,9 +331,55 @@ constexpr float VELOCITY_PID_DEADBAND_CMS=1;
         const ControlState& control,
         const ImuState& imu,
         PositionControlState& state,
-        float dt
+        float dt,
+        const RthState* rth
     )
     {
+        if (rth != nullptr && rth->active)
+        {
+            if (rth->phase == RthPhase::Cruise)
+            {
+                state.phase = PositionPhase::Pilot;
+                state.braking = false;
+                state.stickWasActive = true;
+                state.lowSpeedTimeS = 0.0f;
+                brakeAnchorLocked = false;
+                initializeTrajectoryFromMotion(state, MAX_PILOT_VELOCITY_CMS);
+
+                state.targetPositionXCm = state.positionXCm;
+                state.targetPositionYCm = state.positionYCm;
+                state.targetVelocityXCms = rth->targetVelXCms;
+                state.targetVelocityYCms = rth->targetVelYCms;
+                limitVelocityVector(
+                    state.targetVelocityXCms, state.targetVelocityYCms, MAX_PILOT_VELOCITY_CMS
+                );
+
+                stepJerkLimitedVelocity2D(
+                    trajVelXCms,
+                    trajVelYCms,
+                    trajAccXCms2,
+                    trajAccYCms2,
+                    state.targetVelocityXCms,
+                    state.targetVelocityYCms,
+                    PILOT_TARGET_ACCELERATION_CMS2,
+                    PILOT_TARGET_JERK_CMS3,
+                    MAX_PILOT_VELOCITY_CMS,
+                    dt
+                );
+                state.targetVelocityXSmoothedCms = trajVelXCms;
+                state.targetVelocityYSmoothedCms = trajVelYCms;
+                return;
+            }
+            if (rth->lockHomePosition)
+            {
+                state.braking = false;
+                state.stickWasActive = false;
+                state.lowSpeedTimeS = 0.0f;
+                state.targetPositionXCm = rth->homeXCm;
+                state.targetPositionYCm = rth->homeYCm;
+            }
+        }
+
         float pilotVelocityBodyX = pilotInputToVelocity(
             control.pitchAngleTargetDeg
         );
@@ -741,7 +787,7 @@ void PositionController::begin(PositionControlState& s){
     previousGpsPosUsed=false;dAccelFilterInitialized=false;holdFrameYawDeg=0;resetRecovery();
 }
 void PositionController::update(const ControlState& control,const ImuState& imu,
-    const AltitudeControlState& altitude,PositionControlState& state){
+    const AltitudeControlState& altitude,PositionControlState& state,const RthState* rth){
     if(!state.initialized)begin(state);
     const auto& e=NavigationRuntime::output();
     const uint32_t now=millis();
@@ -853,7 +899,7 @@ void PositionController::update(const ControlState& control,const ImuState& imu,
             }
             previousGpsPosUsed=gpsPosUsed;
         }
-        if(newImu){updatePilotBrakeHold(control,imu,state,dt);updateVelocityController(imu,state,dt);}
+        if(newImu){updatePilotBrakeHold(control,imu,state,dt,rth);updateVelocityController(imu,state,dt);}
     }
     if(state.active)state.fusionFlags|=FusionStatus::POS_ACTIVE;
     else state.fusionFlags&=uint16_t(~FusionStatus::POS_ACTIVE);

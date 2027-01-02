@@ -3,5 +3,5 @@
 namespace PositionController {
 void begin(PositionControlState&);
 void setTuning(const PositionTuningState&);
-void update(const ControlState&,const ImuState&,const AltitudeControlState&,PositionControlState&);
+void update(const ControlState&,const ImuState&,const AltitudeControlState&,PositionControlState&,const RthState* rth=nullptr);
 }

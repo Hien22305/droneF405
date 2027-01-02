@@ -14,6 +14,7 @@ namespace FlightManager
         const ImuState& imu,
         const MtfState& mtf,
         BarometerState& barometer,
-        AltitudeControlState& state
+        AltitudeControlState& state,
+        const RthState* rth = nullptr
     );
 }

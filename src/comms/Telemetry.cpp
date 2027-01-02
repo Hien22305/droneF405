@@ -98,6 +98,7 @@ namespace
         p.fcMs = millis();
         p.magic = UI_TELEMETRY_MAGIC;
         p.flags |= UI_MODE_PRESENT;
+        if (snapshot && snapshot->drone.rth.active) p.flags |= UI_RTH_ACTIVE;
         if (isfinite(power.batteryVoltage))
             p.batteryMillivolts = uint16_t(constrain(lroundf(power.batteryVoltage * 1000.0f), 0L, 65535L));
         if (isfinite(power.currentAmp))

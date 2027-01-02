@@ -35,6 +35,7 @@ namespace RadioProtocol
 
     constexpr uint16_t CONTROL_FLAG_ARM_ENABLE = 1U << 0;
     constexpr uint16_t CONTROL_FLAG_POSITION_HOLD = 1U << 1;
+    constexpr uint16_t CONTROL_FLAG_RTH = 1U << 2;
     constexpr uint16_t CONTROL_FLAG_SD_LOG = 1U << 4;
     constexpr uint8_t  CONTROL_FLAG_PA_SHIFT = 5;
     constexpr uint16_t CONTROL_FLAG_PA_MASK = 3U << CONTROL_FLAG_PA_SHIFT;
@@ -162,6 +163,7 @@ namespace RadioProtocol
     // upper bits; new TFTs require PRESENT so old firmware cannot imply WAIT.
     constexpr uint16_t UI_ORIGIN_PRESENT = 1U << 13;
     constexpr uint16_t UI_MODE_PRESENT = 1U << 14;
+    constexpr uint16_t UI_RTH_ACTIVE = 1U << 15;
     constexpr uint8_t UI_ORIGIN_STATE_SHIFT = 4;
     constexpr uint8_t UI_ORIGIN_PROGRESS_SHIFT = 6;
     constexpr uint16_t UI_ORIGIN_STATE_MASK = 3U << UI_ORIGIN_STATE_SHIFT;

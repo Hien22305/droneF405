@@ -121,8 +121,8 @@ namespace
         state.pitchAngleCd = 0;
         state.rollAngleCd = 0;
         state.armSwitchEnabled = false;
-        // Preserve positionHoldEnabled across in-flight link loss so Failsafe
-        // keeps holding XY instead of releasing the craft to drift with wind.
+        state.rthRequested = false;
+        // Preserve positionHoldEnabled and rthAltitudeM across in-flight link loss.
         state.verticalVelocityTargetCms = 0.0f;
         state.yawRateTargetDps = 0.0f;
         state.pitchAngleTargetDeg = 0.0f;
@@ -252,6 +252,15 @@ namespace
 
                 control.positionHoldEnabled =
                     (packet.controlFlags & RadioProtocol::CONTROL_FLAG_POSITION_HOLD) != 0;
+
+                control.rthRequested =
+                    (packet.controlFlags & RadioProtocol::CONTROL_FLAG_RTH) != 0;
+
+                control.rthAltitudeM =
+                    (packet.reserved >= AltitudeControlConfig::MIN_RTH_ALTITUDE_M &&
+                     packet.reserved <= AltitudeControlConfig::MAX_RTH_ALTITUDE_M)
+                        ? packet.reserved
+                        : AltitudeControlConfig::DEFAULT_RTH_ALTITUDE_M;
 
                 imuTuning.rollMountOffsetCd = constrain(packet.rollMountOffsetCd, static_cast<int16_t>(-1500), static_cast<int16_t>(1500));
                 imuTuning.pitchMountOffsetCd = constrain(packet.pitchMountOffsetCd, static_cast<int16_t>(-1500), static_cast<int16_t>(1500));

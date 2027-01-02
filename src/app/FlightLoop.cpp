@@ -9,6 +9,7 @@
 #include "ImuICM20602.h"
 #include "NavigationRuntime.h"
 #include "PositionController.h"
+#include "ReturnToHome.h"
 
 namespace
 {
@@ -28,6 +29,7 @@ void AppTasks::initializeFlight()
 
     FlightManager::begin(droneState.altitude);
     PositionController::begin(droneState.position);
+    ReturnToHome::begin(droneState.rth);
     AttitudeController::begin(droneState.flight);
 
     AppTasks::beginBarometer(droneState.barometer);
@@ -68,9 +70,11 @@ void AppTasks::runFlightCycle()
     const uint32_t predictorDoneUs = micros();
 
     // 4. Cascaded flight controllers & DShot actuator output
-    FlightManager::update(s.control, s.radio, s.imu, s.mtf, s.barometer, s.altitude);
-    PositionController::update(s.control, s.imu, s.altitude, s.position);
-    AttitudeController::update(s.control, s.radio, s.imu, s.altitude, s.position,
+    ControlState effectiveControl = s.control;
+    ReturnToHome::update(s.control, s.radio, s.imu, s.altitude, s.position, s.rth, effectiveControl);
+    FlightManager::update(effectiveControl, s.radio, s.imu, s.mtf, s.barometer, s.altitude, &s.rth);
+    PositionController::update(effectiveControl, s.imu, s.altitude, s.position, &s.rth);
+    AttitudeController::update(effectiveControl, s.radio, s.imu, s.altitude, s.position,
                                s.pidTuning, s.flight, s.esc,
                                s.power.healthy ? s.power.batteryVoltage : 0.0f);
     EscDshot::updateOutput(s.esc);

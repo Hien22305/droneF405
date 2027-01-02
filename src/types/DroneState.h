@@ -137,6 +137,8 @@ struct ControlState
 
     bool armSwitchEnabled = false;
     bool positionHoldEnabled = false;
+    bool rthRequested = false;
+    uint16_t rthAltitudeM = 15;
 
     float verticalVelocityTargetCms = 0.0f;
     float yawRateTargetDps = 0.0f;
@@ -360,6 +362,33 @@ struct PositionControlState
     uint32_t lastControlUpdateUs = 0;
 };
 
+enum class RthPhase : uint8_t
+{
+    Inactive = 0,
+    Climb = 1,
+    Cruise = 2,
+    Align = 3,
+    Descend = 4
+};
+
+struct RthState
+{
+    RthPhase phase = RthPhase::Inactive;
+    bool active = false;
+    bool failsafeTriggered = false;
+    bool homeValid = false;
+    bool homeAnchoredByGps = false;
+    bool lockHomePosition = false;
+    uint16_t homeSession = 0;
+    float homeXCm = 0.0f;
+    float homeYCm = 0.0f;
+    float targetAltitudeRelCm = 1500.0f;
+    float targetVelXCms = 0.0f;
+    float targetVelYCms = 0.0f;
+    float verticalVelCms = 0.0f;
+    float distanceToHomeCm = 0.0f;
+};
+
 struct DroneState
 {
     ImuState imu;
@@ -374,6 +403,7 @@ struct DroneState
     FlightControlState flight;
     PositionControlState position;
     AltitudeControlState altitude;
+    RthState rth;
     PowerState power;
     GpsData gps;
     MagData mag;

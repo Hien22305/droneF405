@@ -95,6 +95,15 @@ namespace AltitudeControlConfig {
     constexpr float LAND_APPROACH_SPEED_CMS = 40.0f;
     constexpr uint32_t LAND_DISARM_MS = 500;
     constexpr uint32_t FAILSAFE_DESCENT_DELAY_MS = 500;
+    constexpr uint32_t FAILSAFE_RTH_DELAY_MS = 3000;
+    constexpr uint16_t DEFAULT_RTH_ALTITUDE_M = 15;
+    constexpr uint16_t MIN_RTH_ALTITUDE_M = 3;
+    constexpr uint16_t MAX_RTH_ALTITUDE_M = 50;
+    constexpr float RTH_CLIMB_SPEED_CMS = 150.0f;
+    constexpr float RTH_CRUISE_SPEED_CMS = 250.0f;
+    constexpr float RTH_APPROACH_DECEL_CMS2 = 120.0f;
+    constexpr float RTH_SHORT_RANGE_SKIP_CLIMB_CM = 300.0f;
+    constexpr float RTH_HOME_ARRIVAL_RADIUS_CM = 45.0f;
     constexpr float MAX_PILOT_VEL_UP_CMS = 200.0f;
     constexpr float MAX_PILOT_VEL_DOWN_CMS = 100.0f;
     constexpr float MAX_AUTO_VELOCITY_CMS = 100.0f;

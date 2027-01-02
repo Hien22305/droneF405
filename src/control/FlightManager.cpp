@@ -249,7 +249,8 @@ void FlightManager::update(
     const ImuState& imu,
     const MtfState& mtf,
     BarometerState& barometer,
-    AltitudeControlState& state
+    AltitudeControlState& state,
+    const RthState* rth
 )
 {
     if (!state.initialized)
@@ -404,10 +405,20 @@ void FlightManager::update(
         MAX_PILOT_VEL_UP_CMS
     );
 
-    if (isFailsafe)
+    const bool rthActive = (rth != nullptr && rth->active);
+    if (rthActive)
+    {
+        verticalCommand = constrain(
+            rth->verticalVelCms,
+            -MAX_PILOT_VEL_DOWN_CMS,
+            MAX_PILOT_VEL_UP_CMS
+        );
+    }
+    else if (isFailsafe)
     {
         const uint32_t linkLostMs = static_cast<uint32_t>(nowMs - radio.lastPacketTimeMs);
-        // 300..500 ms: phanh và giữ yên độ cao tại chỗ; >= 500 ms mới hạ từ từ 50 cm/s.
+        // 300..500 ms: phanh và giữ yên độ cao tại chỗ; >= 500 ms mới hạ từ từ 50 cm/s
+        // (nếu đủ GPS + Home Ready thì tới 3000 ms ReturnToHome sẽ tự tiếp quản bay về).
         verticalCommand = (linkLostMs >= FAILSAFE_DESCENT_DELAY_MS) ? -50.0f : 0.0f;
         
         // Nếu lúc mất sóng đang ở chế độ ga bằng tay (mới cất cánh), ép nó sang Giữ độ cao để hạ!
